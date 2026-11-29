@@ -804,6 +804,8 @@ func (f *fakeCDPServer) dispatch(method string, params json.RawMessage, sessionI
 		return map[string]any{}, nil, nil
 	case "Page.enable", "DOM.enable", "Runtime.enable", "Network.enable":
 		return map[string]any{}, nil, nil
+	case "Page.createIsolatedWorld":
+		return map[string]any{"executionContextId": 1}, nil, nil
 	case "Page.getFrameTree":
 		targetID := strings.TrimPrefix(sessionID, "session-")
 		f.mu.Lock()

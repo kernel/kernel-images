@@ -278,7 +278,10 @@ export class CustomWebMCPRegistry {
       }
     }
 
-    await Promise.all(pages.map(async (target) => {
+    // Without definitions there is nothing to install, so pages are left
+    // untouched; only pages reconciled earlier are cleaned up below.
+    const reconcilable = this.definitions.size > 0 ? pages : [];
+    await Promise.all(reconcilable.map(async (target) => {
       try {
         await this.reconcilePage(target, targets);
       } catch (error) {
@@ -346,8 +349,9 @@ export class CustomWebMCPRegistry {
       };
       this.pages.set(target.targetId, page);
       this.sessions.set(page.sessionId, target.targetId);
+      // Runtime.bindingCalled is delivered without Runtime.enable, which would
+      // make Chromium preview console arguments in a way pages can observe.
       await this.client.send('Page.enable', undefined, page.sessionId, RECONCILE_COMMAND_TIMEOUT_MS);
-      await this.client.send('Runtime.enable', undefined, page.sessionId, RECONCILE_COMMAND_TIMEOUT_MS);
       if (this.disposed) {
         this.pages.delete(target.targetId);
         this.sessions.delete(page.sessionId);

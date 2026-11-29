@@ -3,6 +3,17 @@ import sharp from 'sharp';
 import { BrowserReplCdpClient, isInternalUrl, type CdpEvent } from './browser-cdp-client.ts';
 import { browserReplBrowserMethodNames } from './browser-repl-help.ts';
 import {
+  budgetScale,
+  gaussianDelay,
+  keystrokeInterval,
+  mousePath,
+  typingSchedule,
+  uniformJitter,
+  type KeyTiming,
+  type Point,
+  type Random,
+} from './humanize.ts';
+import {
   buildFunctionCallExpression,
   normalizeJsOptions,
   type JsOptions,
@@ -17,6 +28,13 @@ const SCROLL_COMMAND_TIMEOUT_MS = 5_000;
 
 // Leave time for helper errors to beat the destructive execution deadline.
 const EXECUTION_DEADLINE_MARGIN_MS = 500;
+
+// Mean delay between pointer moves along a humanized path.
+const MOUSE_STEP_MS = 10;
+
+// Time humanized pauses leave for the input commands themselves when a cell's
+// execution deadline forces the pauses to shrink.
+const INPUT_COMMAND_RESERVE_MS = 1_000;
 
 const SHADOW_HIT_TEST_SOURCE = `
   const composedContains = (ancestor, node) => {
@@ -195,12 +213,17 @@ function normalizeKeyModifiers(modifiers?: string[] | Record<string, boolean>): 
 
 export class BrowserHelpers {
   private readonly client: BrowserReplCdpClient;
+  private readonly random: Random;
+  // Last pointer position dispatched to each target, where the next
+  // humanized move starts.
+  private readonly pointers = new Map<string, Point>();
 
   executionDeadlineMs: number | null = null;
   onLog?: (message: string) => void;
 
-  constructor(client: BrowserReplCdpClient) {
+  constructor(client: BrowserReplCdpClient, random: Random = Math.random) {
     this.client = client;
+    this.random = random;
   }
 
   private waitDeadline(timeoutMs: number): { deadline: number; clamped: boolean } {
@@ -324,8 +347,7 @@ export class BrowserHelpers {
       }
       return info;
     }
-    const evalRes = await this.client.sessionCommand<any>('Runtime.evaluate', {
-      expression: `(() => ({
+    const value = await this.client.evaluateInHelperWorld<Record<string, unknown>>(`(() => ({
         url: location.href,
         title: document.title,
         viewport: { width: window.innerWidth, height: window.innerHeight },
@@ -335,13 +357,10 @@ export class BrowserHelpers {
           height: document.documentElement ? document.documentElement.scrollHeight : 0,
         },
         ready_state: document.readyState,
-      }))()`,
-      returnByValue: true,
-    });
-    const value = evalRes.result?.value ?? {};
+      }))()`);
     const dialog = this.client.pendingDialog;
     return {
-      ...value,
+      ...(value ?? {}),
       dialog: dialog ? { type: dialog.type, message: dialog.message } : null,
     };
   };
@@ -392,14 +411,10 @@ export class BrowserHelpers {
       }
     }
 
-    await this.client.sessionCommand('Input.dispatchMouseEvent', {
-      type: 'mouseMoved',
-      x: point.x,
-      y: point.y,
-      button: 'none',
-    });
+    await this.moveMouseTo(point);
     const buttons = button === 'left' ? 1 : button === 'right' ? 2 : 4;
     for (let count = 1; count <= (clickCount as number); count++) {
+      if (count > 1) await this.humanPause(uniformJitter(110, 30, 60, this.random));
       await this.client.sessionCommand('Input.dispatchMouseEvent', {
         type: 'mousePressed',
         x: point.x,
@@ -408,6 +423,7 @@ export class BrowserHelpers {
         buttons,
         clickCount: count,
       });
+      await this.humanPause(uniformJitter(90, 30, 50, this.random));
       await this.client.sessionCommand('Input.dispatchMouseEvent', {
         type: 'mouseReleased',
         x: point.x,
@@ -420,7 +436,10 @@ export class BrowserHelpers {
   };
 
   typeText = async (text: string): Promise<void> => {
-    await this.client.sessionCommand('Input.insertText', { text });
+    if (typeof text !== 'string') {
+      throw new Error('typeText: text must be a string');
+    }
+    await this.typeHumanized(text);
   };
 
   fillInput = async (
@@ -460,20 +479,13 @@ export class BrowserHelpers {
         nativeVirtualKeyCode: 65,
       };
       await this.client.sessionCommand('Input.dispatchKeyEvent', { type: 'rawKeyDown', ...selectAll });
+      await this.humanPause(Math.floor(keystrokeInterval(this.random) / 2));
       await this.client.sessionCommand('Input.dispatchKeyEvent', { type: 'keyUp', ...selectAll });
+      await this.humanPause(uniformJitter(140, 60, 60, this.random));
       await this.pressKey('Backspace');
+      await this.humanPause(uniformJitter(140, 60, 60, this.random));
     }
-    // pressKey accepts any single Unicode code point. Characters outside the
-    // US layout use CDP char events with no synthetic physical key code.
-    for (const char of text) {
-      await this.pressKey(char);
-    }
-    await this.evaluateInPage(`(() => {
-      const el = document.activeElement;
-      if (!el) return;
-      el.dispatchEvent(new Event('input', { bubbles: true }));
-      el.dispatchEvent(new Event('change', { bubbles: true }));
-    })()`);
+    await this.typeHumanized(text);
   };
 
   private static readonly MODIFIER_BITS: Record<string, number> = {
@@ -487,6 +499,16 @@ export class BrowserHelpers {
     key: string,
     modifiers?: number | string[] | Record<string, boolean>,
   ): Promise<void> => {
+    await this.keyPress(key, modifiers);
+  };
+
+  // Presses one key, holding it for holdMs (by default half of a typing
+  // keystroke interval) between key-down and key-up.
+  private async keyPress(
+    key: string,
+    modifiers?: number | string[] | Record<string, boolean>,
+    holdMs?: number,
+  ): Promise<void> {
     let modifierBits = 0;
     if (typeof modifiers === 'number') {
       if (!Number.isInteger(modifiers) || modifiers < 0 || modifiers > 15) {
@@ -526,6 +548,7 @@ export class BrowserHelpers {
     };
     const shortcut = (modifierBits & (1 | 2 | 4)) !== 0;
     const printable = [...def.key].length === 1 && !!def.text && !shortcut;
+    holdMs ??= Math.floor(keystrokeInterval(this.random) / 2);
     await this.client.sessionCommand('Input.dispatchKeyEvent', {
       ...base,
       type: 'keyDown',
@@ -538,10 +561,12 @@ export class BrowserHelpers {
         text: def.text,
       });
     }
+    await this.humanPause(holdMs);
     await this.client.sessionCommand('Input.dispatchKeyEvent', { ...base, type: 'keyUp' });
-  };
+  }
 
   scroll = async (x: number, y: number, dy = -300, dx = 0): Promise<void> => {
+    await this.moveMouseTo({ x, y });
     await this.client.sessionCommand(
       'Input.dispatchMouseEvent',
       {
@@ -686,11 +711,7 @@ export class BrowserHelpers {
   waitForLoad = async (timeoutSec = 15): Promise<boolean> => {
     const { deadline } = this.waitDeadline(timeoutSec * 1000);
     while (Date.now() <= deadline) {
-      const res = await this.client.sessionCommand<any>('Runtime.evaluate', {
-        expression: 'document.readyState',
-        returnByValue: true,
-      });
-      if (res.result?.value === 'complete') return true;
+      if (await this.client.evaluateInHelperWorld('document.readyState') === 'complete') return true;
       await this.waitMs(300);
     }
     return false;
@@ -715,7 +736,7 @@ export class BrowserHelpers {
     const timeoutSec = nonNegativeSeconds(options.timeoutSec, 10, 'waitForElement');
     const { deadline } = this.waitDeadline(timeoutSec * 1000);
     for (;;) {
-      const found = typeof target === 'string' ? await this.evaluateInPage(
+      const found = typeof target === 'string' ? await this.client.evaluateInHelperWorld(
         `(function elementState(selector, state) {
           const elements = [...document.querySelectorAll(selector)];
           const visible = (el) => {
@@ -855,7 +876,9 @@ export class BrowserHelpers {
     functionDeclaration: string,
     args: unknown[] = [],
   ): Promise<any> {
-    const resolved = await this.client.sessionCommand<any>('DOM.resolveNode', { backendNodeId: id });
+    const resolved = await this.client.withHelperContext((executionContextId) =>
+      this.client.sessionCommand<any>('DOM.resolveNode', { backendNodeId: id, executionContextId }),
+    );
     const objectId = resolved.object?.objectId;
     if (!objectId) throw new Error(`could not resolve backend node ${id}`);
     try {
@@ -1022,7 +1045,7 @@ export class BrowserHelpers {
     const { deadline } = this.waitDeadline(timeoutSec * 1000);
     let lastStatus = 'not found';
     for (;;) {
-      const result = await this.evaluateInPage(
+      const result = await this.client.evaluateInHelperWorld(
         `(async function resolveClickTarget(selector) {
           const visible = (el) => {
             if (!el.isConnected || el.getClientRects().length === 0) return false;
@@ -1093,7 +1116,7 @@ export class BrowserHelpers {
     const { deadline } = this.waitDeadline(timeoutSec * 1000);
     let lastStatus = 'not found';
     for (;;) {
-      const result = await this.evaluateInPage(
+      const result = await this.client.evaluateInHelperWorld(
         `(function resolveFillTarget(selector) {
           const visible = (el) => {
             if (!el.isConnected || el.getClientRects().length === 0) return false;
@@ -1146,9 +1169,92 @@ export class BrowserHelpers {
     }
   }
 
+  // js() runs caller code in the page's own world, where the caller expects
+  // page globals. Built-in helpers use the client's isolated helper world.
   private async evaluateInPage(expression: string): Promise<any> {
     await this.client.ensureAttached();
     return this.client.evaluate(this.client.sessionId!, expression);
+  }
+
+  // Milliseconds humanized pauses may use before the cell's execution
+  // deadline, leaving room for the input commands themselves.
+  private pauseBudgetMs(): number {
+    const exec = this.executionDeadlineMs;
+    if (exec === null) return Number.POSITIVE_INFINITY;
+    return exec - EXECUTION_DEADLINE_MARGIN_MS - INPUT_COMMAND_RESERVE_MS - Date.now();
+  }
+
+  private async humanPause(ms: number): Promise<void> {
+    const budget = this.pauseBudgetMs();
+    const pause = Math.min(ms, Math.max(0, budget));
+    if (pause > 0) await this.waitMs(pause);
+  }
+
+  // Moves the pointer to `to` along a curved, eased path from where the last
+  // humanized move on this target ended. The first move on a target starts
+  // from a random point in the viewport.
+  private async moveMouseTo(to: Point): Promise<void> {
+    await this.client.ensureAttached();
+    const targetId = this.client.targetId!;
+    const metrics = await this.client.sessionCommand<any>('Page.getLayoutMetrics');
+    const viewport = {
+      width: Math.max(1, Math.floor(metrics?.cssLayoutViewport?.clientWidth ?? to.x + 1)),
+      height: Math.max(1, Math.floor(metrics?.cssLayoutViewport?.clientHeight ?? to.y + 1)),
+    };
+    const known = this.pointers.get(targetId);
+    const from = known ?? {
+      x: Math.floor(this.random() * viewport.width),
+      y: Math.floor(this.random() * viewport.height),
+    };
+    const path = from.x === to.x && from.y === to.y ? [to] : mousePath(from, to, viewport, this.random);
+    const delays = path.map((_, index) => (index === 0 ? 0 : gaussianDelay(MOUSE_STEP_MS, 3, this.random)));
+    const scale = budgetScale(delays.reduce((sum, delay) => sum + delay, 0), this.pauseBudgetMs());
+    // Each point has a scheduled time from the start of the move. A move
+    // command can take longer than a step to be acknowledged, so points whose
+    // successor is already due are skipped: slow acknowledgements send fewer
+    // events instead of stretching the movement.
+    const due: number[] = [];
+    let elapsed = 0;
+    for (const delay of delays) {
+      elapsed += Math.floor(delay * scale);
+      due.push(elapsed);
+    }
+    const start = Date.now();
+    let last = known ?? null;
+    for (let index = 0; index < path.length; index++) {
+      const final = index === path.length - 1;
+      const wait = start + due[index] - Date.now();
+      if (wait > 0) await this.waitMs(wait);
+      else if (!final && start + due[index + 1] <= Date.now()) continue;
+      const point = path[index];
+      if (last && last.x === point.x && last.y === point.y) continue;
+      await this.client.sessionCommand('Input.dispatchMouseEvent', {
+        type: 'mouseMoved',
+        x: point.x,
+        y: point.y,
+        button: 'none',
+        buttons: 0,
+      });
+      last = point;
+      this.pointers.set(targetId, point);
+    }
+  }
+
+  // Types each code point of text as a key press at a human cadence. pressKey
+  // accepts any single code point; characters outside the US layout use CDP
+  // char events with no synthetic physical key code.
+  private async typeHumanized(text: string): Promise<void> {
+    const schedule = typingSchedule(text, this.random);
+    const total = schedule.reduce((sum, key) => sum + key.beforeMs + key.holdMs + key.afterMs, 0);
+    const scale = budgetScale(total, this.pauseBudgetMs());
+    const scaled = (ms: number) => Math.floor(ms * scale);
+    let index = 0;
+    for (const char of text) {
+      const timing: KeyTiming = schedule[index++];
+      if (scaled(timing.beforeMs) > 0) await this.waitMs(scaled(timing.beforeMs));
+      await this.keyPress(char, undefined, scaled(timing.holdMs));
+      if (scaled(timing.afterMs) > 0) await this.waitMs(scaled(timing.afterMs));
+    }
   }
 }
 

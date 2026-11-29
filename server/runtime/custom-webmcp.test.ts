@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { matchesURLPattern } from './custom-webmcp.ts';
+import type { BrowserReplCdpClient } from './browser-cdp-client.ts';
+import { CustomWebMCPRegistry, matchesURLPattern } from './custom-webmcp.ts';
 
 test('matches URL patterns across top-level and nested frame URLs', () => {
   assert.equal(
@@ -33,4 +34,28 @@ test('supports wildcard schemes and host boundaries', () => {
   assert.equal(matchesURLPattern('https://evil.com/.example.com/form', '*://*.example.com/*'), false);
   assert.equal(matchesURLPattern('https://evil.com/form?next=.example.com/path', '*://*.example.com/*'), false);
   assert.equal(matchesURLPattern('chrome-extension://abc/.example.com/form', '*://*.example.com/*'), false);
+});
+
+test('an empty registry leaves open pages untouched', async () => {
+  const sent: string[] = [];
+  const client = {
+    async ensureConnected() {},
+    async send(method: string) {
+      sent.push(method);
+      return {};
+    },
+    async listTargets() {
+      return [{ targetId: 'page-1', type: 'page', title: '', url: 'https://example.com/', attached: false }];
+    },
+    subscribeEvents: () => () => {},
+    subscribeDisconnect: () => () => {},
+  };
+  const registry = new CustomWebMCPRegistry(
+    client as unknown as BrowserReplCdpClient,
+    (_signal, callback) => callback(),
+    () => {},
+  );
+  await (registry as any).reconcile();
+  await registry.dispose();
+  assert.deepEqual(sent, ['Target.setDiscoverTargets']);
 });

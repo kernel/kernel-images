@@ -82,6 +82,7 @@ const SAFE_RETRY_METHODS = new Set([
   'DOM.resolveNode',
   'Network.enable',
   'Page.captureScreenshot',
+  'Page.createIsolatedWorld',
   'Page.enable',
   'Page.getFrameTree',
   'Page.getLayoutMetrics',
@@ -89,6 +90,14 @@ const SAFE_RETRY_METHODS = new Set([
   'SystemInfo.getInfo',
   'Target.getTargets',
 ]);
+
+const HELPER_WORLD_NAME = 'browser-repl-helpers';
+
+function isMissingContextError(err: unknown): boolean {
+  return /Cannot find context with specified id|Cannot find default execution context/.test(
+    String((err as any)?.message ?? err),
+  );
+}
 
 export class CdpCommandTimeoutError extends Error {
   readonly cdpCommandTimeout = true;
@@ -159,6 +168,11 @@ export class BrowserReplCdpClient {
 
   private inFlightRequests = new Set<string>();
   private lastNetworkActivity = 0;
+
+  // The isolated world helper code runs in on the attached target's main
+  // frame. It is valid for one document and is dropped when the main frame
+  // navigates to another.
+  private helperWorld: { sessionId: string; contextId: number } | null = null;
 
   constructor(endpoint: string) {
     this.endpoint = endpoint;
@@ -315,6 +329,15 @@ export class BrowserReplCdpClient {
       ) {
         this.inFlightRequests.delete(requestId);
       }
+    }
+
+    if (
+      method === 'Page.frameNavigated' &&
+      sessionId !== undefined &&
+      sessionId === this.helperWorld?.sessionId &&
+      !params?.frame?.parentId
+    ) {
+      this.helperWorld = null;
     }
 
     if (method === 'Target.detachedFromTarget') {
@@ -560,7 +583,12 @@ export class BrowserReplCdpClient {
 
   private async enableDomains(sessionId: string): Promise<boolean> {
     const start = Date.now();
-    for (const method of ['Page.enable', 'DOM.enable', 'Runtime.enable', 'Network.enable']) {
+    // Runtime.enable is deliberately absent: with the Runtime domain enabled,
+    // Chromium previews every console argument for the client, and pages can
+    // observe that preview through property getters. Evaluation does not need
+    // it, and helper code gets its execution context from
+    // Page.createIsolatedWorld instead of Runtime.executionContextCreated.
+    for (const method of ['Page.enable', 'DOM.enable', 'Network.enable']) {
       const remaining = ENABLE_DOMAINS_BUDGET_MS - (Date.now() - start);
       if (remaining <= 0) {
         return false;
@@ -733,12 +761,47 @@ export class BrowserReplCdpClient {
     }
   }
 
-  async evaluate<T = any>(sessionId: string, expression: string): Promise<T> {
-    const evalRes = await this.send<any>(
-      'Runtime.evaluate',
-      { expression, awaitPromise: true, returnByValue: true },
-      sessionId,
+  // Returns an execution context in an isolated world on the attached
+  // target's main frame. The world shares the page's DOM but not its
+  // JavaScript globals or prototypes, so page scripts can neither observe
+  // helper code nor intercept the DOM methods it calls.
+  async helperContextId(): Promise<number> {
+    await this.ensureAttached();
+    const sessionId = this.sessionId!;
+    if (this.helperWorld?.sessionId === sessionId) return this.helperWorld.contextId;
+    const { frameTree } = await this.sessionCommand<{ frameTree: { frame: { id: string } } }>('Page.getFrameTree');
+    const { executionContextId } = await this.sessionCommand<{ executionContextId: number }>(
+      'Page.createIsolatedWorld',
+      { frameId: frameTree.frame.id, worldName: HELPER_WORLD_NAME, grantUniveralAccess: false },
     );
+    if (this.sessionId === sessionId) {
+      this.helperWorld = { sessionId, contextId: executionContextId };
+    }
+    return executionContextId;
+  }
+
+  // Runs fn with the helper world's context ID, recreating the world once if
+  // its document went away before the command reached it. A missing context
+  // means the command never ran, so the retry cannot repeat side effects.
+  async withHelperContext<T>(fn: (contextId: number) => Promise<T>): Promise<T> {
+    const contextId = await this.helperContextId();
+    try {
+      return await fn(contextId);
+    } catch (err) {
+      if (!isMissingContextError(err)) throw err;
+      if (this.helperWorld?.contextId === contextId) this.helperWorld = null;
+      return fn(await this.helperContextId());
+    }
+  }
+
+  async evaluateInHelperWorld<T = any>(expression: string): Promise<T> {
+    return this.withHelperContext((contextId) => this.evaluate<T>(this.sessionId!, expression, contextId));
+  }
+
+  async evaluate<T = any>(sessionId: string, expression: string, contextId?: number): Promise<T> {
+    const params: Record<string, unknown> = { expression, awaitPromise: true, returnByValue: true };
+    if (contextId !== undefined) params.contextId = contextId;
+    const evalRes = await this.send<any>('Runtime.evaluate', params, sessionId);
     if (evalRes.exceptionDetails || evalRes.result?.subtype === 'error') {
       const desc =
         evalRes.result?.description ??
