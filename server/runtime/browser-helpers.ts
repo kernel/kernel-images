@@ -381,19 +381,37 @@ export class BrowserHelpers {
     }
 
     let point: ClickPoint;
+    // Resolves an element target to its clickable point, within one deadline
+    // shared by the first resolution and the check after the pointer moves.
+    let resolve: (() => Promise<ClickPoint>) | null = null;
+    // Reports 'ready' if the element target is still under the given point.
+    let statusAt: ((at: ClickPoint) => Promise<string>) | null = null;
+    let deadline = 0;
+    let notActionable = '';
     if (typeof target === 'string') {
       if (target.length === 0) throw new Error('click: selector must not be empty');
-      point = await this.waitForClickablePoint(
-        target,
-        nonNegativeSeconds(options.timeoutSec, 10, 'click'),
-      );
+      const timeoutSec = nonNegativeSeconds(options.timeoutSec, 10, 'click');
+      deadline = this.waitDeadline(timeoutSec * 1000).deadline;
+      notActionable = `click: selector ${JSON.stringify(target)} was not actionable within ${timeoutSec}s`;
+      resolve = () => this.waitForClickablePoint(target, timeoutSec, deadline);
+      statusAt = async (at) => (await this.selectorClickProbe(target, at))?.status ?? 'not actionable';
+      point = await resolve();
     } else {
       const nodeId = backendNodeId(target, 'click');
       if (nodeId !== null) {
-        point = await this.waitForClickableBackendNode(
-          nodeId,
-          nonNegativeSeconds(options.timeoutSec, 10, 'click'),
-        );
+        const timeoutSec = nonNegativeSeconds(options.timeoutSec, 10, 'click');
+        deadline = this.waitDeadline(timeoutSec * 1000).deadline;
+        notActionable = `click: backend node ${nodeId} was not actionable within ${timeoutSec}s`;
+        resolve = () => this.waitForClickableBackendNode(nodeId, timeoutSec, deadline);
+        statusAt = async (at) => {
+          try {
+            return (await this.backendClickProbe(nodeId, at))?.status ?? 'not actionable';
+          } catch (error) {
+            if (!this.backendNodeGone(error)) throw error;
+            return 'not found';
+          }
+        };
+        point = await resolve();
       } else {
         const coordinate = target as ClickPoint;
         if (
@@ -412,6 +430,17 @@ export class BrowserHelpers {
     }
 
     await this.moveMouseTo(point);
+    // The pointer's path can hover other elements on the way, which may open
+    // something over the target or move it. Press only while the target is
+    // still under the parked pointer, which is where the button is pressed;
+    // otherwise move to the target again, within the same deadline.
+    while (resolve && statusAt) {
+      const status = await statusAt(point);
+      if (status === 'ready') break;
+      if (Date.now() >= deadline) throw new Error(`${notActionable} (${status})`);
+      point = await resolve();
+      await this.moveMouseTo(point);
+    }
     const buttons = button === 'left' ? 1 : button === 'right' ? 2 : 4;
     for (let count = 1; count <= (clickCount as number); count++) {
       if (count > 1) await this.humanPause(uniformJitter(110, 30, 60, this.random));
@@ -478,12 +507,12 @@ export class BrowserHelpers {
         windowsVirtualKeyCode: 65,
         nativeVirtualKeyCode: 65,
       };
+      // Clearing takes no pauses: nothing about it predicts how long the
+      // typing's key commands will take, and the typing's adaptive pauses
+      // cannot recover time already spent.
       await this.client.sessionCommand('Input.dispatchKeyEvent', { type: 'rawKeyDown', ...selectAll });
-      await this.humanPause(Math.floor(keystrokeInterval(this.random) / 2));
       await this.client.sessionCommand('Input.dispatchKeyEvent', { type: 'keyUp', ...selectAll });
-      await this.humanPause(uniformJitter(140, 60, 60, this.random));
-      await this.pressKey('Backspace');
-      await this.humanPause(uniformJitter(140, 60, 60, this.random));
+      await this.keyPress('Backspace', undefined, 0);
     }
     await this.typeHumanized(text);
   };
@@ -566,6 +595,9 @@ export class BrowserHelpers {
   }
 
   scroll = async (x: number, y: number, dy = -300, dx = 0): Promise<void> => {
+    if (typeof x !== 'number' || !Number.isFinite(x) || typeof y !== 'number' || !Number.isFinite(y)) {
+      throw new Error('scroll: x and y must be finite viewport coordinates');
+    }
     await this.moveMouseTo({ x, y });
     await this.client.sessionCommand(
       'Input.dispatchMouseEvent',
@@ -907,14 +939,69 @@ export class BrowserHelpers {
     }
   }
 
-  private async waitForClickableBackendNode(id: number, timeoutSec: number): Promise<ClickPoint> {
-    const { deadline } = this.waitDeadline(timeoutSec * 1000);
-    let lastStatus = 'not found';
-    for (;;) {
-      try {
-        const result = await this.callOnBackendNode(
-          id,
-          `async function resolveBackendClickTarget() {
+  // Checks a selector's click target once. Without `at`, it scrolls the
+  // target into view and reports its center if it is stable and unobscured;
+  // with `at`, it only reports whether the target is under that point.
+  private selectorClickProbe(selector: string, at: ClickPoint | null) {
+    return this.client.evaluateInHelperWorld(
+      `(async function resolveClickTarget(selector, at) {
+          const visible = (el) => {
+            if (!el.isConnected || el.getClientRects().length === 0) return false;
+            if (typeof el.checkVisibility === 'function') {
+              return el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true });
+            }
+            const style = getComputedStyle(el);
+            return style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0';
+          };
+          ${SHADOW_HIT_TEST_SOURCE}
+          const matches = [...document.querySelectorAll(selector)];
+          if (matches.length === 0) return { status: 'not found' };
+          const candidates = matches.filter(visible);
+          if (candidates.length === 0) return { status: 'not visible' };
+          if (candidates.length > 1) return { status: 'multiple', count: candidates.length };
+          const el = candidates[0];
+          if (el.matches(':disabled') || el.getAttribute('aria-disabled') === 'true') {
+            return { status: 'disabled' };
+          }
+          if (at) {
+            const parked = deepElementFromPoint(at.x, at.y);
+            return parked && composedContains(el, parked) ? { status: 'ready', x: at.x, y: at.y } : { status: 'off target' };
+          }
+          el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+          const before = el.getBoundingClientRect();
+          await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+          if (!el.isConnected || !visible(el)) return { status: 'detached or hidden' };
+          const after = el.getBoundingClientRect();
+          const stable =
+            Math.abs(before.x - after.x) < 0.25 &&
+            Math.abs(before.y - after.y) < 0.25 &&
+            Math.abs(before.width - after.width) < 0.25 &&
+            Math.abs(before.height - after.height) < 0.25;
+          if (!stable) return { status: 'moving' };
+          const left = Math.max(0, after.left);
+          const right = Math.min(innerWidth, after.right);
+          const top = Math.max(0, after.top);
+          const bottom = Math.min(innerHeight, after.bottom);
+          if (right <= left || bottom <= top) return { status: 'outside viewport' };
+          const x = left + (right - left) / 2;
+          const y = top + (bottom - top) / 2;
+          const hit = deepElementFromPoint(x, y);
+          if (!hit || !composedContains(el, hit)) {
+            return {
+              status: 'intercepted',
+              hit: hit ? hit.tagName.toLowerCase() : null,
+            };
+          }
+          return { status: 'ready', x, y };
+        })(${JSON.stringify(selector)}, ${JSON.stringify(at)})`,
+    ) as Promise<{ status?: string; count?: number; x?: number; y?: number }>;
+  }
+
+  // The backend-node counterpart of selectorClickProbe.
+  private backendClickProbe(id: number, at: ClickPoint | null) {
+    return this.callOnBackendNode(
+      id,
+      `async function resolveBackendClickTarget(at) {
             const el = this;
             const visible = (candidate) => {
               if (!(candidate instanceof Element) || !candidate.isConnected || candidate.getClientRects().length === 0) return false;
@@ -924,8 +1011,13 @@ export class BrowserHelpers {
               const style = getComputedStyle(candidate);
               return style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0';
             };
+            ${SHADOW_HIT_TEST_SOURCE}
             if (!visible(el)) return { status: 'not visible' };
             if (el.matches(':disabled') || el.getAttribute('aria-disabled') === 'true') return { status: 'disabled' };
+            if (at) {
+              const parked = deepElementFromPoint(at.x, at.y);
+              return parked && composedContains(el, parked) ? { status: 'ready', x: at.x, y: at.y } : { status: 'off target' };
+            }
             el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
             const before = el.getBoundingClientRect();
             await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
@@ -944,14 +1036,25 @@ export class BrowserHelpers {
             if (right <= left || bottom <= top) return { status: 'outside viewport' };
             const x = left + (right - left) / 2;
             const y = top + (bottom - top) / 2;
-            ${SHADOW_HIT_TEST_SOURCE}
             const hit = deepElementFromPoint(x, y);
             if (!hit || !composedContains(el, hit)) {
               return { status: 'intercepted', hit: hit ? hit.tagName.toLowerCase() : null };
             }
             return { status: 'ready', x, y };
           }`,
-        ) as { status?: string; x?: number; y?: number };
+      [at],
+    ) as Promise<{ status?: string; x?: number; y?: number }>;
+  }
+
+  private async waitForClickableBackendNode(
+    id: number,
+    timeoutSec: number,
+    deadline = this.waitDeadline(timeoutSec * 1000).deadline,
+  ): Promise<ClickPoint> {
+    let lastStatus = 'not found';
+    for (;;) {
+      try {
+        const result = await this.backendClickProbe(id, null);
         if (result?.status === 'ready' && typeof result.x === 'number' && typeof result.y === 'number') {
           return { x: result.x, y: result.y };
         }
@@ -1041,59 +1144,14 @@ export class BrowserHelpers {
     }
   }
 
-  private async waitForClickablePoint(selector: string, timeoutSec: number): Promise<ClickPoint> {
-    const { deadline } = this.waitDeadline(timeoutSec * 1000);
+  private async waitForClickablePoint(
+    selector: string,
+    timeoutSec: number,
+    deadline = this.waitDeadline(timeoutSec * 1000).deadline,
+  ): Promise<ClickPoint> {
     let lastStatus = 'not found';
     for (;;) {
-      const result = await this.client.evaluateInHelperWorld(
-        `(async function resolveClickTarget(selector) {
-          const visible = (el) => {
-            if (!el.isConnected || el.getClientRects().length === 0) return false;
-            if (typeof el.checkVisibility === 'function') {
-              return el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true });
-            }
-            const style = getComputedStyle(el);
-            return style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0';
-          };
-          const matches = [...document.querySelectorAll(selector)];
-          if (matches.length === 0) return { status: 'not found' };
-          const candidates = matches.filter(visible);
-          if (candidates.length === 0) return { status: 'not visible' };
-          if (candidates.length > 1) return { status: 'multiple', count: candidates.length };
-          const el = candidates[0];
-          if (el.matches(':disabled') || el.getAttribute('aria-disabled') === 'true') {
-            return { status: 'disabled' };
-          }
-          el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-          const before = el.getBoundingClientRect();
-          await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-          if (!el.isConnected || !visible(el)) return { status: 'detached or hidden' };
-          const after = el.getBoundingClientRect();
-          const stable =
-            Math.abs(before.x - after.x) < 0.25 &&
-            Math.abs(before.y - after.y) < 0.25 &&
-            Math.abs(before.width - after.width) < 0.25 &&
-            Math.abs(before.height - after.height) < 0.25;
-          if (!stable) return { status: 'moving' };
-          const left = Math.max(0, after.left);
-          const right = Math.min(innerWidth, after.right);
-          const top = Math.max(0, after.top);
-          const bottom = Math.min(innerHeight, after.bottom);
-          if (right <= left || bottom <= top) return { status: 'outside viewport' };
-          const x = left + (right - left) / 2;
-          const y = top + (bottom - top) / 2;
-          ${SHADOW_HIT_TEST_SOURCE}
-          const hit = deepElementFromPoint(x, y);
-          if (!hit || !composedContains(el, hit)) {
-            return {
-              status: 'intercepted',
-              hit: hit ? hit.tagName.toLowerCase() : null,
-            };
-          }
-          return { status: 'ready', x, y };
-        })(${JSON.stringify(selector)})`,
-      ) as { status?: string; count?: number; x?: number; y?: number };
-
+      const result = await this.selectorClickProbe(selector, null);
       if (result?.status === 'ready' && typeof result.x === 'number' && typeof result.y === 'number') {
         return { x: result.x, y: result.y };
       }
@@ -1185,8 +1243,7 @@ export class BrowserHelpers {
   }
 
   private async humanPause(ms: number): Promise<void> {
-    const budget = this.pauseBudgetMs();
-    const pause = Math.min(ms, Math.max(0, budget));
+    const pause = Math.min(ms, Math.max(0, this.pauseBudgetMs()));
     if (pause > 0) await this.waitMs(pause);
   }
 
@@ -1243,17 +1300,34 @@ export class BrowserHelpers {
   // Types each code point of text as a key press at a human cadence. pressKey
   // accepts any single code point; characters outside the US layout use CDP
   // char events with no synthetic physical key code.
+  //
+  // Time spent waiting for key command acknowledgements counts toward the gap
+  // before the next key, so slow acknowledgements do not stretch the cadence.
+  // Before each key, the remaining pauses are scaled to fit the cell's
+  // deadline after the remaining keys' commands, estimated from the
+  // acknowledgement time measured so far.
   private async typeHumanized(text: string): Promise<void> {
+    const chars = [...text];
     const schedule = typingSchedule(text, this.random);
-    const total = schedule.reduce((sum, key) => sum + key.beforeMs + key.holdMs + key.afterMs, 0);
-    const scale = budgetScale(total, this.pauseBudgetMs());
-    const scaled = (ms: number) => Math.floor(ms * scale);
-    let index = 0;
-    for (const char of text) {
-      const timing: KeyTiming = schedule[index++];
-      if (scaled(timing.beforeMs) > 0) await this.waitMs(scaled(timing.beforeMs));
-      await this.keyPress(char, undefined, scaled(timing.holdMs));
-      if (scaled(timing.afterMs) > 0) await this.waitMs(scaled(timing.afterMs));
+    const remainingPauseMs: number[] = new Array(schedule.length + 1).fill(0);
+    for (let index = schedule.length - 1; index >= 0; index--) {
+      const key = schedule[index];
+      remainingPauseMs[index] = remainingPauseMs[index + 1] + key.beforeMs + key.holdMs + key.afterMs;
+    }
+    let ackMs = 0;
+    for (let index = 0; index < chars.length; index++) {
+      const timing: KeyTiming = schedule[index];
+      const expectedAckMs = index === 0 ? 0 : (ackMs / index) * (chars.length - index);
+      const scale = budgetScale(remainingPauseMs[index], this.pauseBudgetMs() - expectedAckMs);
+      const before = Math.floor(timing.beforeMs * scale);
+      const hold = Math.floor(timing.holdMs * scale);
+      if (before > 0) await this.waitMs(before);
+      const pressStart = Date.now();
+      await this.keyPress(chars[index], undefined, hold);
+      const keyAckMs = Math.max(0, Date.now() - pressStart - hold);
+      ackMs += keyAckMs;
+      const after = Math.floor(timing.afterMs * scale) - keyAckMs;
+      if (after > 0) await this.waitMs(after);
     }
   }
 }

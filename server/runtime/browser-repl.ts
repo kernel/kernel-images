@@ -18,6 +18,7 @@ const SOCKET_PATH = process.env.BROWSER_REPL_SOCKET || '/tmp/browser-repl.sock';
 const REPL_ID = process.env.BROWSER_REPL_ID || 'unknown';
 const CDP_ENDPOINT = process.env.CDP_ENDPOINT || 'ws://127.0.0.1:9222';
 const CUSTOM_TOOLS_STATE_PATH = `${SOCKET_PATH}.custom-tools.json`;
+const CUSTOM_TOOLS_DIRTY_PATH = `${SOCKET_PATH}.custom-tools.dirty`;
 // Keep the endpoint discoverable by dynamically imported browser clients even
 // when the image relies on the runtime's default rather than an explicit env.
 process.env.CDP_ENDPOINT = CDP_ENDPOINT;
@@ -339,6 +340,7 @@ const customToolRegistry = new CustomWebMCPRegistry(
     });
   },
   publishCustomTools,
+  CUSTOM_TOOLS_DIRTY_PATH,
 );
 publishCustomTools([]);
 customToolRegistry.setErrorHandler((message) => process.stderr.write(`[custom-webmcp] ${message}\n`));

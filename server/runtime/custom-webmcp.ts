@@ -1,3 +1,4 @@
+import { existsSync, rmSync, writeFileSync } from 'node:fs';
 import type { BrowserReplCdpClient, CdpEvent, CdpTarget } from './browser-cdp-client';
 import { CustomToolDefinitions, matchesURLPattern, normalizedURL } from './custom-webmcp-definitions.ts';
 import type { AddCustomToolsInput, CustomToolDefinition, CustomToolFrameMatch, CustomToolSummary } from './custom-webmcp-definitions.ts';
@@ -71,13 +72,25 @@ export class CustomWebMCPRegistry {
   private readonly unsubscribeDisconnect: () => void;
   private onError?: (message: string) => void;
   private readonly client: BrowserReplCdpClient;
+  // Pages may hold registrations from this or an earlier REPL process until a
+  // cleanup pass succeeds. The marker file outlives an abrupt process death so
+  // the next process knows to sweep open pages; without it, an empty registry
+  // never attaches to pages at all.
+  private readonly dirtyMarkerPath?: string;
+  private dirty: boolean;
+  // Whether this connection's page records cover every open page: the last
+  // sweep tracked each page it tried, and the connection has not dropped.
+  private swept = false;
 
   constructor(
     client: BrowserReplCdpClient,
     runInvocation: <T>(signal: AbortSignal, callback: () => Promise<T>, fromPage: boolean) => Promise<T>,
     publishDefinitions: (tools: CustomToolSummary[]) => void,
+    dirtyMarkerPath?: string,
   ) {
     this.client = client;
+    this.dirtyMarkerPath = dirtyMarkerPath;
+    this.dirty = dirtyMarkerPath !== undefined && existsSync(dirtyMarkerPath);
     this.definitions = new CustomToolDefinitions(publishDefinitions);
     this.pageRuntime = new CustomWebMCPPageRuntime(client, runInvocation, (sessionId, id, revision) => {
       const targetId = this.sessions.get(sessionId);
@@ -139,19 +152,27 @@ export class CustomWebMCPRegistry {
     this.unsubscribeDisconnect();
     if (this.reconcileTimer) clearTimeout(this.reconcileTimer);
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    let settled = true;
     if (this.reconciliation) {
-      await Promise.race([
-        this.reconciliation.catch(() => undefined),
-        new Promise((resolve) => setTimeout(resolve, 500)),
+      settled = await Promise.race([
+        this.reconciliation.then(() => true, () => true),
+        new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 500)),
       ]);
     }
     this.pageRuntime.abortAll();
-    await Promise.all([...this.pages.values()].map(async (page) => {
-      await this.pageRuntime.dispose(page.sessionId, MAIN_PAGE_RUNTIME_KEY);
-      if (page.contextId !== null) await this.pageRuntime.dispose(page.sessionId, PAGE_RUNTIME_KEY, page.contextId);
-      await this.detachPage(page);
+    const pageCleanup = await Promise.all([...this.pages.values()].map(async (page) => {
+      const mainDisposed = await this.pageRuntime.dispose(page.sessionId, MAIN_PAGE_RUNTIME_KEY);
+      const isolatedDisposed = page.contextId !== null &&
+        await this.pageRuntime.dispose(page.sessionId, PAGE_RUNTIME_KEY, page.contextId);
+      const detached = await this.detachPage(page);
+      return mainDisposed && isolatedDisposed && detached;
     }));
-    await Promise.all([...this.iframeSessions.values()].map((frame) => this.detachSession(frame.sessionId)));
+    const frameCleanup = await Promise.all(
+      [...this.iframeSessions.values()].map((frame) => this.detachSession(frame.sessionId)),
+    );
+    if (settled && this.swept && pageCleanup.every(Boolean) && frameCleanup.every(Boolean)) {
+      this.setDirty(false);
+    }
     this.pages.clear();
     this.sessions.clear();
     this.iframeSessions.clear();
@@ -192,6 +213,7 @@ export class CustomWebMCPRegistry {
 
   private handleDisconnect(): void {
     this.connectionGeneration++;
+    this.swept = false;
     this.emptyRegistryCleaned = false;
     this.pages.clear();
     this.sessions.clear();
@@ -278,9 +300,10 @@ export class CustomWebMCPRegistry {
       }
     }
 
-    // Without definitions there is nothing to install, so pages are left
-    // untouched; only pages reconciled earlier are cleaned up below.
-    const reconcilable = this.definitions.size > 0 ? pages : [];
+    // With no definitions and no registrations possibly left on pages, there
+    // is nothing to install or remove, so pages are left untouched.
+    if (this.definitions.size > 0) this.setDirty(true);
+    const reconcilable = this.dirty ? pages : [];
     await Promise.all(reconcilable.map(async (target) => {
       try {
         await this.reconcilePage(target, targets);
@@ -301,12 +324,18 @@ export class CustomWebMCPRegistry {
         this.retryReconcile();
       }
     }));
+    // A page whose attachment failed has no record, so cleanup cannot reach
+    // it; the sweep is incomplete until every page has one.
+    this.swept = reconcilable.every((target) => this.pages.has(target.targetId));
 
     if (this.definitions.size === 0) {
       const cleanupGeneration = this.connectionGeneration;
       const pageCleanup = await Promise.all([...this.pages.values()].map(async (page) => {
         const mainDisposed = await this.pageRuntime.dispose(page.sessionId, MAIN_PAGE_RUNTIME_KEY);
-        const isolatedDisposed = page.contextId === null ||
+        // Without its isolated world, a page may still hold CDP tool
+        // registrations from an earlier process; only disposing that world
+        // shows they are gone.
+        const isolatedDisposed = page.contextId !== null &&
           await this.pageRuntime.dispose(page.sessionId, PAGE_RUNTIME_KEY, page.contextId);
         const detached = await this.detachPage(page);
         return mainDisposed && isolatedDisposed && detached;
@@ -318,10 +347,20 @@ export class CustomWebMCPRegistry {
       this.sessions.clear();
       this.iframeSessions.clear();
       this.iframeTargetsBySession.clear();
-      this.emptyRegistryCleaned = cleanupGeneration === this.connectionGeneration &&
+      this.emptyRegistryCleaned = cleanupGeneration === this.connectionGeneration && this.swept &&
         pageCleanup.every(Boolean) && frameCleanup.every(Boolean);
-      if (!this.emptyRegistryCleaned) this.retryReconcile();
+      this.swept = false;
+      if (this.emptyRegistryCleaned) this.setDirty(false);
+      else this.retryReconcile();
     }
+  }
+
+  private setDirty(dirty: boolean): void {
+    if (this.dirty === dirty) return;
+    this.dirty = dirty;
+    if (this.dirtyMarkerPath === undefined) return;
+    if (dirty) writeFileSync(this.dirtyMarkerPath, '', {mode: 0o600});
+    else rmSync(this.dirtyMarkerPath, {force: true});
   }
 
   private async reconcilePage(target: CdpTarget, targets: CdpTarget[]): Promise<void> {

@@ -71,3 +71,11 @@ test('budgetScale only ever shrinks pauses', () => {
   assert.equal(budgetScale(200, 50), 0.25);
   assert.equal(budgetScale(200, -10), 0);
 });
+
+test('mousePath stays bounded for very distant targets', () => {
+  const started = Date.now();
+  const path = mousePath({ x: 0, y: 0 }, { x: 1e12, y: 5 }, { width: 800, height: 600 }, seeded(5));
+  assert.ok(path.length <= 80);
+  assert.deepEqual(path.at(-1), { x: 1e12, y: 5 });
+  assert.ok(Date.now() - started < 1_000);
+});

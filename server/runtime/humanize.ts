@@ -18,6 +18,8 @@ const DISTORTION_FREQ = 0.5;
 const PATH_LENGTH_SCALE = 20;
 const MIN_POINTS = 5;
 const MAX_POINTS = 80;
+// Upper bound on curve samples, which otherwise grow with distance.
+const MAX_CURVE_SAMPLES = 2_000;
 
 function normal(random: Random, mean: number, stdDev: number): number {
   const u1 = Math.max(random(), 1e-10);
@@ -62,7 +64,10 @@ export function mousePath(
   }
   const controls = [from, ...knots, to];
 
-  const curveCount = Math.max(Math.abs(from.x - to.x), Math.abs(from.y - to.y), 2);
+  const curveCount = Math.min(
+    MAX_CURVE_SAMPLES,
+    Math.max(Math.ceil(Math.abs(from.x - to.x)), Math.ceil(Math.abs(from.y - to.y)), 2),
+  );
   const curve: Point[] = [];
   for (let i = 0; i < curveCount; i++) {
     curve.push(bezierPoint(controls, i / (curveCount - 1)));
