@@ -7,6 +7,8 @@ export interface KeyDefinition {
   shiftKeyCode?: number;
   shiftText?: string;
   location?: number;
+  // Typing this character takes Shift on a US keyboard.
+  shifted?: boolean;
 }
 
 export interface ResolvedKeyDefinition {
@@ -16,6 +18,7 @@ export interface ResolvedKeyDefinition {
   text: string;
   unmodifiedText: string;
   location: number;
+  shifted: boolean;
 }
 
 const definitions = new Map<string, KeyDefinition>();
@@ -35,6 +38,7 @@ for (let i = 0; i <= 9; i++) {
   };
   define(key, definition);
   define(`Digit${i}`, definition);
+  define(shiftedDigits[i], { ...definition, key: shiftedDigits[i], shifted: true });
 }
 
 for (let i = 0; i < 26; i++) {
@@ -47,7 +51,7 @@ for (let i = 0; i < 26; i++) {
     shiftKey: upper,
   };
   define(lower, definition);
-  define(upper, { ...definition, key: upper });
+  define(upper, { ...definition, key: upper, shifted: true });
   define(`Key${upper}`, definition);
 }
 
@@ -67,7 +71,7 @@ for (const [name, keyCode, code, key, shiftKey] of [
   const definition: KeyDefinition = { keyCode, code, key, shiftKey };
   define(name, definition);
   define(key, definition);
-  define(shiftKey, { ...definition, key: shiftKey });
+  define(shiftKey, { ...definition, key: shiftKey, shifted: true });
 }
 
 for (const [name, keyCode, code, key, location = 0, text] of [
@@ -200,6 +204,7 @@ export function resolveUSKey(input: string, shift: boolean): ResolvedKeyDefiniti
     text,
     unmodifiedText,
     location: definition.location ?? 0,
+    shifted: definition.shifted ?? false,
   };
 }
 

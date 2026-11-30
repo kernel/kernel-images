@@ -1,6 +1,7 @@
 // Human-like pointer paths and typing cadence for Browser REPL input. The
-// algorithms mirror the computer API's server/lib/mousetrajectory and
-// server/lib/typinghumanizer so both input surfaces move the same way.
+// algorithms follow the computer API's server/lib/mousetrajectory and
+// server/lib/typinghumanizer, except that typing draws a new interval for
+// every key rather than one per word.
 
 export type Random = () => number;
 
@@ -132,18 +133,18 @@ export interface KeyTiming {
   afterMs: number;
 }
 
-// Returns the timing of each code point of `text`. Keystrokes within a word
-// share an interval of 50-119 ms, split evenly between holding the key and the
-// gap after it; words are separated by a longer pause, and sentences by a
-// longer one still.
+// Returns the timing of each code point of `text`. Each keystroke takes an
+// interval of 50-119 ms, 35-65% of it holding the key and the rest in the gap
+// after it; words are separated by a longer pause, and sentences by a longer
+// one still.
 export function typingSchedule(text: string, random: Random = Math.random): KeyTiming[] {
   const schedule: KeyTiming[] = [];
   let pauseBeforeWord = 0;
   for (const chunk of splitWordChunks(text)) {
-    const interval = keystrokeInterval(random);
-    const holdMs = Math.floor(interval / 2);
     let first = true;
     for (const _ of chunk) {
+      const interval = keystrokeInterval(random);
+      const holdMs = Math.floor(interval * (0.35 + 0.3 * random()));
       schedule.push({ beforeMs: first ? pauseBeforeWord : 0, holdMs, afterMs: interval - holdMs });
       first = false;
     }

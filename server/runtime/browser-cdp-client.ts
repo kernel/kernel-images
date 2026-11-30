@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 
 export interface CdpEvent {
   method: string;
@@ -93,8 +94,19 @@ const SAFE_RETRY_METHODS = new Set([
 
 const HELPER_WORLD_NAME = 'browser-repl-helpers';
 
+export interface HelperWorld {
+  contextId: number;
+  // Handle to the world's global object; stale handles fail rather than
+  // reaching another process's context.
+  globalObjectId: string;
+  // Name of a global defined only in this world.
+  marker: string;
+}
+
+// Errors meaning a command never ran because the helper world it named no
+// longer exists, or a node resolved into another world.
 function isMissingContextError(err: unknown): boolean {
-  return /Cannot find context with specified id|Cannot find default execution context/.test(
+  return /Cannot find context with specified id|Cannot find default execution context|Could not find object with given id|Argument should belong to the same JavaScript world/.test(
     String((err as any)?.message ?? err),
   );
 }
@@ -170,9 +182,12 @@ export class BrowserReplCdpClient {
   private lastNetworkActivity = 0;
 
   // The isolated world helper code runs in on the attached target's main
-  // frame. It is valid for one document and is dropped when the main frame
-  // navigates to another.
-  private helperWorld: { sessionId: string; contextId: number } | null = null;
+  // frame, identified by a handle to its global object. Context IDs are
+  // numbered per renderer process, so after a cross-process navigation a
+  // cached ID can name another context; object IDs include the isolate, so a
+  // stale handle fails instead. The world is valid for one document and is
+  // dropped when the main frame navigates to another.
+  private helperWorld: ({ sessionId: string } & HelperWorld) | null = null;
 
   constructor(endpoint: string) {
     this.endpoint = endpoint;
@@ -765,43 +780,85 @@ export class BrowserReplCdpClient {
   // target's main frame. The world shares the page's DOM but not its
   // JavaScript globals or prototypes, so page scripts can neither observe
   // helper code nor intercept the DOM methods it calls.
-  async helperContextId(): Promise<number> {
+  async helperWorldHandle(): Promise<HelperWorld> {
     await this.ensureAttached();
     const sessionId = this.sessionId!;
-    if (this.helperWorld?.sessionId === sessionId) return this.helperWorld.contextId;
+    if (this.helperWorld?.sessionId === sessionId) return this.helperWorld;
+    // Define a random marker global in the named world before its numeric
+    // context ID is used, so the lookup below can confirm it reached this
+    // world: after a cross-process navigation the ID may name another
+    // context. The script is removed at once so later documents do not run it.
+    const marker = `__${randomUUID().replace(/-/g, '')}`;
+    const { identifier } = await this.sessionCommand<{ identifier: string }>('Page.addScriptToEvaluateOnNewDocument', {
+      source: `Object.defineProperty(globalThis, ${JSON.stringify(marker)}, { value: true });`,
+      worldName: HELPER_WORLD_NAME,
+      runImmediately: true,
+    });
+    try {
+      await this.sessionCommand('Page.removeScriptToEvaluateOnNewDocument', { identifier });
+    } catch {
+      // The script only matters for this document; a failed removal at worst
+      // defines one more unused marker in a later document's helper world.
+    }
     const { frameTree } = await this.sessionCommand<{ frameTree: { frame: { id: string } } }>('Page.getFrameTree');
     const { executionContextId } = await this.sessionCommand<{ executionContextId: number }>(
       'Page.createIsolatedWorld',
       { frameId: frameTree.frame.id, worldName: HELPER_WORLD_NAME, grantUniveralAccess: false },
     );
-    if (this.sessionId === sessionId) {
-      this.helperWorld = { sessionId, contextId: executionContextId };
+    // `this` at script top level is the real global object, which page code
+    // cannot rebind the way it can `globalThis`. The marker is a
+    // non-configurable own property, so deleting it fails only in the helper
+    // world; `delete` is syntax, so page code cannot override it. Thrown
+    // results carry an object ID too, so they are rejected first.
+    const global = await this.sessionCommand<any>('Runtime.evaluate', {
+      expression: `(delete this[${JSON.stringify(marker)}]) === false ? this : undefined`,
+      contextId: executionContextId,
+    });
+    const globalObjectId = global.result?.objectId;
+    if (global.exceptionDetails || global.result?.subtype === 'error' || typeof globalObjectId !== 'string') {
+      throw new Error('helper world lookup did not reach the helper world (Cannot find context with specified id)');
     }
-    return executionContextId;
+    const world = { contextId: executionContextId, globalObjectId, marker };
+    if (this.sessionId === sessionId) this.helperWorld = { sessionId, ...world };
+    return world;
   }
 
-  // Runs fn with the helper world's context ID, recreating the world once if
-  // its document went away before the command reached it. A missing context
-  // means the command never ran, so the retry cannot repeat side effects.
-  async withHelperContext<T>(fn: (contextId: number) => Promise<T>): Promise<T> {
-    const contextId = await this.helperContextId();
-    try {
-      return await fn(contextId);
-    } catch (err) {
-      if (!isMissingContextError(err)) throw err;
-      if (this.helperWorld?.contextId === contextId) this.helperWorld = null;
-      return fn(await this.helperContextId());
+  // Runs fn with the helper world, setting the world up again once if it went
+  // away, or a lookup reached another context, before a command ran. Those
+  // errors mean no helper code ran, so the retry cannot repeat side effects.
+  async withHelperWorld<T>(fn: (world: HelperWorld) => Promise<T>): Promise<T> {
+    for (let attempt = 0; ; attempt++) {
+      let world: HelperWorld | null = null;
+      try {
+        world = await this.helperWorldHandle();
+        return await fn(world);
+      } catch (err) {
+        if (attempt > 0 || !isMissingContextError(err)) throw err;
+        if (world && this.helperWorld?.globalObjectId === world.globalObjectId) this.helperWorld = null;
+      }
     }
   }
 
   async evaluateInHelperWorld<T = any>(expression: string): Promise<T> {
-    return this.withHelperContext((contextId) => this.evaluate<T>(this.sessionId!, expression, contextId));
+    return this.withHelperWorld(async ({ globalObjectId }) => this.decodeEvaluation<T>(
+      await this.sessionCommand<any>('Runtime.callFunctionOn', {
+        objectId: globalObjectId,
+        functionDeclaration: `function () { return (${expression}\n); }`,
+        awaitPromise: true,
+        returnByValue: true,
+      }),
+    ));
   }
 
-  async evaluate<T = any>(sessionId: string, expression: string, contextId?: number): Promise<T> {
-    const params: Record<string, unknown> = { expression, awaitPromise: true, returnByValue: true };
-    if (contextId !== undefined) params.contextId = contextId;
-    const evalRes = await this.send<any>('Runtime.evaluate', params, sessionId);
+  async evaluate<T = any>(sessionId: string, expression: string): Promise<T> {
+    return this.decodeEvaluation<T>(await this.send<any>(
+      'Runtime.evaluate',
+      { expression, awaitPromise: true, returnByValue: true },
+      sessionId,
+    ));
+  }
+
+  private decodeEvaluation<T>(evalRes: any): T {
     if (evalRes.exceptionDetails || evalRes.result?.subtype === 'error') {
       const desc =
         evalRes.result?.description ??

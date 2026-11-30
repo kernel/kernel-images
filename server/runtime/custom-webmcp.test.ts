@@ -108,12 +108,21 @@ test('a dirty marker from an earlier process sweeps pages until cleanup succeeds
 
 function recoveryClient(options: { failAttachOnce?: boolean; failWorldOnce?: boolean } = {}) {
   const sent: string[] = [];
+  const subscribers: Array<(event: any) => void> = [];
+  const emit = (method: string, params: unknown) => {
+    for (const subscriber of subscribers) subscriber({ method, params, time: Date.now() });
+  };
   let failAttach = options.failAttachOnce ?? false;
   let failWorld = options.failWorldOnce ?? false;
   const client = {
     async ensureConnected() {},
     async send(method: string) {
       sent.push(method);
+      if (method === 'Target.detachFromTarget') {
+        // Chromium reports a deliberate detach before answering it.
+        emit('Target.detachedFromTarget', { sessionId: 'session-1' });
+        return {};
+      }
       if (method === 'Target.attachToTarget') {
         if (failAttach) {
           failAttach = false;
@@ -135,10 +144,13 @@ function recoveryClient(options: { failAttachOnce?: boolean; failWorldOnce?: boo
     async listTargets() {
       return [{ targetId: 'page-1', type: 'page', title: '', url: 'https://example.com/', attached: false }];
     },
-    subscribeEvents: () => () => {},
+    subscribeEvents: (subscriber: (event: any) => void) => {
+      subscribers.push(subscriber);
+      return () => {};
+    },
     subscribeDisconnect: () => () => {},
   };
-  return { client: client as unknown as BrowserReplCdpClient, sent };
+  return { client: client as unknown as BrowserReplCdpClient, sent, emit };
 }
 
 function markedRegistry(client: BrowserReplCdpClient) {
@@ -194,4 +206,21 @@ test('a recovery sweep that could not create the isolated world keeps the marker
   assert.ok(sent.includes('Page.createIsolatedWorld'), 'the retry creates the world');
   assert.ok(!existsSync(marker));
   await registry.dispose();
+});
+
+test('a dispose after a page record was dropped keeps the marker', async () => {
+  const { client, emit } = recoveryClient();
+  const { registry, marker } = markedRegistry(client);
+  await registry.add({
+    namespace: 'probe',
+    tools: [{
+      kind: 'page',
+      match: { url_patterns: ['https://example.com/*'] },
+      tool: { name: 'title', description: 'Read the title', inputSchema: { type: 'object', properties: {} } },
+      execute: () => 'title',
+    }],
+  } as any);
+  emit('Target.detachedFromTarget', { sessionId: 'session-1' });
+  await registry.dispose();
+  assert.ok(existsSync(marker));
 });

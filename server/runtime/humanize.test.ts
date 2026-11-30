@@ -79,3 +79,15 @@ test('mousePath stays bounded for very distant targets', () => {
   assert.deepEqual(path.at(-1), { x: 1e12, y: 5 });
   assert.ok(Date.now() - started < 1_000);
 });
+
+test('typingSchedule draws a new interval for every key', () => {
+  const schedule = typingSchedule('typewriter', seeded(13));
+  const intervals = new Set(schedule.map((key) => key.holdMs + key.afterMs));
+  const holds = new Set(schedule.map((key) => key.holdMs));
+  assert.ok(intervals.size > 5, `only ${intervals.size} distinct intervals`);
+  assert.ok(holds.size > 5, `only ${holds.size} distinct holds`);
+  for (const key of schedule) {
+    const interval = key.holdMs + key.afterMs;
+    assert.ok(key.holdMs >= Math.floor(interval * 0.35) && key.holdMs <= interval * 0.65, JSON.stringify(key));
+  }
+});

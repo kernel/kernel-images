@@ -304,3 +304,100 @@ test('fillInput clearing spends no time the typing would need', async () => {
     Date.now = realNow;
   }
 });
+
+function keyEvents(commands: SentCommand[]) {
+  return commands
+    .filter((command) => command.method === 'Input.dispatchKeyEvent')
+    .map((command) => `${command.params.type}:${command.params.key}:${command.params.modifiers ?? 0}:${command.params.code}`);
+}
+
+test('shifted characters are typed with Shift held', async () => {
+  const { helpers, commands } = recordingHelpers();
+  await helpers.typeText('B!');
+  assert.deepEqual(keyEvents(commands), [
+    'rawKeyDown:Shift:8:ShiftLeft', 'keyDown:B:8:KeyB', 'char:B:8:KeyB', 'keyUp:B:8:KeyB', 'keyUp:Shift:0:ShiftLeft',
+    'rawKeyDown:Shift:8:ShiftLeft', 'keyDown:!:8:Digit1', 'char:!:8:Digit1', 'keyUp:!:8:Digit1', 'keyUp:Shift:0:ShiftLeft',
+  ]);
+  const bang = commands.find((command) => command.params?.key === '!')!;
+  assert.equal(bang.params.windowsVirtualKeyCode, 49);
+});
+
+test('a shortcut with a capital letter keeps its modifiers as given', async () => {
+  const { helpers, commands } = recordingHelpers();
+  await helpers.pressKey('A', ['Control']);
+  assert.ok(!keyEvents(commands).some((event) => event.includes('Shift')));
+});
+
+test('a Windows line break is typed as one Enter', async () => {
+  const { helpers, commands } = recordingHelpers();
+  await helpers.typeText('a\r\nb');
+  assert.deepEqual(
+    keyEvents(commands).filter((event) => event.startsWith('keyDown')).map((event) => event.split(':')[1]),
+    ['a', 'Enter', 'b'],
+  );
+});
+
+test('instant typing inserts the text with one command', async () => {
+  const { helpers, commands } = recordingHelpers();
+  await helpers.typeText('x\r\ny'.repeat(1000), { instant: true });
+  assert.deepEqual(commands.map((command) => command.method), ['Input.insertText']);
+  assert.equal(commands[0].params.text, 'x\ny'.repeat(1000));
+  await assert.rejects(helpers.typeText('x', { instant: 'yes' } as any), /typeText: instant must be a boolean/);
+});
+
+test('instant fillInput clears the field and inserts the text', async () => {
+  const { helpers, commands } = recordingHelpers();
+  await helpers.fillInput('input', 'hello', { instant: true });
+  assert.deepEqual(
+    commands.filter((command) => command.method.startsWith('Input.')).map((command) => command.method === 'Input.insertText'
+      ? 'insert' : `${command.params.type}:${command.params.key}`),
+    ['rawKeyDown:a', 'keyUp:a', 'keyDown:Backspace', 'keyUp:Backspace', 'insert'],
+  );
+});
+
+test('typing does not pause after the last key', async () => {
+  const realNow = Date.now;
+  let now = 1_000_000;
+  Date.now = () => now;
+  try {
+    const { helpers } = recordingHelpers();
+    const client = (helpers as any).client;
+    const send = client.sessionCommand;
+    let lastCommandEnd = 0;
+    client.sessionCommand = async (method: string, params?: any) => {
+      now += 10;
+      lastCommandEnd = now;
+      return send(method, params);
+    };
+    helpers.waitMs = async (ms = 0) => {
+      now += ms;
+    };
+    await helpers.typeText('abc');
+    assert.equal(now, lastCommandEnd);
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test('shifted typing fits the execution deadline including Shift', async () => {
+  // A 119ms first interval held for 77ms, then 48 intervals of 80ms, then
+  // near-maximum Shift pauses. 49 capitals at five commands each take 2.45s
+  // of acknowledgements, so the first key cannot afford any pause.
+  const draws = [0.9999, 0.999, ...Array.from({ length: 48 }, () => [0.43, 0.5]).flat(), 0.5];
+  const random = () => draws.shift() ?? 0.999;
+  const { elapsed } = await typeWithFakeClock('ABCDEFG'.repeat(7), 10, 3_000, random);
+  assert.ok(elapsed <= 2_500, `typing took ${elapsed}ms within a 3s deadline`);
+});
+
+test('without a deadline the first key keeps its pauses', async () => {
+  const { keyDowns } = await typeWithFakeClock('ab', 10, null, () => 0.999);
+  // keyDown, char and keyUp take 30ms; the 119ms interval leaves the rest.
+  assert.equal(keyDowns[1] - keyDowns[0], 119);
+});
+
+test('mixed-case typing reserves time for the commands Shift adds', async () => {
+  // 30 lowercase letters then 71 capitals at 10ms per command take 4.45s of
+  // acknowledgements; slow, long-held keys would spend the margin early.
+  const { elapsed } = await typeWithFakeClock('a'.repeat(30) + 'A'.repeat(71), 10, 5_000, () => 0.999);
+  assert.ok(elapsed <= 4_500, `typing took ${elapsed}ms within a 5s deadline`);
+});

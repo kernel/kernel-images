@@ -74,20 +74,21 @@ export const browserReplHelpRegistry = {
       example: 'await click({ backendNodeId: submit.backendNodeId });',
     },
     typeText: {
-      signature: 'typeText(text)',
+      signature: 'typeText(text, options?)',
       description:
-        'Type text into the focused element as physical-style key presses at a human typing pace, with longer pauses between words. Each Unicode code point is one key press, as in `pressKey`, so `\\n` presses Enter.',
+        'Type text into the focused element as physical-style key presses at a human typing pace, with longer pauses between words. Each Unicode code point is one key press, as in `pressKey`, so `\\n` and `\\r\\n` press Enter once; capitals and shifted symbols are typed with Shift held. Long text takes about a tenth of a second per character; `instant: true` inserts it with one `Input.insertText` command instead, which is fast but sends no key events, so pages can tell it from typing.',
+      example: 'await typeText(longJson, { instant: true });',
     },
     fillInput: {
       signature: 'fillInput(target, text, options?)',
       description:
-        'Target a selector, accessibility node, or `{backendNodeId}`; wait until visible, enabled, and editable; scroll and focus it; optionally clear it; then type at a human pace as `typeText` does. Options are `clearFirst` (default `true`) and `timeoutSec` (default `10`).',
+        'Target a selector, accessibility node, or `{backendNodeId}`; wait until visible, enabled, and editable; scroll and focus it; optionally clear it; then type at a human pace as `typeText` does. As with a person typing, `change` fires when the field loses focus, not when typing ends. Options are `clearFirst` (default `true`), `timeoutSec` (default `10`), and `instant` (default `false`; see `typeText`).',
       example: 'await fillInput("input[name=email]", "person@example.com");',
     },
     pressKey: {
       signature: 'pressKey(key, modifiers?)',
       description:
-        'Send one physical-style key-down/optional-char/key-up sequence using a US keyboard layout. Named keys are case-insensitive, aliases such as `Return`, `Esc`, and `Spacebar` are normalized, and single characters preserve case. Modifiers may be the DevTools bitfield (`1=Alt`, `2=Control`, `4=Meta`, `8=Shift`), an array such as `["Control"]`, or an object such as `{ctrl: true}`. Unknown keys and modifiers throw.',
+        'Send one physical-style key-down/optional-char/key-up sequence using a US keyboard layout. Named keys are case-insensitive, aliases such as `Return`, `Esc`, and `Spacebar` are normalized, and single characters preserve case; without modifiers, a capital or shifted symbol is pressed with Shift held. Modifiers may be the DevTools bitfield (`1=Alt`, `2=Control`, `4=Meta`, `8=Shift`), an array such as `["Control"]`, or an object such as `{ctrl: true}`. Unknown keys and modifiers throw.',
       example: 'await pressKey("Enter");',
     },
     scroll: {

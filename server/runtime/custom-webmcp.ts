@@ -191,6 +191,8 @@ export class CustomWebMCPRegistry {
       if (targetId) {
         this.sessions.delete(sessionId);
         this.pages.delete(targetId);
+        // The page's record is gone, so cleanup can no longer reach it.
+        this.swept = false;
       } else {
         const iframeTargetId = this.iframeTargetsBySession.get(sessionId);
         if (!iframeTargetId) return;
@@ -526,6 +528,10 @@ export class CustomWebMCPRegistry {
   }
 
   private async detachPage(page: PageState): Promise<boolean> {
+    // Chromium reports this deliberate detach as Target.detachedFromTarget
+    // before answering; forgetting the session first keeps that event from
+    // being treated as a page lost before cleanup.
+    this.sessions.delete(page.sessionId);
     return this.detachSession(page.sessionId);
   }
 

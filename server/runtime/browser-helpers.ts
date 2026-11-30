@@ -29,6 +29,14 @@ const SCROLL_COMMAND_TIMEOUT_MS = 5_000;
 // Leave time for helper errors to beat the destructive execution deadline.
 const EXECUTION_DEADLINE_MARGIN_MS = 500;
 
+const SHIFT_KEY = {
+  key: 'Shift',
+  code: 'ShiftLeft',
+  windowsVirtualKeyCode: 16,
+  nativeVirtualKeyCode: 16,
+  location: 1,
+};
+
 // Mean delay between pointer moves along a humanized path.
 const MOUSE_STEP_MS = 10;
 
@@ -111,6 +119,28 @@ interface WaitForEventOptions {
 interface FillInputOptions {
   clearFirst?: boolean;
   timeoutSec?: number;
+  instant?: boolean;
+}
+
+interface TypeTextOptions {
+  instant?: boolean;
+}
+
+// Number of Input.dispatchKeyEvent commands keyPress sends for one typed
+// character: key-down, char for printable text, key-up, and Shift around a
+// shifted character.
+function keyCommandCount(char: string): number {
+  const def = resolveUSKey(char, false);
+  const printable = [...def.key].length === 1 && !!def.text;
+  return (printable ? 3 : 2) + (def.shifted ? 2 : 0);
+}
+
+function instantOption(options: Record<string, unknown>, helper: string): boolean {
+  const instant = options.instant ?? false;
+  if (typeof instant !== 'boolean') {
+    throw new Error(`${helper}: instant must be a boolean`);
+  }
+  return instant;
 }
 
 function optionsObject(raw: unknown, helper: string): Record<string, unknown> {
@@ -464,11 +494,13 @@ export class BrowserHelpers {
     }
   };
 
-  typeText = async (text: string): Promise<void> => {
+  typeText = async (text: string, rawOptions?: TypeTextOptions): Promise<void> => {
     if (typeof text !== 'string') {
       throw new Error('typeText: text must be a string');
     }
-    await this.typeHumanized(text);
+    const options = optionsObject(rawOptions, 'typeText');
+    rejectUnknownOptions(options, ['instant'], 'typeText');
+    await this.typeInto(text, instantOption(options, 'typeText'));
   };
 
   fillInput = async (
@@ -486,11 +518,12 @@ export class BrowserHelpers {
       throw new Error('fillInput: text must be a string');
     }
     const options = optionsObject(rawOptions, 'fillInput');
-    rejectUnknownOptions(options, ['clearFirst', 'timeoutSec'], 'fillInput');
+    rejectUnknownOptions(options, ['clearFirst', 'timeoutSec', 'instant'], 'fillInput');
     const clearFirst = options.clearFirst ?? true;
     if (typeof clearFirst !== 'boolean') {
       throw new Error('fillInput: clearFirst must be a boolean');
     }
+    const instant = instantOption(options, 'fillInput');
     const timeoutSec = nonNegativeSeconds(options.timeoutSec, 10, 'fillInput');
     if (typeof target === 'string') {
       await this.waitForFillTarget(target, timeoutSec);
@@ -514,7 +547,7 @@ export class BrowserHelpers {
       await this.client.sessionCommand('Input.dispatchKeyEvent', { type: 'keyUp', ...selectAll });
       await this.keyPress('Backspace', undefined, 0);
     }
-    await this.typeHumanized(text);
+    await this.typeInto(text, instant);
   };
 
   private static readonly MODIFIER_BITS: Record<string, number> = {
@@ -565,6 +598,18 @@ export class BrowserHelpers {
       );
     }
 
+    // A shifted character, such as a capital or `!`, is typed with Shift
+    // held. Shortcuts and presses that already name modifiers keep them as
+    // given.
+    // Shift's lead and trail are fractions of the key's hold, so typing that
+    // scales holds down to fit a deadline scales them too.
+    const addShift = def.shifted && modifierBits === 0;
+    holdMs ??= Math.floor(keystrokeInterval(this.random) / 2);
+    if (addShift) {
+      modifierBits |= BrowserHelpers.MODIFIER_BITS.Shift;
+      await this.client.sessionCommand('Input.dispatchKeyEvent', { type: 'rawKeyDown', ...SHIFT_KEY, modifiers: modifierBits });
+      await this.humanPause(Math.floor(holdMs * (0.3 + 0.3 * this.random())));
+    }
     const base = {
       code: def.code,
       key: def.key,
@@ -577,7 +622,6 @@ export class BrowserHelpers {
     };
     const shortcut = (modifierBits & (1 | 2 | 4)) !== 0;
     const printable = [...def.key].length === 1 && !!def.text && !shortcut;
-    holdMs ??= Math.floor(keystrokeInterval(this.random) / 2);
     await this.client.sessionCommand('Input.dispatchKeyEvent', {
       ...base,
       type: 'keyDown',
@@ -592,6 +636,10 @@ export class BrowserHelpers {
     }
     await this.humanPause(holdMs);
     await this.client.sessionCommand('Input.dispatchKeyEvent', { ...base, type: 'keyUp' });
+    if (addShift) {
+      await this.humanPause(Math.floor(holdMs * (0.2 + 0.2 * this.random())));
+      await this.client.sessionCommand('Input.dispatchKeyEvent', { type: 'keyUp', ...SHIFT_KEY, modifiers: 0 });
+    }
   }
 
   scroll = async (x: number, y: number, dy = -300, dx = 0): Promise<void> => {
@@ -908,36 +956,49 @@ export class BrowserHelpers {
     functionDeclaration: string,
     args: unknown[] = [],
   ): Promise<any> {
-    const resolved = await this.client.withHelperContext((executionContextId) =>
-      this.client.sessionCommand<any>('DOM.resolveNode', { backendNodeId: id, executionContextId }),
-    );
-    const objectId = resolved.object?.objectId;
-    if (!objectId) throw new Error(`could not resolve backend node ${id}`);
-    try {
-      const result = await this.client.sessionCommand<any>('Runtime.callFunctionOn', {
-        objectId,
-        functionDeclaration,
-        arguments: args.map((value) => ({ value })),
-        awaitPromise: true,
-        returnByValue: true,
+    return this.client.withHelperWorld(async ({ contextId, marker }) => {
+      const resolved = await this.client.sessionCommand<any>('DOM.resolveNode', {
+        backendNodeId: id,
+        executionContextId: contextId,
       });
-      if (result.exceptionDetails || result.result?.subtype === 'error') {
-        const description =
-          result.result?.description ??
-          result.exceptionDetails?.exception?.description ??
-          result.exceptionDetails?.text ??
-          `backend node ${id} evaluation failed`;
-        throw new Error(description);
-      }
-      return result.result?.value;
-    } finally {
+      const objectId = resolved.object?.objectId;
+      if (!objectId) throw new Error(`could not resolve backend node ${id}`);
       try {
-        await this.client.sessionCommand('Runtime.releaseObject', { objectId });
-      } catch {
-        // The object is already gone when its target or connection closes.
+        // A context ID can name another process's context after a navigation;
+        // refuse to run unless this is the helper world. The check uses the
+        // real global object and `delete`, which page code cannot override;
+        // see BrowserReplCdpClient.helperWorldHandle.
+        const guarded = `function (...args) {
+          const global = (function () { return this; })();
+          if ((delete global[${JSON.stringify(marker)}]) !== false) throw new Error('Cannot find context with specified id');
+          return (${functionDeclaration}).apply(this, args);
+        }`;
+        const result = await this.client.sessionCommand<any>('Runtime.callFunctionOn', {
+          objectId,
+          functionDeclaration: guarded,
+          arguments: args.map((value) => ({ value })),
+          awaitPromise: true,
+          returnByValue: true,
+        });
+        if (result.exceptionDetails || result.result?.subtype === 'error') {
+          const description =
+            result.result?.description ??
+            result.exceptionDetails?.exception?.description ??
+            result.exceptionDetails?.text ??
+            `backend node ${id} evaluation failed`;
+          throw new Error(description);
+        }
+        return result.result?.value;
+      } finally {
+        try {
+          await this.client.sessionCommand('Runtime.releaseObject', { objectId });
+        } catch {
+          // The object is already gone when its target or connection closes.
+        }
       }
-    }
+    });
   }
+
 
   // Checks a selector's click target once. Without `at`, it scrolls the
   // target into view and reports its center if it is stable and unobscured;
@@ -1306,6 +1367,18 @@ export class BrowserHelpers {
   // Before each key, the remaining pauses are scaled to fit the cell's
   // deadline after the remaining keys' commands, estimated from the
   // acknowledgement time measured so far.
+  // Types text into the focused element. A Windows line break is one Enter
+  // press. `instant` inserts the text with one Input.insertText command:
+  // fast, but without key events, which pages can tell apart from typing.
+  private async typeInto(text: string, instant: boolean): Promise<void> {
+    const normalized = text.replace(/\r\n/g, '\n');
+    if (instant) {
+      if (normalized.length > 0) await this.client.sessionCommand('Input.insertText', { text: normalized });
+      return;
+    }
+    await this.typeHumanized(normalized);
+  }
+
   private async typeHumanized(text: string): Promise<void> {
     const chars = [...text];
     const schedule = typingSchedule(text, this.random);
@@ -1314,11 +1387,22 @@ export class BrowserHelpers {
       const key = schedule[index];
       remainingPauseMs[index] = remainingPauseMs[index + 1] + key.beforeMs + key.holdMs + key.afterMs;
     }
+    // Key commands still to send from each index on; a shifted character
+    // takes two more than an unshifted one.
+    const remainingCommands: number[] = new Array(chars.length + 1).fill(0);
+    for (let index = chars.length - 1; index >= 0; index--) {
+      remainingCommands[index] = remainingCommands[index + 1] + keyCommandCount(chars[index]);
+    }
     let ackMs = 0;
     for (let index = 0; index < chars.length; index++) {
       const timing: KeyTiming = schedule[index];
-      const expectedAckMs = index === 0 ? 0 : (ackMs / index) * (chars.length - index);
-      const scale = budgetScale(remainingPauseMs[index], this.pauseBudgetMs() - expectedAckMs);
+      const budget = this.pauseBudgetMs();
+      // Under a deadline, the first key takes no pauses: until one key's
+      // commands have been timed there is nothing to budget against.
+      const unmeasured = index === 0 && Number.isFinite(budget);
+      const sentCommands = remainingCommands[0] - remainingCommands[index];
+      const expectedAckMs = index === 0 ? 0 : (ackMs / sentCommands) * remainingCommands[index];
+      const scale = unmeasured ? 0 : budgetScale(remainingPauseMs[index], budget - expectedAckMs);
       const before = Math.floor(timing.beforeMs * scale);
       const hold = Math.floor(timing.holdMs * scale);
       if (before > 0) await this.waitMs(before);
@@ -1326,6 +1410,7 @@ export class BrowserHelpers {
       await this.keyPress(chars[index], undefined, hold);
       const keyAckMs = Math.max(0, Date.now() - pressStart - hold);
       ackMs += keyAckMs;
+      if (index === chars.length - 1) break;
       const after = Math.floor(timing.afterMs * scale) - keyAckMs;
       if (after > 0) await this.waitMs(after);
     }
