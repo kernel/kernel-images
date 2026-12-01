@@ -173,6 +173,7 @@ type playwrightExecutorInfo struct {
 type playwrightExecutorManager struct {
 	script        string
 	socketDir     string
+	daemonUser    string
 	responseGrace time.Duration
 	tabs          playwrightExecutorTabs
 
@@ -188,6 +189,7 @@ func newPlaywrightExecutorManager(tabs playwrightExecutorTabs) *playwrightExecut
 		tabs:          tabs,
 		script:        playwrightDaemonScript,
 		socketDir:     os.TempDir(),
+		daemonUser:    defaultChildProcessUser,
 		responseGrace: playwrightExecutorResponseGrace,
 		executors:     make(map[string]*playwrightExecutor),
 		idempotent:    newIdempotentCalls[oapi.ExecutePlaywrightCodeResponseObject](maxPlaywrightIdempotentResults, maxPlaywrightIdempotentPending),
@@ -387,7 +389,9 @@ func (m *playwrightExecutorManager) start(ctx context.Context, name string) (*pl
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	cmd.Env = append(os.Environ(), "PLAYWRIGHT_DAEMON_SOCKET="+socket)
-	configureChildProcessCmd(cmd)
+	if err := configureChildProcessCmd(cmd, m.daemonUser); err != nil {
+		return nil, fmt.Errorf("%w: %w", errPlaywrightExecutorSetup, err)
+	}
 
 	log.Info("starting playwright executor", "executor", name)
 	if err := cmd.Start(); err != nil {

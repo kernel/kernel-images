@@ -30,6 +30,10 @@ const (
 	defaultBrowserReplScript = "/usr/local/lib/browser-repl/browser-repl.js"
 	defaultBrowserReplHeapMB = 512
 
+	// defaultChildProcessUser matches the non-root user chromium-launcher drops
+	// to, so Playwright's download artifacts directory is writable by Chrome.
+	defaultChildProcessUser = "kernel"
+
 	// The daemon caps each newline-delimited request line at this size.
 	// API requests are marshaled into this wire format before they are sent.
 	maxBrowserReplRequestLineBytes = 8 * 1024 * 1024
@@ -86,6 +90,7 @@ type browserReplManager struct {
 	admission         chan struct{}
 	lifecycle         context.Context
 	stop              context.CancelCauseFunc
+	childUser         string
 	child             *browserReplChild // guarded by admission
 	customToolsMu     sync.RWMutex
 	customToolsReplID string
@@ -101,6 +106,7 @@ func newBrowserReplManager() *browserReplManager {
 		admission:  admission,
 		lifecycle:  lifecycle,
 		stop:       stop,
+		childUser:  defaultChildProcessUser,
 		idempotent: newIdempotentCalls[oapi.ExecuteBrowserReplResponseObject](maxBrowserReplIdempotentResults, maxBrowserReplIdempotentPending),
 	}
 }
@@ -293,7 +299,9 @@ func (m *browserReplManager) startLocked(ctx context.Context) error {
 		"BROWSER_REPL_SOCKET="+socketPath,
 		"BROWSER_REPL_ID="+replID,
 	)
-	configureChildProcessCmd(cmd)
+	if err := configureChildProcessCmd(cmd, m.childUser); err != nil {
+		return fmt.Errorf("failed to configure browser REPL: %w", err)
+	}
 
 	log.Info("starting browser REPL", "repl_id", replID, "socket", socketPath)
 	if err := cmd.Start(); err != nil {

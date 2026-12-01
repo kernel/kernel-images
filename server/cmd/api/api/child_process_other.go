@@ -15,7 +15,7 @@ var (
 	killSignal = syscall.SIGKILL
 )
 
-func configureChildProcessCmd(cmd *exec.Cmd) {}
+func configureChildProcessCmd(cmd *exec.Cmd, username string) error { return nil }
 
 func signalChildProcessGroup(cmd *exec.Cmd, sig syscall.Signal) error {
 	if cmd == nil || cmd.Process == nil {

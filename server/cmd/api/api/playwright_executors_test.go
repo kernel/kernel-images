@@ -116,6 +116,7 @@ func newTestPlaywrightExecutorManager(t *testing.T) (*playwrightExecutorManager,
 	m := newPlaywrightExecutorManager(tabs)
 	m.script = script
 	m.socketDir = dir
+	m.daemonUser = ""
 	m.responseGrace = 500 * time.Millisecond
 	t.Cleanup(func() { m.Shutdown(context.Background()) })
 	return m, tabs

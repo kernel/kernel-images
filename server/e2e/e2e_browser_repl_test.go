@@ -605,6 +605,52 @@ func runBrowserReplAPI(t *testing.T, image string) {
 		require.Equal(t, "undefined", replJSONWrite(t, r2), "reset must clear prior bindings")
 	})
 
+	t.Run("patchright downloads file", func(t *testing.T) {
+		r := executeBrowserRepl(t, ctx, client, instanceoapi.ExecuteBrowserReplJSONRequestBody{
+			Code: `
+				const fs = await import("node:fs");
+				const patchright = await import("patchright");
+				const pwDlBrowser = await patchright.chromium.connectOverCDP(process.env.CDP_ENDPOINT);
+				const pwDlContext = pwDlBrowser.contexts()[0];
+				const pwDlPage = await pwDlContext.newPage();
+				try {
+					const payload = "hello from repl download\n";
+					const encoded = Buffer.from(payload).toString("base64");
+					await pwDlPage.setContent(
+						'<a id="dl" href="data:application/octet-stream;base64,' + encoded + '" download="hello.txt">Download</a>'
+					);
+					const [download] = await Promise.all([
+						pwDlPage.waitForEvent("download"),
+						pwDlPage.click("#dl"),
+					]);
+					const failure = await download.failure();
+					if (failure) {
+						repl.write(JSON.stringify({ failure }));
+					} else {
+						const downloadPath = await download.path();
+						const content = fs.readFileSync(downloadPath, "utf8");
+						repl.write(JSON.stringify({
+							failure,
+							suggestedFilename: download.suggestedFilename(),
+							downloadPath,
+							content,
+						}));
+					}
+				} finally {
+					await pwDlPage.close();
+					await pwDlBrowser.close();
+				}
+			`,
+		})
+		require.True(t, r.Success, "error: %s", replError(r))
+		res, ok := replJSONWrite(t, r).(map[string]interface{})
+		require.True(t, ok, "expected object result, got %T", replJSONWrite(t, r))
+		require.Nil(t, res["failure"], "expected download to succeed, got failure=%v", res["failure"])
+		require.Equal(t, "hello.txt", res["suggestedFilename"])
+		require.NotEmpty(t, res["downloadPath"])
+		require.Equal(t, "hello from repl download\n", res["content"])
+	})
+
 	runBrowserReplTimeoutCases(t, ctx, client)
 }
 
