@@ -307,6 +307,9 @@ func TestPlaywrightExecuteAPI(t *testing.T) {
 	t.Run("Executors", func(t *testing.T) {
 		testPlaywrightExecutors(t, ctx, client)
 	})
+	t.Run("Download", func(t *testing.T) {
+		testPlaywrightDownload(t, ctx, client)
+	})
 }
 
 func TestPlaywrightExecuteTimeoutReturnsPromptlyAndRecovers(t *testing.T) {
@@ -674,4 +677,70 @@ func testPlaywrightExecutors(t *testing.T, ctx context.Context, client *instance
 	require.Equal(t, activeTab.Tab.TargetId, restarted.Tab.TargetId)
 	explicitDefault := execute("default", `return page.url();`)
 	require.Equal(t, "data:text/html,active-tab", explicitDefault.Result, `executor "default" should bind the active tab`)
+}
+
+func testPlaywrightDownload(t *testing.T, ctx context.Context, client *instanceoapi.ClientWithResponses) {
+	rsp, err := client.ExecutePlaywrightCodeWithResponse(ctx, nil, instanceoapi.ExecutePlaywrightCodeJSONRequestBody{
+		Code: `
+			const fs = await import('node:fs');
+			const os = await import('node:os');
+
+			const payload = 'hello from playwright download\n';
+			const encoded = Buffer.from(payload).toString('base64');
+			const dlPage = await context.newPage();
+			const savePath = '/tmp/playwright-download-regression.txt';
+			try {
+				await dlPage.setContent(
+					'<a id="dl" href="data:application/octet-stream;base64,' + encoded + '" download="hello.txt">Download</a>'
+				);
+				const [download] = await Promise.all([
+					dlPage.waitForEvent('download'),
+					dlPage.click('#dl'),
+				]);
+				const failure = await download.failure();
+				const username = os.userInfo().username;
+				if (failure) {
+					return { failure, username };
+				}
+				const downloadPath = await download.path();
+				const pathContent = fs.readFileSync(downloadPath, 'utf8');
+				await download.saveAs(savePath);
+				const savedContent = fs.readFileSync(savePath, 'utf8');
+				return {
+					failure,
+					username,
+					suggestedFilename: download.suggestedFilename(),
+					downloadPath,
+					pathContent,
+					savedContent,
+				};
+			} finally {
+				fs.rmSync(savePath, { force: true });
+				await dlPage.close();
+			}
+		`,
+	})
+	require.NoError(t, err, "playwright download request error: %v", err)
+	require.Equal(t, http.StatusOK, rsp.StatusCode(), "unexpected status: %s body=%s", rsp.Status(), string(rsp.Body))
+	require.NotNil(t, rsp.JSON200)
+	require.True(t, rsp.JSON200.Success, "expected success=true, got error: %v", rsp.JSON200.Error)
+
+	resultBytes, err := json.Marshal(rsp.JSON200.Result)
+	require.NoError(t, err)
+	var result struct {
+		Failure           *string `json:"failure"`
+		Username          string  `json:"username"`
+		SuggestedFilename string  `json:"suggestedFilename"`
+		DownloadPath      string  `json:"downloadPath"`
+		PathContent       string  `json:"pathContent"`
+		SavedContent      string  `json:"savedContent"`
+	}
+	require.NoError(t, json.Unmarshal(resultBytes, &result))
+
+	require.Nil(t, result.Failure, "expected download to succeed, got failure=%v (daemon user=%s)", lo.FromPtr(result.Failure), result.Username)
+	require.Equal(t, "kernel", result.Username, "expected playwright daemon to run as kernel user")
+	require.Equal(t, "hello.txt", result.SuggestedFilename)
+	require.NotEmpty(t, result.DownloadPath)
+	require.Equal(t, "hello from playwright download\n", result.PathContent)
+	require.Equal(t, "hello from playwright download\n", result.SavedContent)
 }
