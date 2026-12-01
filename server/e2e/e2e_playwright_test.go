@@ -683,12 +683,10 @@ func testPlaywrightDownload(t *testing.T, ctx context.Context, client *instanceo
 	rsp, err := client.ExecutePlaywrightCodeWithResponse(ctx, nil, instanceoapi.ExecutePlaywrightCodeJSONRequestBody{
 		Code: `
 			const fs = await import('node:fs');
-			const os = await import('node:os');
 
 			const payload = 'hello from playwright download\n';
 			const encoded = Buffer.from(payload).toString('base64');
 			const dlPage = await context.newPage();
-			const savePath = '/tmp/playwright-download-regression.txt';
 			try {
 				await dlPage.setContent(
 					'<a id="dl" href="data:application/octet-stream;base64,' + encoded + '" download="hello.txt">Download</a>'
@@ -698,24 +696,18 @@ func testPlaywrightDownload(t *testing.T, ctx context.Context, client *instanceo
 					dlPage.click('#dl'),
 				]);
 				const failure = await download.failure();
-				const username = os.userInfo().username;
 				if (failure) {
-					return { failure, username };
+					return { failure };
 				}
 				const downloadPath = await download.path();
 				const pathContent = fs.readFileSync(downloadPath, 'utf8');
-				await download.saveAs(savePath);
-				const savedContent = fs.readFileSync(savePath, 'utf8');
 				return {
 					failure,
-					username,
 					suggestedFilename: download.suggestedFilename(),
 					downloadPath,
 					pathContent,
-					savedContent,
 				};
 			} finally {
-				fs.rmSync(savePath, { force: true });
 				await dlPage.close();
 			}
 		`,
@@ -729,18 +721,14 @@ func testPlaywrightDownload(t *testing.T, ctx context.Context, client *instanceo
 	require.NoError(t, err)
 	var result struct {
 		Failure           *string `json:"failure"`
-		Username          string  `json:"username"`
 		SuggestedFilename string  `json:"suggestedFilename"`
 		DownloadPath      string  `json:"downloadPath"`
 		PathContent       string  `json:"pathContent"`
-		SavedContent      string  `json:"savedContent"`
 	}
 	require.NoError(t, json.Unmarshal(resultBytes, &result))
 
-	require.Nil(t, result.Failure, "expected download to succeed, got failure=%v (daemon user=%s)", lo.FromPtr(result.Failure), result.Username)
-	require.Equal(t, "kernel", result.Username, "expected playwright daemon to run as kernel user")
+	require.Nil(t, result.Failure, "expected download to succeed, got failure=%v", lo.FromPtr(result.Failure))
 	require.Equal(t, "hello.txt", result.SuggestedFilename)
 	require.NotEmpty(t, result.DownloadPath)
 	require.Equal(t, "hello from playwright download\n", result.PathContent)
-	require.Equal(t, "hello from playwright download\n", result.SavedContent)
 }

@@ -116,6 +116,7 @@ func newBrowserReplSvc(t *testing.T) *ApiService {
 
 	svc, err := newSvc(t, recorder.NewFFmpegManager())
 	require.NoError(t, err)
+	svc.browserRepl.childUser = ""
 	t.Cleanup(func() {
 		_ = svc.browserRepl.Shutdown(context.Background())
 	})

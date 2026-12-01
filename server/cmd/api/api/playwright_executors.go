@@ -27,10 +27,6 @@ const (
 	// not count toward maxPlaywrightExecutors.
 	defaultPlaywrightExecutor = "default"
 
-	// playwrightDaemonUser matches the non-root user chromium-launcher drops
-	// to, so Playwright's download artifacts directory is writable by Chrome.
-	playwrightDaemonUser = "kernel"
-
 	maxPlaywrightExecutors = 8
 
 	// maxPlaywrightIdempotentResults caps the responses kept for retries across
@@ -193,7 +189,7 @@ func newPlaywrightExecutorManager(tabs playwrightExecutorTabs) *playwrightExecut
 		tabs:          tabs,
 		script:        playwrightDaemonScript,
 		socketDir:     os.TempDir(),
-		daemonUser:    playwrightDaemonUser,
+		daemonUser:    defaultChildProcessUser,
 		responseGrace: playwrightExecutorResponseGrace,
 		executors:     make(map[string]*playwrightExecutor),
 		idempotent:    newIdempotentCalls[oapi.ExecutePlaywrightCodeResponseObject](maxPlaywrightIdempotentResults, maxPlaywrightIdempotentPending),
@@ -393,8 +389,7 @@ func (m *playwrightExecutorManager) start(ctx context.Context, name string) (*pl
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	cmd.Env = append(os.Environ(), "PLAYWRIGHT_DAEMON_SOCKET="+socket)
-	configureChildProcessCmd(cmd)
-	if err := configureChildProcessUser(cmd, m.daemonUser); err != nil {
+	if err := configureChildProcessCmd(cmd, m.daemonUser); err != nil {
 		return nil, fmt.Errorf("%w: %w", errPlaywrightExecutorSetup, err)
 	}
 

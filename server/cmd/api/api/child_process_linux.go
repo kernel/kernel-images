@@ -7,7 +7,6 @@ import (
 	"os"
 	"os/exec"
 	"os/user"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -19,21 +18,14 @@ var (
 )
 
 // configureChildProcessCmd puts an API-owned child (Browser REPL or Playwright
-// daemon) in its own process group so a reset or timeout also terminates its
-// subprocesses. Parent-death signaling stops the child if the API process
-// exits unexpectedly.
-func configureChildProcessCmd(cmd *exec.Cmd) {
+// daemon) in its own process group with parent-death signaling, and drops
+// privileges to username when the API runs as root and RUN_AS_ROOT is not
+// enabled (matching chromium-launcher).
+func configureChildProcessCmd(cmd *exec.Cmd, username string) error {
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		Setpgid:   true,
 		Pdeathsig: syscall.SIGKILL,
 	}
-}
-
-// configureChildProcessUser drops privileges to username when the API runs as
-// root and RUN_AS_ROOT is not enabled, matching how chromium-launcher runs
-// Chromium. When already non-root (e.g., local unit tests) or when
-// RUN_AS_ROOT=true, the child inherits the API's current credentials.
-func configureChildProcessUser(cmd *exec.Cmd, username string) error {
 	runAsRoot := strings.EqualFold(strings.TrimSpace(os.Getenv("RUN_AS_ROOT")), "true")
 	return applyChildProcessUser(cmd, username, os.Geteuid(), runAsRoot, user.Lookup)
 }
@@ -84,42 +76,17 @@ func applyChildProcessUser(
 		Groups: groups,
 	}
 
-	env := cmd.Env
-	if env == nil {
-		env = os.Environ()
+	if cmd.Env == nil {
+		cmd.Env = os.Environ()
 	}
-	cmd.Env = withUserEnv(env, u.Username, u.HomeDir)
+	cmd.Env = append(cmd.Env,
+		"USER="+u.Username,
+		"LOGNAME="+u.Username,
+	)
+	if u.HomeDir != "" {
+		cmd.Env = append(cmd.Env, "HOME="+u.HomeDir)
+	}
 	return nil
-}
-
-func withUserEnv(env []string, username, homeDir string) []string {
-	overrides := map[string]string{
-		"USER":     username,
-		"LOGNAME":  username,
-		"USERNAME": username,
-	}
-	if homeDir != "" {
-		overrides["HOME"] = homeDir
-		overrides["XDG_CONFIG_HOME"] = filepath.Join(homeDir, ".config")
-		overrides["XDG_CACHE_HOME"] = filepath.Join(homeDir, ".cache")
-	}
-
-	out := make([]string, 0, len(env)+len(overrides))
-	for _, kv := range env {
-		key, _, ok := strings.Cut(kv, "=")
-		if ok {
-			if _, replace := overrides[key]; replace {
-				continue
-			}
-		}
-		out = append(out, kv)
-	}
-	for _, key := range []string{"USER", "LOGNAME", "USERNAME", "HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME"} {
-		if val, ok := overrides[key]; ok {
-			out = append(out, key+"="+val)
-		}
-	}
-	return out
 }
 
 func signalChildProcessGroup(cmd *exec.Cmd, sig syscall.Signal) error {

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os/exec"
 	"os/user"
+	"strings"
 	"syscall"
 	"testing"
 
@@ -13,17 +14,30 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// effectiveEnv collapses an env slice with os/exec's last-value-wins semantics.
+func effectiveEnv(env []string) map[string]string {
+	out := make(map[string]string, len(env))
+	for _, kv := range env {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			out[k] = v
+		}
+	}
+	return out
+}
+
 func TestApplyChildProcessUserDropsPrivileges(t *testing.T) {
 	cmd := exec.Command("node", "daemon.js")
 	cmd.Env = []string{
 		"PATH=/usr/bin",
 		"HOME=/root",
 		"USER=root",
-		"USERNAME=root",
 		"LOGNAME=root",
 		"PLAYWRIGHT_DAEMON_SOCKET=/tmp/pw.sock",
 	}
-	configureChildProcessCmd(cmd)
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		Setpgid:   true,
+		Pdeathsig: syscall.SIGKILL,
+	}
 
 	err := applyChildProcessUser(cmd, "kernel", 0, false, func(name string) (*user.User, error) {
 		require.Equal(t, "kernel", name)
@@ -44,18 +58,12 @@ func TestApplyChildProcessUserDropsPrivileges(t *testing.T) {
 	assert.Equal(t, uint32(1000), cmd.SysProcAttr.Credential.Gid)
 	assert.Contains(t, cmd.SysProcAttr.Credential.Groups, uint32(1000))
 
-	assert.Contains(t, cmd.Env, "PATH=/usr/bin")
-	assert.Contains(t, cmd.Env, "PLAYWRIGHT_DAEMON_SOCKET=/tmp/pw.sock")
-	assert.Contains(t, cmd.Env, "HOME=/home/kernel")
-	assert.Contains(t, cmd.Env, "USER=kernel")
-	assert.Contains(t, cmd.Env, "USERNAME=kernel")
-	assert.Contains(t, cmd.Env, "LOGNAME=kernel")
-	assert.Contains(t, cmd.Env, "XDG_CONFIG_HOME=/home/kernel/.config")
-	assert.Contains(t, cmd.Env, "XDG_CACHE_HOME=/home/kernel/.cache")
-	assert.NotContains(t, cmd.Env, "HOME=/root")
-	assert.NotContains(t, cmd.Env, "USER=root")
-	assert.NotContains(t, cmd.Env, "USERNAME=root")
-	assert.NotContains(t, cmd.Env, "LOGNAME=root")
+	env := effectiveEnv(cmd.Env)
+	assert.Equal(t, "/usr/bin", env["PATH"])
+	assert.Equal(t, "/tmp/pw.sock", env["PLAYWRIGHT_DAEMON_SOCKET"])
+	assert.Equal(t, "/home/kernel", env["HOME"])
+	assert.Equal(t, "kernel", env["USER"])
+	assert.Equal(t, "kernel", env["LOGNAME"])
 }
 
 func TestApplyChildProcessUserSkipsWhenRunAsRootOrNonRoot(t *testing.T) {
@@ -66,21 +74,21 @@ func TestApplyChildProcessUserSkipsWhenRunAsRootOrNonRoot(t *testing.T) {
 
 	t.Run("runAsRoot", func(t *testing.T) {
 		cmd := exec.Command("node", "daemon.js")
-		configureChildProcessCmd(cmd)
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pdeathsig: syscall.SIGKILL}
 		require.NoError(t, applyChildProcessUser(cmd, "kernel", 0, true, failLookup))
 		assert.Nil(t, cmd.SysProcAttr.Credential)
 	})
 
 	t.Run("nonRootEUID", func(t *testing.T) {
 		cmd := exec.Command("node", "daemon.js")
-		configureChildProcessCmd(cmd)
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pdeathsig: syscall.SIGKILL}
 		require.NoError(t, applyChildProcessUser(cmd, "kernel", 1000, false, failLookup))
 		assert.Nil(t, cmd.SysProcAttr.Credential)
 	})
 
 	t.Run("emptyUsername", func(t *testing.T) {
 		cmd := exec.Command("node", "daemon.js")
-		configureChildProcessCmd(cmd)
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pdeathsig: syscall.SIGKILL}
 		require.NoError(t, applyChildProcessUser(cmd, "", 0, false, failLookup))
 		assert.Nil(t, cmd.SysProcAttr.Credential)
 	})
@@ -88,7 +96,7 @@ func TestApplyChildProcessUserSkipsWhenRunAsRootOrNonRoot(t *testing.T) {
 
 func TestApplyChildProcessUserReturnsLookupError(t *testing.T) {
 	cmd := exec.Command("node", "daemon.js")
-	configureChildProcessCmd(cmd)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pdeathsig: syscall.SIGKILL}
 	err := applyChildProcessUser(cmd, "kernel", 0, false, func(string) (*user.User, error) {
 		return nil, errors.New("no such user")
 	})
