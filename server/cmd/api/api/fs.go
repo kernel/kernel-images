@@ -104,18 +104,20 @@ func (s *ApiService) WriteFile(ctx context.Context, req oapi.WriteFileRequestObj
 		return oapi.WriteFile500JSONResponse{InternalErrorJSONResponse: oapi.InternalErrorJSONResponse{Message: "unable to create directories"}}, nil
 	}
 
-	// determine desired file mode (default 0o644)
+	// determine desired file mode (default 0o644); explicitMode is set only when the caller gave one
 	perm := os.FileMode(0o644)
+	var explicitMode *os.FileMode
 	if req.Params.Mode != nil {
 		if v, err := strconv.ParseUint(*req.Params.Mode, 8, 32); err == nil {
-			perm = os.FileMode(v)
+			m := os.FileMode(v)
+			perm, explicitMode = m, &m
 		} else {
 			log.Error("invalid mode", "mode", *req.Params.Mode)
 			return oapi.WriteFile400JSONResponse{BadRequestErrorJSONResponse: oapi.BadRequestErrorJSONResponse{Message: "invalid mode"}}, nil
 		}
 	}
 
-	// open without O_TRUNC so a failed chmod below leaves existing content untouched
+	// open without O_TRUNC; prepareWriteTarget truncates after its chmod checks, so a chmod failure leaves existing content untouched
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, perm)
 	if err != nil {
 		log.Error("failed to create file", "err", err, "path", path)
@@ -124,11 +126,7 @@ func (s *ApiService) WriteFile(ctx context.Context, req oapi.WriteFileRequestObj
 	defer f.Close()
 
 	// the perm passed to OpenFile only applies on create and is masked by the umask, so an
-	// explicit mode is applied here, before the body, and a chmod failure means nothing was written
-	var explicitMode *os.FileMode
-	if req.Params.Mode != nil {
-		explicitMode = &perm
-	}
+	// explicit mode is applied here, before the body; a failure here means no body was written
 	if err := prepareWriteTarget(f, explicitMode); err != nil {
 		log.Error("failed to prepare file for writing", "err", err, "path", path)
 		return oapi.WriteFile500JSONResponse{InternalErrorJSONResponse: oapi.InternalErrorJSONResponse{Message: "unable to prepare file for writing"}}, nil

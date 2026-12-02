@@ -828,8 +828,9 @@ func TestWriteFileFailedBodyStillAppliesMode(t *testing.T) {
 	}
 }
 
-// TestWriteFileToCharDevice verifies that writing to a non-regular file still succeeds: it is
-// not truncated, and with no mode it is not chmodded.
+// TestWriteFileToCharDevice verifies that writing to a non-regular file still succeeds
+// instead of failing on ftruncate. It passes no mode on purpose: chmodding a real device would
+// change it for every process, so TestPrepareWriteTargetOrder covers the mode case with a fake.
 func TestWriteFileToCharDevice(t *testing.T) {
 	t.Parallel()
 
@@ -846,5 +847,41 @@ func TestWriteFileToCharDevice(t *testing.T) {
 	}
 	if _, ok := resp.(oapi.WriteFile201Response); !ok {
 		t.Fatalf("unexpected response type from WriteFile: %T", resp)
+	}
+}
+
+// TestWriteFileModeClearsSpecialBits verifies that an explicit mode on an overwrite clears
+// setuid on the existing file, as the openapi description says.
+func TestWriteFileModeClearsSpecialBits(t *testing.T) {
+	t.Parallel()
+
+	svc := &ApiService{defaultRecorderID: "default"}
+	path := filepath.Join(t.TempDir(), "s.sh")
+	if err := os.WriteFile(path, []byte("old"), 0o755); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	if err := os.Chmod(path, 0o755|os.ModeSetuid); err != nil {
+		t.Fatalf("seed chmod: %v", err)
+	}
+	if info, err := os.Stat(path); err != nil || info.Mode()&os.ModeSetuid == 0 {
+		t.Skip("filesystem does not keep the setuid bit")
+	}
+	mode := "755"
+	resp, err := svc.WriteFile(context.Background(), oapi.WriteFileRequestObject{
+		Params: oapi.WriteFileParams{Path: path, Mode: &mode},
+		Body:   strings.NewReader("new"),
+	})
+	if err != nil {
+		t.Fatalf("WriteFile returned error: %v", err)
+	}
+	if _, ok := resp.(oapi.WriteFile201Response); !ok {
+		t.Fatalf("unexpected response type from WriteFile: %T", resp)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat: %v", err)
+	}
+	if info.Mode()&os.ModeSetuid != 0 || info.Mode().Perm() != 0o755 {
+		t.Fatalf("mode = %v, want -rwxr-xr-x with setuid cleared", info.Mode())
 	}
 }

@@ -713,9 +713,11 @@ paths:
       summary: Write or create a file
       description: >-
         Writes the request body to the file, creating parent directories as needed.
-        An existing file is truncated first. A 500 caused by setting the mode or
-        truncating means the body was not written. A 500 while writing the body can
-        leave the file truncated or partially written, with the requested mode applied.
+        An existing regular file is truncated first. If preparing the file fails
+        (setting the mode or truncating), the call returns 500 before the body is
+        written, and depending on the step the file may be unchanged, empty, or have a
+        partly changed mode. A 500 while writing the body can leave the file truncated
+        or partially written, with the requested mode applied.
       operationId: writeFile
       x-telemetry-category: platform
       parameters:
@@ -733,10 +735,12 @@ paths:
             type: string
             pattern: "^[0-7]{3,4}$"
           description: >-
-            Optional file mode (octal string, e.g. 644). When given, it is applied exactly
-            to regular files (not masked by the umask), including when overwriting an
-            existing file. When omitted, a new file gets 644 (subject to the umask) and an
-            existing file keeps its current mode.
+            Optional file mode (octal string, e.g. 644). When given, the permission bits of
+            a regular file are set to this value, not masked by the umask, including when
+            overwriting an existing file. Setuid, setgid and sticky bits on the file are
+            cleared, and a fourth leading digit is accepted but has no effect. When
+            omitted, a new file gets 644 (subject to the umask) and an existing file keeps
+            its current mode. Other file types are written without changing their mode.
       requestBody:
         required: true
         content:

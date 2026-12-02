@@ -66,6 +66,9 @@ func TestPrepareWriteTargetOrder(t *testing.T) {
 		{"widen checks ownership, truncates, then widens", 0o600, mode(0o644), []string{"chmod -rw-------", "truncate", "chmod -rw-r--r--"}},
 		{"mixed drops then adds", 0o640, mode(0o604), []string{"chmod -rw-------", "truncate", "chmod -rw----r--"}},
 		{"clears special bits before truncate", os.ModeSetuid | 0o755, mode(0o755), []string{"chmod -rwxr-xr-x", "truncate"}},
+		{"special bits are kept without a mode", os.ModeSetuid | 0o755, nil, []string{"truncate"}},
+		{"bits outside the chmod mask are ignored", 0o755, mode(os.FileMode(0o1755)), []string{"truncate"}},
+		{"umask-masked create is widened", 0o755, mode(0o777), []string{"chmod -rwxr-xr-x", "truncate", "chmod -rwxrwxrwx"}},
 		{"device is left alone with a mode", os.ModeDevice | os.ModeCharDevice | 0o666, mode(0o600), nil},
 		{"device is left alone without a mode", os.ModeNamedPipe | 0o666, nil, nil},
 	}

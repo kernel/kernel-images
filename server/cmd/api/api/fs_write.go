@@ -2,7 +2,8 @@ package api
 
 import "os"
 
-// writeTarget is the subset of *os.File that prepareWriteTarget uses.
+// writeTarget is the subset of *os.File that prepareWriteTarget uses. It exists so tests
+// can record the order of calls and inject failures that a real file cannot show.
 type writeTarget interface {
 	Stat() (os.FileInfo, error)
 	Chmod(os.FileMode) error
@@ -12,14 +13,19 @@ type writeTarget interface {
 // fileModeBits is the set of mode bits os.Chmod honors.
 const fileModeBits = os.ModePerm | os.ModeSetuid | os.ModeSetgid | os.ModeSticky
 
-// prepareWriteTarget truncates f before its body is written and, when mode is
-// non-nil, applies it exactly (regardless of umask). Only regular files are
+// prepareWriteTarget truncates f before its body is written and, when mode is non-nil,
+// sets its permission bits to mode regardless of umask. That also clears setuid, setgid
+// and sticky, which fileModeBits includes and mode never carries. Only regular files are
 // touched: devices, FIFOs and ttys reject ftruncate and must not be chmodded.
 //
-// Order matters. A chmod failure must happen before any content is lost, and the
-// old content must never be visible under a looser mode than the one it was
-// written with. So bits the new mode removes are dropped first (which also checks
-// ownership), then the file is truncated, then bits the new mode adds are set.
+// Order matters. Bits the new mode removes are dropped first, which also checks
+// ownership, so a chmod that is going to fail normally fails before any content is lost.
+// The file is then truncated, and bits the new mode adds are set last, so old content is
+// never visible under a looser mode than it had. If that final chmod fails, the file is
+// left empty with the tightened mode and the caller must not write the body.
+//
+// The current mode is read once and not locked: concurrent writers to the same path with
+// different modes can race, as their truncates and writes already can.
 func prepareWriteTarget(f writeTarget, mode *os.FileMode) error {
 	info, err := f.Stat()
 	if err != nil {
@@ -30,11 +36,9 @@ func prepareWriteTarget(f writeTarget, mode *os.FileMode) error {
 	}
 
 	cur := info.Mode() & fileModeBits
-	var want os.FileMode
+	want := cur
 	if mode != nil {
 		want = *mode & fileModeBits
-	} else {
-		want = cur
 	}
 
 	if want != cur {
