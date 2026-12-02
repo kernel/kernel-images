@@ -109,7 +109,9 @@ func (s *ApiService) WriteFile(ctx context.Context, req oapi.WriteFileRequestObj
 	var explicitMode *os.FileMode
 	if req.Params.Mode != nil {
 		if v, err := strconv.ParseUint(*req.Params.Mode, 8, 32); err == nil {
-			m := os.FileMode(v)
+			// the request pattern is not enforced, so keep only permission bits: special bits are
+			// documented as cleared, and Go's high mode flags (setuid etc.) must not leak in
+			m := os.FileMode(v) & os.ModePerm
 			perm, explicitMode = m, &m
 		} else {
 			log.Error("invalid mode", "mode", *req.Params.Mode)
@@ -117,7 +119,7 @@ func (s *ApiService) WriteFile(ctx context.Context, req oapi.WriteFileRequestObj
 		}
 	}
 
-	// open without O_TRUNC; prepareWriteTarget truncates after its chmod checks, so a chmod failure leaves existing content untouched
+	// open without O_TRUNC; prepareWriteTarget truncates only after the chmod that removes bits (and checks ownership) succeeded
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, perm)
 	if err != nil {
 		log.Error("failed to create file", "err", err, "path", path)

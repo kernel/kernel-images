@@ -723,42 +723,57 @@ func (r *modeProbeReader) Read(b []byte) (int, error) {
 	if !r.seen {
 		r.seen = true
 		if info, err := os.Stat(r.path); err == nil {
-			r.mode = info.Mode().Perm()
+			r.mode = info.Mode()
 		}
 	}
 	return r.data.Read(b)
 }
 
 // TestWriteFileAppliesModeBeforeBody verifies that the requested mode is already in place when
-// the body is first read, so a chmod failure can never follow a completed write.
+// the body is first read, for tightening and widening, so a chmod failure can never follow a
+// completed write.
 func TestWriteFileAppliesModeBeforeBody(t *testing.T) {
 	t.Parallel()
 
-	svc := &ApiService{defaultRecorderID: "default"}
-	path := filepath.Join(t.TempDir(), "s.sh")
-	if err := os.WriteFile(path, []byte("old"), 0o644); err != nil {
-		t.Fatalf("seed: %v", err)
-	}
-	if err := os.Chmod(path, 0o644); err != nil { // pin the mode against the umask
-		t.Fatalf("seed chmod: %v", err)
-	}
-	body := &modeProbeReader{path: path, data: strings.NewReader("new")}
-	mode := "600"
-	resp, err := svc.WriteFile(context.Background(), oapi.WriteFileRequestObject{
-		Params: oapi.WriteFileParams{Path: path, Mode: &mode},
-		Body:   body,
-	})
-	if err != nil {
-		t.Fatalf("WriteFile returned error: %v", err)
-	}
-	if _, ok := resp.(oapi.WriteFile201Response); !ok {
-		t.Fatalf("unexpected response type from WriteFile: %T", resp)
-	}
-	if !body.seen {
-		t.Fatal("body was never read")
-	}
-	if body.mode != 0o600 {
-		t.Fatalf("mode when body was first read = %o, want 600", body.mode)
+	for _, tt := range []struct {
+		name     string
+		seed     os.FileMode
+		mode     string
+		wantMode os.FileMode
+	}{
+		{"tighten", 0o644, "600", 0o600},
+		{"widen", 0o600, "644", 0o644},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			svc := &ApiService{defaultRecorderID: "default"}
+			path := filepath.Join(t.TempDir(), "s.sh")
+			if err := os.WriteFile(path, []byte("old"), tt.seed); err != nil {
+				t.Fatalf("seed: %v", err)
+			}
+			if err := os.Chmod(path, tt.seed); err != nil { // pin the mode against the umask
+				t.Fatalf("seed chmod: %v", err)
+			}
+			body := &modeProbeReader{path: path, data: strings.NewReader("new")}
+			mode := tt.mode
+			resp, err := svc.WriteFile(context.Background(), oapi.WriteFileRequestObject{
+				Params: oapi.WriteFileParams{Path: path, Mode: &mode},
+				Body:   body,
+			})
+			if err != nil {
+				t.Fatalf("WriteFile returned error: %v", err)
+			}
+			if _, ok := resp.(oapi.WriteFile201Response); !ok {
+				t.Fatalf("unexpected response type from WriteFile: %T", resp)
+			}
+			if !body.seen {
+				t.Fatal("body was never read")
+			}
+			if body.mode != tt.wantMode {
+				t.Fatalf("mode when body was first read = %o, want %o", body.mode, tt.wantMode)
+			}
+		})
 	}
 }
 
@@ -850,11 +865,33 @@ func TestWriteFileToCharDevice(t *testing.T) {
 	}
 }
 
+// setuidSurvivesTruncate reports whether this process and filesystem keep setuid across
+// ftruncate. Without CAP_FSETID the kernel strips it, which would hide a helper that never chmods.
+func setuidSurvivesTruncate(t *testing.T) bool {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "probe")
+	if err := os.WriteFile(p, []byte("x"), 0o755); err != nil {
+		t.Fatalf("probe: %v", err)
+	}
+	if err := os.Chmod(p, 0o755|os.ModeSetuid); err != nil {
+		return false
+	}
+	if err := os.Truncate(p, 0); err != nil {
+		return false
+	}
+	info, err := os.Stat(p)
+	return err == nil && info.Mode()&os.ModeSetuid != 0
+}
+
 // TestWriteFileModeClearsSpecialBits verifies that an explicit mode on an overwrite clears
-// setuid on the existing file, as the openapi description says.
+// setuid on the existing file, as the openapi description says. It only runs where the kernel
+// would otherwise keep the bit (CAP_FSETID), so that the chmod is what clears it.
 func TestWriteFileModeClearsSpecialBits(t *testing.T) {
 	t.Parallel()
 
+	if !setuidSurvivesTruncate(t) {
+		t.Skip("kernel strips setuid on truncate here, so this test cannot tell the chmod apart")
+	}
 	svc := &ApiService{defaultRecorderID: "default"}
 	path := filepath.Join(t.TempDir(), "s.sh")
 	if err := os.WriteFile(path, []byte("old"), 0o755); err != nil {
@@ -862,9 +899,6 @@ func TestWriteFileModeClearsSpecialBits(t *testing.T) {
 	}
 	if err := os.Chmod(path, 0o755|os.ModeSetuid); err != nil {
 		t.Fatalf("seed chmod: %v", err)
-	}
-	if info, err := os.Stat(path); err != nil || info.Mode()&os.ModeSetuid == 0 {
-		t.Skip("filesystem does not keep the setuid bit")
 	}
 	mode := "755"
 	resp, err := svc.WriteFile(context.Background(), oapi.WriteFileRequestObject{
@@ -883,5 +917,41 @@ func TestWriteFileModeClearsSpecialBits(t *testing.T) {
 	}
 	if info.Mode()&os.ModeSetuid != 0 || info.Mode().Perm() != 0o755 {
 		t.Fatalf("mode = %v, want -rwxr-xr-x with setuid cleared", info.Mode())
+	}
+}
+
+// TestWriteFileIgnoresModeBitsOutsidePermissions verifies that an out-of-pattern mode, which the
+// server does not reject, cannot set Go's setuid flag (1<<23) or any other non-permission bit.
+// The mode is read when the body is first read: a non-root write would strip setuid afterwards
+// and hide the bug.
+func TestWriteFileIgnoresModeBitsOutsidePermissions(t *testing.T) {
+	t.Parallel()
+
+	svc := &ApiService{defaultRecorderID: "default"}
+	for _, create := range []bool{false, true} {
+		path := filepath.Join(t.TempDir(), "s.sh")
+		if !create {
+			if err := os.WriteFile(path, []byte("old"), 0o644); err != nil {
+				t.Fatalf("seed: %v", err)
+			}
+		}
+		body := &modeProbeReader{path: path, data: strings.NewReader("new")}
+		mode := "40000755" // 1<<23 | 0755, ModeSetuid|0755 as an os.FileMode
+		resp, err := svc.WriteFile(context.Background(), oapi.WriteFileRequestObject{
+			Params: oapi.WriteFileParams{Path: path, Mode: &mode},
+			Body:   body,
+		})
+		if err != nil {
+			t.Fatalf("WriteFile returned error: %v", err)
+		}
+		if _, ok := resp.(oapi.WriteFile201Response); !ok {
+			t.Fatalf("create=%v: unexpected response type from WriteFile: %T", create, resp)
+		}
+		if !body.seen {
+			t.Fatalf("create=%v: body was never read", create)
+		}
+		if body.mode != 0o755 {
+			t.Fatalf("create=%v: mode when body was first read = %v, want -rwxr-xr-x with no special bits", create, body.mode)
+		}
 	}
 }
