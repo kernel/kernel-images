@@ -711,12 +711,93 @@ func TestWriteFileAppliesMode(t *testing.T) {
 	assertMode(0o777)
 }
 
+// modeProbeReader records the file mode at the moment the body is first read.
+type modeProbeReader struct {
+	path string
+	mode os.FileMode
+	data *strings.Reader
+	seen bool
+}
+
+func (r *modeProbeReader) Read(b []byte) (int, error) {
+	if !r.seen {
+		r.seen = true
+		if info, err := os.Stat(r.path); err == nil {
+			r.mode = info.Mode().Perm()
+		}
+	}
+	return r.data.Read(b)
+}
+
+// TestWriteFileAppliesModeBeforeBody verifies that the requested mode is already in place when
+// the body is first read, so a chmod failure can never follow a completed write.
+func TestWriteFileAppliesModeBeforeBody(t *testing.T) {
+	t.Parallel()
+
+	svc := &ApiService{defaultRecorderID: "default"}
+	path := filepath.Join(t.TempDir(), "s.sh")
+	if err := os.WriteFile(path, []byte("old"), 0o644); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	body := &modeProbeReader{path: path, data: strings.NewReader("new")}
+	mode := "600"
+	resp, err := svc.WriteFile(context.Background(), oapi.WriteFileRequestObject{
+		Params: oapi.WriteFileParams{Path: path, Mode: &mode},
+		Body:   body,
+	})
+	if err != nil {
+		t.Fatalf("WriteFile returned error: %v", err)
+	}
+	if _, ok := resp.(oapi.WriteFile201Response); !ok {
+		t.Fatalf("unexpected response type from WriteFile: %T", resp)
+	}
+	if !body.seen {
+		t.Fatal("body was never read")
+	}
+	if body.mode != 0o600 {
+		t.Fatalf("mode when body was first read = %o, want 600", body.mode)
+	}
+}
+
+// TestWriteFileOverwriteTruncates verifies that overwriting a longer file with a shorter body
+// leaves only the new content, with and without an explicit mode.
+func TestWriteFileOverwriteTruncates(t *testing.T) {
+	t.Parallel()
+
+	svc := &ApiService{defaultRecorderID: "default"}
+	path := filepath.Join(t.TempDir(), "f.txt")
+	mode := "644"
+	for _, m := range []*string{nil, &mode} {
+		if err := os.WriteFile(path, []byte("a much longer previous body"), 0o644); err != nil {
+			t.Fatalf("seed: %v", err)
+		}
+		resp, err := svc.WriteFile(context.Background(), oapi.WriteFileRequestObject{
+			Params: oapi.WriteFileParams{Path: path, Mode: m},
+			Body:   strings.NewReader("short"),
+		})
+		if err != nil {
+			t.Fatalf("WriteFile returned error: %v", err)
+		}
+		if _, ok := resp.(oapi.WriteFile201Response); !ok {
+			t.Fatalf("unexpected response type from WriteFile: %T", resp)
+		}
+		got, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read: %v", err)
+		}
+		if string(got) != "short" {
+			t.Fatalf("content = %q, want %q", got, "short")
+		}
+	}
+}
+
 type failingReader struct{}
 
 func (failingReader) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
 
-// TestWriteFileFailedBodyKeepsMode verifies that a failed body copy does not change the file mode.
-func TestWriteFileFailedBodyKeepsMode(t *testing.T) {
+// TestWriteFileFailedBodyStillAppliesMode documents that the mode is applied before the body,
+// so a failed body copy returns 500 with the new mode already in place.
+func TestWriteFileFailedBodyStillAppliesMode(t *testing.T) {
 	t.Parallel()
 
 	svc := &ApiService{defaultRecorderID: "default"}
@@ -739,7 +820,7 @@ func TestWriteFileFailedBodyKeepsMode(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat: %v", err)
 	}
-	if got := info.Mode().Perm(); got != 0o600 {
-		t.Fatalf("mode = %o, want 600 after failed write", got)
+	if got := info.Mode().Perm(); got != 0o755 {
+		t.Fatalf("mode = %o, want 755 once the mode is applied before the body", got)
 	}
 }

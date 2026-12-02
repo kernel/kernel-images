@@ -115,26 +115,39 @@ func (s *ApiService) WriteFile(ctx context.Context, req oapi.WriteFileRequestObj
 		}
 	}
 
-	// open the file with the specified permissions
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, perm)
+	// open without O_TRUNC so a failed chmod below leaves existing content untouched
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, perm)
 	if err != nil {
 		log.Error("failed to create file", "err", err, "path", path)
 		return oapi.WriteFile500JSONResponse{InternalErrorJSONResponse: oapi.InternalErrorJSONResponse{Message: "unable to create file"}}, nil
 	}
 	defer f.Close()
 
-	if _, err := io.Copy(f, req.Body); err != nil {
-		log.Error("failed to write file", "err", err, "path", path)
-		return oapi.WriteFile500JSONResponse{InternalErrorJSONResponse: oapi.InternalErrorJSONResponse{Message: "failed to write data"}}, nil
-	}
-
 	// the perm passed to OpenFile only applies on create and is masked by the umask;
-	// apply an explicit mode only after the body is written so a failed write leaves it unchanged
+	// apply an explicit mode before writing so a chmod failure means nothing was written
 	if req.Params.Mode != nil {
 		if err := f.Chmod(perm); err != nil {
 			log.Error("failed to set file mode", "err", err, "path", path)
 			return oapi.WriteFile500JSONResponse{InternalErrorJSONResponse: oapi.InternalErrorJSONResponse{Message: "unable to set file mode"}}, nil
 		}
+	}
+
+	// truncate only regular files, as O_TRUNC does (devices and FIFOs reject ftruncate)
+	info, err := f.Stat()
+	if err != nil {
+		log.Error("failed to stat file", "err", err, "path", path)
+		return oapi.WriteFile500JSONResponse{InternalErrorJSONResponse: oapi.InternalErrorJSONResponse{Message: "unable to create file"}}, nil
+	}
+	if info.Mode().IsRegular() {
+		if err := f.Truncate(0); err != nil {
+			log.Error("failed to truncate file", "err", err, "path", path)
+			return oapi.WriteFile500JSONResponse{InternalErrorJSONResponse: oapi.InternalErrorJSONResponse{Message: "unable to truncate file"}}, nil
+		}
+	}
+
+	if _, err := io.Copy(f, req.Body); err != nil {
+		log.Error("failed to write file", "err", err, "path", path)
+		return oapi.WriteFile500JSONResponse{InternalErrorJSONResponse: oapi.InternalErrorJSONResponse{Message: "failed to write data"}}, nil
 	}
 
 	return oapi.WriteFile201Response{}, nil
