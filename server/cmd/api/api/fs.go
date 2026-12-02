@@ -76,6 +76,10 @@ func (s *ApiService) ReadFile(ctx context.Context, req oapi.ReadFileRequestObjec
 		log.Error("failed to stat file", "err", err, "path", path)
 		return oapi.ReadFile500JSONResponse{InternalErrorJSONResponse: oapi.InternalErrorJSONResponse{Message: "unable to stat file"}}, nil
 	}
+	if stat.IsDir() {
+		f.Close()
+		return oapi.ReadFile400JSONResponse{BadRequestErrorJSONResponse: oapi.BadRequestErrorJSONResponse{Message: "path is a directory"}}, nil
+	}
 
 	return oapi.ReadFile200ApplicationoctetStreamResponse{
 		Body:          f,
@@ -100,24 +104,35 @@ func (s *ApiService) WriteFile(ctx context.Context, req oapi.WriteFileRequestObj
 		return oapi.WriteFile500JSONResponse{InternalErrorJSONResponse: oapi.InternalErrorJSONResponse{Message: "unable to create directories"}}, nil
 	}
 
-	// determine desired file mode (default 0o644)
+	// determine desired file mode (default 0o644); explicitMode is set only when the caller gave one
 	perm := os.FileMode(0o644)
+	var explicitMode *os.FileMode
 	if req.Params.Mode != nil {
 		if v, err := strconv.ParseUint(*req.Params.Mode, 8, 32); err == nil {
-			perm = os.FileMode(v)
+			// the request pattern is not enforced, so keep only permission bits: special bits are
+			// documented as cleared, and Go's high mode flags (setuid etc.) must not leak in
+			m := os.FileMode(v) & os.ModePerm
+			perm, explicitMode = m, &m
 		} else {
 			log.Error("invalid mode", "mode", *req.Params.Mode)
 			return oapi.WriteFile400JSONResponse{BadRequestErrorJSONResponse: oapi.BadRequestErrorJSONResponse{Message: "invalid mode"}}, nil
 		}
 	}
 
-	// open the file with the specified permissions
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, perm)
+	// open without O_TRUNC; prepareWriteTarget truncates only after the chmod that removes bits (and checks ownership) succeeded
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, perm)
 	if err != nil {
 		log.Error("failed to create file", "err", err, "path", path)
 		return oapi.WriteFile500JSONResponse{InternalErrorJSONResponse: oapi.InternalErrorJSONResponse{Message: "unable to create file"}}, nil
 	}
 	defer f.Close()
+
+	// the perm passed to OpenFile only applies on create and is masked by the umask, so an
+	// explicit mode is applied here, before the body; a failure here means no body was written
+	if err := prepareWriteTarget(f, explicitMode); err != nil {
+		log.Error("failed to prepare file for writing", "err", err, "path", path)
+		return oapi.WriteFile500JSONResponse{InternalErrorJSONResponse: oapi.InternalErrorJSONResponse{Message: "unable to prepare file for writing"}}, nil
+	}
 
 	if _, err := io.Copy(f, req.Body); err != nil {
 		log.Error("failed to write file", "err", err, "path", path)
