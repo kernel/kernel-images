@@ -123,17 +123,18 @@ func (s *ApiService) WriteFile(ctx context.Context, req oapi.WriteFileRequestObj
 	}
 	defer f.Close()
 
-	// the perm passed to OpenFile only applies on create and is masked by the umask
+	if _, err := io.Copy(f, req.Body); err != nil {
+		log.Error("failed to write file", "err", err, "path", path)
+		return oapi.WriteFile500JSONResponse{InternalErrorJSONResponse: oapi.InternalErrorJSONResponse{Message: "failed to write data"}}, nil
+	}
+
+	// the perm passed to OpenFile only applies on create and is masked by the umask;
+	// apply an explicit mode only after the body is written so a failed write leaves it unchanged
 	if req.Params.Mode != nil {
 		if err := f.Chmod(perm); err != nil {
 			log.Error("failed to set file mode", "err", err, "path", path)
 			return oapi.WriteFile500JSONResponse{InternalErrorJSONResponse: oapi.InternalErrorJSONResponse{Message: "unable to set file mode"}}, nil
 		}
-	}
-
-	if _, err := io.Copy(f, req.Body); err != nil {
-		log.Error("failed to write file", "err", err, "path", path)
-		return oapi.WriteFile500JSONResponse{InternalErrorJSONResponse: oapi.InternalErrorJSONResponse{Message: "failed to write data"}}, nil
 	}
 
 	return oapi.WriteFile201Response{}, nil

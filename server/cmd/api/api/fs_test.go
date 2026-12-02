@@ -710,3 +710,36 @@ func TestWriteFileAppliesMode(t *testing.T) {
 	write(mode("777"))
 	assertMode(0o777)
 }
+
+type failingReader struct{}
+
+func (failingReader) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
+
+// TestWriteFileFailedBodyKeepsMode verifies that a failed body copy does not change the file mode.
+func TestWriteFileFailedBodyKeepsMode(t *testing.T) {
+	t.Parallel()
+
+	svc := &ApiService{defaultRecorderID: "default"}
+	path := filepath.Join(t.TempDir(), "s.sh")
+	if err := os.WriteFile(path, []byte("old"), 0o600); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	mode := "755"
+	resp, err := svc.WriteFile(context.Background(), oapi.WriteFileRequestObject{
+		Params: oapi.WriteFileParams{Path: path, Mode: &mode},
+		Body:   failingReader{},
+	})
+	if err != nil {
+		t.Fatalf("WriteFile returned error: %v", err)
+	}
+	if _, ok := resp.(oapi.WriteFile500JSONResponse); !ok {
+		t.Fatalf("expected WriteFile500JSONResponse, got %T", resp)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat: %v", err)
+	}
+	if got := info.Mode().Perm(); got != 0o600 {
+		t.Fatalf("mode = %o, want 600 after failed write", got)
+	}
+}
