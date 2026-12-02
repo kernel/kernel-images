@@ -646,3 +646,67 @@ func TestStreamFsEventsSendsOpeningCommentBeforeEvents(t *testing.T) {
 		t.Fatalf("first bytes = %q, want the opening comment", first)
 	}
 }
+
+// TestReadFileDirectoryReturns400 verifies that reading a directory is a client error.
+func TestReadFileDirectoryReturns400(t *testing.T) {
+	t.Parallel()
+
+	svc := &ApiService{defaultRecorderID: "default"}
+	resp, err := svc.ReadFile(context.Background(), oapi.ReadFileRequestObject{Params: oapi.ReadFileParams{Path: t.TempDir()}})
+	if err != nil {
+		t.Fatalf("ReadFile returned error: %v", err)
+	}
+	if _, ok := resp.(oapi.ReadFile400JSONResponse); !ok {
+		t.Fatalf("expected ReadFile400JSONResponse for a directory, got %T", resp)
+	}
+}
+
+// TestWriteFileAppliesMode verifies that an explicit mode is applied on create and on
+// overwrite regardless of umask, and that an overwrite without mode keeps the current mode.
+func TestWriteFileAppliesMode(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	svc := &ApiService{defaultRecorderID: "default"}
+	path := filepath.Join(t.TempDir(), "s.sh")
+
+	write := func(mode *string) {
+		t.Helper()
+		resp, err := svc.WriteFile(ctx, oapi.WriteFileRequestObject{
+			Params: oapi.WriteFileParams{Path: path, Mode: mode},
+			Body:   strings.NewReader("#!/bin/sh\n"),
+		})
+		if err != nil {
+			t.Fatalf("WriteFile returned error: %v", err)
+		}
+		if _, ok := resp.(oapi.WriteFile201Response); !ok {
+			t.Fatalf("unexpected response type from WriteFile: %T", resp)
+		}
+	}
+	assertMode := func(want os.FileMode) {
+		t.Helper()
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatalf("stat: %v", err)
+		}
+		if got := info.Mode().Perm(); got != want {
+			t.Fatalf("mode = %o, want %o", got, want)
+		}
+	}
+	mode := func(s string) *string { return &s }
+
+	write(mode("644"))
+	assertMode(0o644)
+
+	write(mode("755"))
+	assertMode(0o755)
+
+	write(nil)
+	assertMode(0o755)
+
+	if err := os.Remove(path); err != nil {
+		t.Fatalf("remove: %v", err)
+	}
+	write(mode("777"))
+	assertMode(0o777)
+}
