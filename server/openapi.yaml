@@ -7671,7 +7671,7 @@ components:
       properties:
         command:
           type: string
-          description: Executable or shell command to run.
+          description: Executable to run, as a path or a name on PATH. Not run through a shell; for shell syntax, use /bin/sh with ["-c", "<script>"] in args.
         args:
           type: array
           description: Command arguments.
