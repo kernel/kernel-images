@@ -739,6 +739,9 @@ func TestWriteFileAppliesModeBeforeBody(t *testing.T) {
 	if err := os.WriteFile(path, []byte("old"), 0o644); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
+	if err := os.Chmod(path, 0o644); err != nil { // pin the mode against the umask
+		t.Fatalf("seed chmod: %v", err)
+	}
 	body := &modeProbeReader{path: path, data: strings.NewReader("new")}
 	mode := "600"
 	resp, err := svc.WriteFile(context.Background(), oapi.WriteFileRequestObject{
@@ -822,5 +825,26 @@ func TestWriteFileFailedBodyStillAppliesMode(t *testing.T) {
 	}
 	if got := info.Mode().Perm(); got != 0o755 {
 		t.Fatalf("mode = %o, want 755 once the mode is applied before the body", got)
+	}
+}
+
+// TestWriteFileToCharDevice verifies that writing to a non-regular file still succeeds: it is
+// not truncated, and with no mode it is not chmodded.
+func TestWriteFileToCharDevice(t *testing.T) {
+	t.Parallel()
+
+	if info, err := os.Stat(os.DevNull); err != nil || info.Mode().IsRegular() {
+		t.Skipf("%s is not a device here", os.DevNull)
+	}
+	svc := &ApiService{defaultRecorderID: "default"}
+	resp, err := svc.WriteFile(context.Background(), oapi.WriteFileRequestObject{
+		Params: oapi.WriteFileParams{Path: os.DevNull},
+		Body:   strings.NewReader("x"),
+	})
+	if err != nil {
+		t.Fatalf("WriteFile returned error: %v", err)
+	}
+	if _, ok := resp.(oapi.WriteFile201Response); !ok {
+		t.Fatalf("unexpected response type from WriteFile: %T", resp)
 	}
 }

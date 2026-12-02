@@ -123,26 +123,15 @@ func (s *ApiService) WriteFile(ctx context.Context, req oapi.WriteFileRequestObj
 	}
 	defer f.Close()
 
-	// the perm passed to OpenFile only applies on create and is masked by the umask;
-	// apply an explicit mode before writing so a chmod failure means nothing was written
+	// the perm passed to OpenFile only applies on create and is masked by the umask, so an
+	// explicit mode is applied here, before the body, and a chmod failure means nothing was written
+	var explicitMode *os.FileMode
 	if req.Params.Mode != nil {
-		if err := f.Chmod(perm); err != nil {
-			log.Error("failed to set file mode", "err", err, "path", path)
-			return oapi.WriteFile500JSONResponse{InternalErrorJSONResponse: oapi.InternalErrorJSONResponse{Message: "unable to set file mode"}}, nil
-		}
+		explicitMode = &perm
 	}
-
-	// truncate only regular files, as O_TRUNC does (devices and FIFOs reject ftruncate)
-	info, err := f.Stat()
-	if err != nil {
-		log.Error("failed to stat file", "err", err, "path", path)
-		return oapi.WriteFile500JSONResponse{InternalErrorJSONResponse: oapi.InternalErrorJSONResponse{Message: "unable to create file"}}, nil
-	}
-	if info.Mode().IsRegular() {
-		if err := f.Truncate(0); err != nil {
-			log.Error("failed to truncate file", "err", err, "path", path)
-			return oapi.WriteFile500JSONResponse{InternalErrorJSONResponse: oapi.InternalErrorJSONResponse{Message: "unable to truncate file"}}, nil
-		}
+	if err := prepareWriteTarget(f, explicitMode); err != nil {
+		log.Error("failed to prepare file for writing", "err", err, "path", path)
+		return oapi.WriteFile500JSONResponse{InternalErrorJSONResponse: oapi.InternalErrorJSONResponse{Message: "unable to prepare file for writing"}}, nil
 	}
 
 	if _, err := io.Copy(f, req.Body); err != nil {
