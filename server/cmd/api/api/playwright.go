@@ -30,6 +30,8 @@ type playwrightDaemonResponse struct {
 	Result     interface{} `json:"result,omitempty"`
 	Error      string      `json:"error,omitempty"`
 	Stack      string      `json:"stack,omitempty"`
+	Stdout     string      `json:"stdout,omitempty"`
+	Stderr     string      `json:"stderr,omitempty"`
 	TargetID   string      `json:"target_id,omitempty"`
 	TabCreated bool        `json:"tab_created,omitempty"`
 	TimedOut   bool        `json:"timed_out,omitempty"`
@@ -99,11 +101,20 @@ func playwrightResult(resp *playwrightDaemonResponse) oapi.ExecutePlaywrightResu
 	if resp.TargetID != "" {
 		result.Tab = &oapi.PlaywrightTab{TargetId: resp.TargetID, Created: resp.TabCreated}
 	}
+	if resp.Stdout != "" {
+		result.Stdout = &resp.Stdout
+	}
+	// stderr is what the code wrote there, followed on failure by the stack
+	// trace, as a process's stderr would read.
+	stderr := resp.Stderr
 	if resp.Success {
 		result.Result = &resp.Result
 	} else {
 		result.Error = &resp.Error
-		result.Stderr = &resp.Stack
+		stderr += resp.Stack
+	}
+	if stderr != "" || !resp.Success {
+		result.Stderr = &stderr
 	}
 	return result
 }
