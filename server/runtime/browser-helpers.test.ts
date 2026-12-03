@@ -311,15 +311,52 @@ function keyEvents(commands: SentCommand[]) {
     .map((command) => `${command.params.type}:${command.params.key}:${command.params.modifiers ?? 0}:${command.params.code}`);
 }
 
-test('shifted characters are typed with Shift held', async () => {
+test('a run of shifted characters is typed with Shift held throughout', async () => {
   const { helpers, commands } = recordingHelpers();
-  await helpers.typeText('B!');
+  await helpers.typeText('B!c');
   assert.deepEqual(keyEvents(commands), [
-    'rawKeyDown:Shift:8:ShiftLeft', 'keyDown:B:8:KeyB', 'char:B:8:KeyB', 'keyUp:B:8:KeyB', 'keyUp:Shift:0:ShiftLeft',
-    'rawKeyDown:Shift:8:ShiftLeft', 'keyDown:!:8:Digit1', 'char:!:8:Digit1', 'keyUp:!:8:Digit1', 'keyUp:Shift:0:ShiftLeft',
+    'rawKeyDown:Shift:8:ShiftLeft',
+    'keyDown:B:8:KeyB', 'char:B:8:KeyB', 'keyUp:B:8:KeyB',
+    'keyDown:!:8:Digit1', 'char:!:8:Digit1', 'keyUp:!:8:Digit1',
+    'keyUp:Shift:0:ShiftLeft',
+    'keyDown:c:0:KeyC', 'char:c:0:KeyC', 'keyUp:c:0:KeyC',
   ]);
   const bang = commands.find((command) => command.params?.key === '!')!;
   assert.equal(bang.params.windowsVirtualKeyCode, 49);
+});
+
+test('pressKey types a shifted character with Shift held', async () => {
+  const { helpers, commands } = recordingHelpers();
+  await helpers.pressKey('B');
+  assert.deepEqual(keyEvents(commands), [
+    'rawKeyDown:Shift:8:ShiftLeft', 'keyDown:B:8:KeyB', 'char:B:8:KeyB', 'keyUp:B:8:KeyB', 'keyUp:Shift:0:ShiftLeft',
+  ]);
+});
+
+// Makes the keyDown for `key` fail, as a closed connection or command
+// timeout would.
+function failKeyDown(helpers: BrowserHelpers, key: string) {
+  const client = (helpers as any).client;
+  const send = client.sessionCommand;
+  client.sessionCommand = async (method: string, params?: any) => {
+    if (params?.type === 'keyDown' && params.key === key) throw new Error('keyDown failed');
+    return send(method, params);
+  };
+}
+
+test('a failed shifted key press releases Shift', async () => {
+  const { helpers, commands } = recordingHelpers();
+  failKeyDown(helpers, 'B');
+  await assert.rejects(helpers.pressKey('B'), /^Error: keyDown failed$/);
+  assert.deepEqual(keyEvents(commands), ['rawKeyDown:Shift:8:ShiftLeft', 'keyUp:Shift:0:ShiftLeft']);
+});
+
+test('failed typing in a shifted run releases Shift', async () => {
+  const { helpers, commands } = recordingHelpers();
+  failKeyDown(helpers, 'B');
+  await assert.rejects(helpers.typeText('ABc'), /^Error: keyDown failed$/);
+  assert.equal(keyEvents(commands).at(-1), 'keyUp:Shift:0:ShiftLeft');
+  assert.ok(!keyEvents(commands).some((event) => event.includes(':c:')));
 });
 
 test('a shortcut with a capital letter keeps its modifiers as given', async () => {
@@ -395,9 +432,63 @@ test('without a deadline the first key keeps its pauses', async () => {
   assert.equal(keyDowns[1] - keyDowns[0], 119);
 });
 
+test('under a roomy deadline the first key keeps its pauses', async () => {
+  const { keyDowns } = await typeWithFakeClock('ab', 10, 60_000, () => 0.999);
+  assert.equal(keyDowns[1] - keyDowns[0], 119);
+});
+
+test('Shift pauses do not count as command acknowledgement time', async () => {
+  // Commands take the assumed 15ms each, and the deadline leaves time for
+  // all 128 of them plus 100ms beyond the unhurried typing time. Counting
+  // the early capital's Shift pauses as acknowledgement time would project
+  // them over every later command and scale the remaining pauses down.
+  const text = 'aB' + 'c'.repeat(40);
+  const unhurried = await typeWithFakeClock(text, 15, null, () => 0.999);
+  const deadline = unhurried.elapsed + 500 + 1_000 + 128 * 15 + 100;
+  const { keyDowns } = await typeWithFakeClock(text, 15, deadline, () => 0.999);
+  assert.deepEqual(keyDowns, unhurried.keyDowns);
+});
+
 test('mixed-case typing reserves time for the commands Shift adds', async () => {
   // 30 lowercase letters then 71 capitals at 10ms per command take 4.45s of
   // acknowledgements; slow, long-held keys would spend the margin early.
   const { elapsed } = await typeWithFakeClock('a'.repeat(30) + 'A'.repeat(71), 10, 5_000, () => 0.999);
   assert.ok(elapsed <= 4_500, `typing took ${elapsed}ms within a 5s deadline`);
+});
+
+test('the backend node guard rejects another world without calling into its Error', async () => {
+  let errorCalls = 0;
+  const page = vm.createContext({});
+  vm.runInContext('globalThis.Error = function () {}', page);
+  page.Error = function () {
+    errorCalls++;
+  };
+  let declaration = '';
+  const client = {
+    sessionId: 'session',
+    async withHelperWorld<T>(fn: (world: { contextId: number; marker: string }) => Promise<T>) {
+      return fn({ contextId: 1, marker: '__helperWorldMarker' });
+    },
+    async sessionCommand(method: string, params?: any) {
+      if (method === 'DOM.resolveNode') return { object: { objectId: 'node' } };
+      if (method !== 'Runtime.callFunctionOn') return {};
+      declaration = params.functionDeclaration;
+      try {
+        return { result: { type: 'object', value: vm.runInContext(`(${declaration})`, page)() } };
+      } catch (thrown) {
+        // CDP reports a thrown string by value, with no description.
+        return {
+          result: { type: typeof thrown, value: thrown },
+          exceptionDetails: { text: 'Uncaught', exception: { type: typeof thrown, value: thrown } },
+        };
+      }
+    },
+  };
+  const helpers = new BrowserHelpers(client as unknown as BrowserReplCdpClient);
+  await assert.rejects(
+    (helpers as any).callOnBackendNode(7, 'function () { return 1; }'),
+    /^Error: Cannot find context with specified id$/,
+  );
+  assert.equal(errorCalls, 0);
+  assert.ok(!/\bError\b/.test(declaration.replace('function () { return 1; }', '')));
 });

@@ -19,7 +19,7 @@ import {
   type JsOptions,
   type PageFunction,
 } from './page-evaluation.ts';
-import { resolveUSKey, supportedUSKeyNames } from './us-keyboard-layout.ts';
+import { resolveUSKey, supportedUSKeyNames, type ResolvedKeyDefinition } from './us-keyboard-layout.ts';
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 
@@ -43,6 +43,12 @@ const MOUSE_STEP_MS = 10;
 // Time humanized pauses leave for the input commands themselves when a cell's
 // execution deadline forces the pauses to shrink.
 const INPUT_COMMAND_RESERVE_MS = 1_000;
+
+// Acknowledgement time assumed for each key command before typing has timed
+// any, so the first key can be budgeted like the rest.
+const ASSUMED_KEY_COMMAND_ACK_MS = 15;
+
+const SHIFT_MODIFIER = 8;
 
 const SHADOW_HIT_TEST_SOURCE = `
   const composedContains = (ancestor, node) => {
@@ -126,13 +132,22 @@ interface TypeTextOptions {
   instant?: boolean;
 }
 
-// Number of Input.dispatchKeyEvent commands keyPress sends for one typed
-// character: key-down, char for printable text, key-up, and Shift around a
-// shifted character.
-function keyCommandCount(char: string): number {
-  const def = resolveUSKey(char, false);
-  const printable = [...def.key].length === 1 && !!def.text;
-  return (printable ? 3 : 2) + (def.shifted ? 2 : 0);
+// Number of Input.dispatchKeyEvent commands typing sends for each key:
+// key-down, char for printable text, and key-up, plus Shift's down and up at
+// the start and end of each run of shifted characters.
+function keyCommandCounts(keys: ResolvedKeyDefinition[]): number[] {
+  return keys.map((def, index) => {
+    const printable = [...def.key].length === 1 && !!def.text;
+    let count = printable ? 3 : 2;
+    if (def.shifted && !keys[index - 1]?.shifted) count++;
+    if (def.shifted && !keys[index + 1]?.shifted) count++;
+    return count;
+  });
+}
+
+// The value of a thrown string, which has no description.
+function thrownString(remote: any): string | undefined {
+  return typeof remote?.value === 'string' ? remote.value : undefined;
 }
 
 function instantOption(options: Record<string, unknown>, helper: string): boolean {
@@ -598,18 +613,29 @@ export class BrowserHelpers {
       );
     }
 
+    holdMs ??= Math.floor(keystrokeInterval(this.random) / 2);
     // A shifted character, such as a capital or `!`, is typed with Shift
     // held. Shortcuts and presses that already name modifiers keep them as
     // given.
-    // Shift's lead and trail are fractions of the key's hold, so typing that
-    // scales holds down to fit a deadline scales them too.
-    const addShift = def.shifted && modifierBits === 0;
-    holdMs ??= Math.floor(keystrokeInterval(this.random) / 2);
-    if (addShift) {
-      modifierBits |= BrowserHelpers.MODIFIER_BITS.Shift;
-      await this.client.sessionCommand('Input.dispatchKeyEvent', { type: 'rawKeyDown', ...SHIFT_KEY, modifiers: modifierBits });
-      await this.humanPause(Math.floor(holdMs * (0.3 + 0.3 * this.random())));
+    if (!def.shifted || modifierBits !== 0) {
+      await this.strokeKey(def, modifierBits, holdMs);
+      return;
     }
+    await this.shiftDown();
+    try {
+      await this.humanPause(this.shiftLeadMs(holdMs));
+      await this.strokeKey(def, SHIFT_MODIFIER, holdMs);
+      await this.humanPause(this.shiftTrailMs(holdMs));
+    } catch (err) {
+      await this.releaseShiftAfterError();
+      throw err;
+    }
+    await this.shiftUp();
+  }
+
+  // Presses and releases one key with the given modifiers already held, and
+  // returns how long it paused while holding the key.
+  private async strokeKey(def: ResolvedKeyDefinition, modifierBits: number, holdMs: number): Promise<number> {
     const base = {
       code: def.code,
       key: def.key,
@@ -634,12 +660,37 @@ export class BrowserHelpers {
         text: def.text,
       });
     }
-    await this.humanPause(holdMs);
+    const pausedMs = await this.humanPause(holdMs);
     await this.client.sessionCommand('Input.dispatchKeyEvent', { ...base, type: 'keyUp' });
-    if (addShift) {
-      await this.humanPause(Math.floor(holdMs * (0.2 + 0.2 * this.random())));
-      await this.client.sessionCommand('Input.dispatchKeyEvent', { type: 'keyUp', ...SHIFT_KEY, modifiers: 0 });
+    return pausedMs;
+  }
+
+  private async shiftDown(): Promise<void> {
+    await this.client.sessionCommand('Input.dispatchKeyEvent', { type: 'rawKeyDown', ...SHIFT_KEY, modifiers: SHIFT_MODIFIER });
+  }
+
+  private async shiftUp(): Promise<void> {
+    await this.client.sessionCommand('Input.dispatchKeyEvent', { type: 'keyUp', ...SHIFT_KEY, modifiers: 0 });
+  }
+
+  // Releases Shift after a failed key press so later input does not arrive
+  // shifted. The press's own error is the one worth reporting.
+  private async releaseShiftAfterError(): Promise<void> {
+    try {
+      await this.shiftUp();
+    } catch {
+      // The connection that failed the press usually fails the release too.
     }
+  }
+
+  // Shift's lead and trail are fractions of the key's hold, so typing that
+  // scales holds down to fit a deadline scales them too.
+  private shiftLeadMs(holdMs: number): number {
+    return Math.floor(holdMs * (0.3 + 0.3 * this.random()));
+  }
+
+  private shiftTrailMs(holdMs: number): number {
+    return Math.floor(holdMs * (0.2 + 0.2 * this.random()));
   }
 
   scroll = async (x: number, y: number, dy = -300, dx = 0): Promise<void> => {
@@ -967,10 +1018,12 @@ export class BrowserHelpers {
         // A context ID can name another process's context after a navigation;
         // refuse to run unless this is the helper world. The check uses the
         // real global object and `delete`, which page code cannot override;
-        // see BrowserReplCdpClient.helperWorldHandle.
+        // see BrowserReplCdpClient.helperWorldHandle. It throws a string
+        // because constructing an Error in the page's world would call into
+        // its Error, which page code can replace.
         const guarded = `function (...args) {
           const global = (function () { return this; })();
-          if ((delete global[${JSON.stringify(marker)}]) !== false) throw new Error('Cannot find context with specified id');
+          if ((delete global[${JSON.stringify(marker)}]) !== false) throw 'Cannot find context with specified id';
           return (${functionDeclaration}).apply(this, args);
         }`;
         const result = await this.client.sessionCommand<any>('Runtime.callFunctionOn', {
@@ -983,7 +1036,9 @@ export class BrowserHelpers {
         if (result.exceptionDetails || result.result?.subtype === 'error') {
           const description =
             result.result?.description ??
+            thrownString(result.result) ??
             result.exceptionDetails?.exception?.description ??
+            thrownString(result.exceptionDetails?.exception) ??
             result.exceptionDetails?.text ??
             `backend node ${id} evaluation failed`;
           throw new Error(description);
@@ -1303,9 +1358,13 @@ export class BrowserHelpers {
     return exec - EXECUTION_DEADLINE_MARGIN_MS - INPUT_COMMAND_RESERVE_MS - Date.now();
   }
 
-  private async humanPause(ms: number): Promise<void> {
+  // Pauses for up to ms, less if the execution deadline is near, and returns
+  // the time paused.
+  private async humanPause(ms: number): Promise<number> {
     const pause = Math.min(ms, Math.max(0, this.pauseBudgetMs()));
-    if (pause > 0) await this.waitMs(pause);
+    if (pause <= 0) return 0;
+    await this.waitMs(pause);
+    return pause;
   }
 
   // Moves the pointer to `to` along a curved, eased path from where the last
@@ -1380,39 +1439,57 @@ export class BrowserHelpers {
   }
 
   private async typeHumanized(text: string): Promise<void> {
-    const chars = [...text];
+    const keys = [...text].map((char) => resolveUSKey(char, false));
     const schedule = typingSchedule(text, this.random);
     const remainingPauseMs: number[] = new Array(schedule.length + 1).fill(0);
     for (let index = schedule.length - 1; index >= 0; index--) {
       const key = schedule[index];
       remainingPauseMs[index] = remainingPauseMs[index + 1] + key.beforeMs + key.holdMs + key.afterMs;
     }
-    // Key commands still to send from each index on; a shifted character
-    // takes two more than an unshifted one.
-    const remainingCommands: number[] = new Array(chars.length + 1).fill(0);
-    for (let index = chars.length - 1; index >= 0; index--) {
-      remainingCommands[index] = remainingCommands[index + 1] + keyCommandCount(chars[index]);
+    // Key commands still to send from each index on.
+    const commandCounts = keyCommandCounts(keys);
+    const remainingCommands: number[] = new Array(keys.length + 1).fill(0);
+    for (let index = keys.length - 1; index >= 0; index--) {
+      remainingCommands[index] = remainingCommands[index + 1] + commandCounts[index];
     }
     let ackMs = 0;
-    for (let index = 0; index < chars.length; index++) {
-      const timing: KeyTiming = schedule[index];
-      const budget = this.pauseBudgetMs();
-      // Under a deadline, the first key takes no pauses: until one key's
-      // commands have been timed there is nothing to budget against.
-      const unmeasured = index === 0 && Number.isFinite(budget);
-      const sentCommands = remainingCommands[0] - remainingCommands[index];
-      const expectedAckMs = index === 0 ? 0 : (ackMs / sentCommands) * remainingCommands[index];
-      const scale = unmeasured ? 0 : budgetScale(remainingPauseMs[index], budget - expectedAckMs);
-      const before = Math.floor(timing.beforeMs * scale);
-      const hold = Math.floor(timing.holdMs * scale);
-      if (before > 0) await this.waitMs(before);
-      const pressStart = Date.now();
-      await this.keyPress(chars[index], undefined, hold);
-      const keyAckMs = Math.max(0, Date.now() - pressStart - hold);
-      ackMs += keyAckMs;
-      if (index === chars.length - 1) break;
-      const after = Math.floor(timing.afterMs * scale) - keyAckMs;
-      if (after > 0) await this.waitMs(after);
+    // Shift stays down across a run of shifted characters, as a typist
+    // holds it through a capitalized word.
+    let shiftHeld = false;
+    try {
+      for (let index = 0; index < keys.length; index++) {
+        const timing: KeyTiming = schedule[index];
+        const def = keys[index];
+        const budget = this.pauseBudgetMs();
+        const sentCommands = remainingCommands[0] - remainingCommands[index];
+        const ackPerCommandMs = sentCommands === 0 ? ASSUMED_KEY_COMMAND_ACK_MS : ackMs / sentCommands;
+        const expectedAckMs = ackPerCommandMs * remainingCommands[index];
+        const scale = budgetScale(remainingPauseMs[index], budget - expectedAckMs);
+        const before = Math.floor(timing.beforeMs * scale);
+        const hold = Math.floor(timing.holdMs * scale);
+        if (before > 0) await this.waitMs(before);
+        const pressStart = Date.now();
+        let pausedMs = 0;
+        if (def.shifted && !shiftHeld) {
+          await this.shiftDown();
+          shiftHeld = true;
+          pausedMs += await this.humanPause(this.shiftLeadMs(hold));
+        }
+        pausedMs += await this.strokeKey(def, shiftHeld ? SHIFT_MODIFIER : 0, hold);
+        if (shiftHeld && !keys[index + 1]?.shifted) {
+          pausedMs += await this.humanPause(this.shiftTrailMs(hold));
+          await this.shiftUp();
+          shiftHeld = false;
+        }
+        const keyAckMs = Math.max(0, Date.now() - pressStart - pausedMs);
+        ackMs += keyAckMs;
+        if (index === keys.length - 1) break;
+        const after = Math.floor(timing.afterMs * scale) - keyAckMs;
+        if (after > 0) await this.waitMs(after);
+      }
+    } catch (err) {
+      if (shiftHeld) await this.releaseShiftAfterError();
+      throw err;
     }
   }
 }
