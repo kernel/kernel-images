@@ -8,7 +8,15 @@
  * Request:  { "id": string, "code": string, "timeout_ms"?: number,
  *             "executor"?: string, "target_id"?: string, "tab_created"?: boolean }
  * Response: { "id": string, "success": boolean, "result"?: any, "error"?: string, "stack"?: string,
- *             "target_id"?: string, "tab_created"?: boolean, "timed_out"?: boolean, "tab_missing"?: boolean }
+ *             "stdout"?: string, "stderr"?: string, "target_id"?: string, "tab_created"?: boolean,
+ *             "timed_out"?: boolean, "tab_missing"?: boolean }
+ *
+ * "stdout" and "stderr" are what the call's code wrote with `console`, split
+ * the way Node splits them: warn, error, trace and assert go to stderr, every
+ * other method to stdout. They are captured per call and only returned to the
+ * caller. The daemon's own stdout is not a log destination, and the global
+ * `console` discards output, so code that logs after its call ends is not
+ * written anywhere.
  *
  * "target_id" and "tab_created" in the response describe the tab `page` was
  * bound to; they are omitted if the call failed before binding one.
@@ -22,6 +30,9 @@
 
 import { createServer, Socket } from 'net';
 import { unlinkSync, existsSync } from 'fs';
+import { Console } from 'console';
+import { Writable } from 'stream';
+import { format } from 'util';
 import type { Browser, CDPSession, Page } from 'playwright-core';
 
 import { PageTargetIdCache } from './page-target-id-cache';
@@ -34,6 +45,108 @@ const KERNEL_API_ENDPOINT =
 const USE_PATCHRIGHT = process.env.PLAYWRIGHT_ENGINE !== 'playwright-core';
 const RECONNECT_DELAY_MS = 1000;
 const MAX_RECONNECT_ATTEMPTS = 10;
+const CONSOLE_OUTPUT_LIMIT_BYTES = 1024 * 1024;
+const CONSOLE_TRUNCATED_NOTICE = `[console output truncated at ${CONSOLE_OUTPUT_LIMIT_BYTES} bytes]\n`;
+
+// Daemon diagnostics go to stderr. Customer code never writes here: it gets a
+// per-call console, and the global one discards output.
+function log(...args: unknown[]): void {
+  process.stderr.write(format(...args) + '\n');
+}
+
+globalThis.console = new Console({
+  stdout: new Writable({ write: (_chunk, _encoding, callback) => callback() }),
+});
+
+// Collects one call's console output, up to CONSOLE_OUTPUT_LIMIT_BYTES across
+// both streams. Writes after close are dropped, so callbacks that outlive the
+// call are not attributed to it or to a later call.
+class ConsoleCapture {
+  readonly console: Console;
+  private chunks: Record<'stdout' | 'stderr', Buffer[]> = { stdout: [], stderr: [] };
+  private bytes = 0;
+  private truncated: 'stdout' | 'stderr' | null = null;
+  private lastStream: 'stdout' | 'stderr' = 'stdout';
+  private closed = false;
+
+  constructor() {
+    const sink = (stream: 'stdout' | 'stderr') =>
+      new Writable({
+        write: (chunk: Buffer, _encoding, callback) => {
+          this.write(stream, chunk);
+          callback();
+        },
+      });
+    this.console = new Console({ stdout: sink('stdout'), stderr: sink('stderr') });
+  }
+
+  private write(stream: 'stdout' | 'stderr', chunk: Buffer): void {
+    if (this.closed || this.truncated) return;
+    const room = CONSOLE_OUTPUT_LIMIT_BYTES - this.bytes;
+    // Output that exactly fills the cap is complete. The notice goes on the
+    // stream that filled it, once something more is dropped.
+    if (room === 0) {
+      this.truncated = this.lastStream;
+      return;
+    }
+    if (chunk.length > room) {
+      chunk = chunk.subarray(0, room);
+      this.truncated = stream;
+    }
+    this.chunks[stream].push(chunk);
+    this.bytes += chunk.length;
+    this.lastStream = stream;
+  }
+
+  // Returns the output and releases it, since the console can outlive the call
+  // (a page listener that logs, for example).
+  close(): { stdout?: string; stderr?: string } {
+    this.closed = true;
+    const read = (stream: 'stdout' | 'stderr') => {
+      if (this.chunks[stream].length === 0 && this.truncated !== stream) return undefined;
+      const output = Buffer.concat(this.chunks[stream]).toString('utf8');
+      if (this.truncated !== stream) return output;
+      return output + (output.endsWith('\n') ? '' : '\n') + CONSOLE_TRUNCATED_NOTICE;
+    };
+    const output = { stdout: read('stdout'), stderr: read('stderr') };
+    this.chunks = { stdout: [], stderr: [] };
+    return output;
+  }
+}
+
+// Node's default reporting for these prints the error message and the source
+// line that raised it, which can be customer code. Service logs get only the
+// locations of stack frames in this file: customer code controls messages,
+// function names and even the stack text, but a location that matches this
+// file carries nothing but line and column numbers. A stray
+// rejection leaves the daemon usable; an uncaught exception still exits.
+function daemonFrames(err: unknown): string {
+  let stack: unknown;
+  try {
+    stack = (err as { stack?: unknown } | null)?.stack;
+  } catch {
+    return '';
+  }
+  if (typeof stack !== 'string') return '';
+  const frames: string[] = [];
+  for (const line of stack.split('\n')) {
+    const location = /^\s+at (?:.*\()?([^()\s]+):(\d{1,7}):(\d{1,7})\)?$/.exec(line);
+    if (!location) continue;
+    const [, file, row, column] = location;
+    if (file === import.meta.url) {
+      frames.push(`    at ${file}:${row}:${column}`);
+    }
+  }
+  return frames.length > 0 ? '\n' + frames.join('\n') : '';
+}
+
+process.on('unhandledRejection', reason => {
+  log(`[playwright-daemon] unhandled promise rejection (details omitted)${daemonFrames(reason)}`);
+});
+process.on('uncaughtException', err => {
+  log(`[playwright-daemon] uncaught exception (details omitted), exiting${daemonFrames(err)}`);
+  process.exit(1);
+});
 
 let browser: Browser | null = null;
 let connecting = false;
@@ -64,6 +177,8 @@ interface ExecuteResponse {
   result?: unknown;
   error?: string;
   stack?: string;
+  stdout?: string;
+  stderr?: string;
   target_id?: string;
   tab_created?: boolean;
   timed_out?: boolean;
@@ -157,20 +272,20 @@ async function ensureBrowserConnection(): Promise<Browser> {
       pageTargetIdCache.reset();
     }
 
-    console.error(`[playwright-daemon] Connecting to CDP: ${CDP_ENDPOINT}`);
+    log(`[playwright-daemon] Connecting to CDP: ${CDP_ENDPOINT}`);
     const connectedBrowser = await chromium.connectOverCDP(CDP_ENDPOINT);
     browser = connectedBrowser;
     reconnectAttempts = 0;
 
     connectedBrowser.on('disconnected', () => {
-      console.error('[playwright-daemon] Browser disconnected');
+      log('[playwright-daemon] Browser disconnected');
       if (browser === connectedBrowser) {
         browser = null;
         pageTargetIdCache.reset();
       }
     });
 
-    console.error('[playwright-daemon] CDP connection established');
+    log('[playwright-daemon] CDP connection established');
     return connectedBrowser;
   } finally {
     connecting = false;
@@ -290,7 +405,7 @@ async function resolveActivePage(browser: Browser): Promise<Page | null> {
     }
   }
 
-  console.error(
+  log(
     `[playwright-daemon] active-tab resolution failed after ${PAGE_RESOLUTION_ATTEMPTS} attempts; ` +
       `falling back (unmatched active tabs: ${activeTabIds.join(', ') || 'none reported'})`,
   );
@@ -342,6 +457,7 @@ async function executeCode(
   request: ExecuteRequest,
   signal: AbortSignal,
   tab: BoundTab,
+  output: ConsoleCapture,
 ): Promise<ExecuteResponse> {
   const { id, code } = request;
 
@@ -412,9 +528,10 @@ async function executeCode(
     const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
     const createUserFunction = new AsyncFunction(
       'webmcp',
+      'console',
       `return async function(page, context, browser) {\n${jsCode}\n};`,
     );
-    const userFunction = await createUserFunction(webmcp);
+    const userFunction = await createUserFunction(webmcp, output.console);
     signal.throwIfAborted();
 
     const result = await userFunction(page, context, browserInstance);
@@ -479,9 +596,10 @@ function handleConnection(socket: Socket): void {
 
       const signal = AbortSignal.timeout(request.timeout_ms ?? 60000);
       const tab: BoundTab = {};
+      const output = new ConsoleCapture();
       let response: ExecuteResponse;
       try {
-        response = await withTimeout(executeCode(request, signal, tab), signal);
+        response = await withTimeout(executeCode(request, signal, tab, output), signal);
       } catch (error: any) {
         if (signal.aborted) {
           await disconnectBrowser();
@@ -498,17 +616,20 @@ function handleConnection(socket: Socket): void {
         response.target_id = tab.targetId;
         response.tab_created = tab.created;
       }
+      const { stdout, stderr } = output.close();
+      if (stdout !== undefined) response.stdout = stdout;
+      if (stderr !== undefined) response.stderr = stderr;
       socket.write(responseLine(response));
     }
   });
 
   socket.on('error', (err) => {
-    console.error('[playwright-daemon] Socket error:', err.message);
+    log('[playwright-daemon] Socket error:', err.message);
   });
 }
 
 async function shutdown(signal: string): Promise<void> {
-  console.error(`[playwright-daemon] Received ${signal}, shutting down...`);
+  log(`[playwright-daemon] Received ${signal}, shutting down...`);
 
   if (browser) {
     try {
@@ -544,19 +665,19 @@ async function main(): Promise<void> {
   const server = createServer(handleConnection);
 
   server.on('error', (err) => {
-    console.error('[playwright-daemon] Server error:', err);
+    log('[playwright-daemon] Server error:', err);
     process.exit(1);
   });
 
   server.listen(SOCKET_PATH, () => {
-    console.error(`[playwright-daemon] Listening on ${SOCKET_PATH}`);
+    log(`[playwright-daemon] Listening on ${SOCKET_PATH}`);
     ensureBrowserConnection().catch((err) => {
-      console.error('[playwright-daemon] Initial connection failed:', err.message);
+      log('[playwright-daemon] Initial connection failed:', err.message);
     });
   });
 }
 
 main().catch((err) => {
-  console.error('[playwright-daemon] Fatal error:', err);
+  log('[playwright-daemon] Fatal error:', err);
   process.exit(1);
 });

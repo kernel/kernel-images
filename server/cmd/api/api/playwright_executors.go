@@ -386,7 +386,11 @@ func (m *playwrightExecutorManager) start(ctx context.Context, name string) (*pl
 	socket := filepath.Join(m.socketDir, "playwright-executor-"+uuid.NewString()+".sock")
 
 	cmd := exec.Command("node", m.script)
-	cmd.Stdout = os.Stdout
+	// The daemon returns customer console output in each call's response, so
+	// its stdout carries nothing meant for service logs. Its stderr keeps the
+	// daemon's diagnostics; customer code can still write there directly with
+	// process.stderr.
+	cmd.Stdout = nil
 	cmd.Stderr = os.Stderr
 	cmd.Env = append(os.Environ(), "PLAYWRIGHT_DAEMON_SOCKET="+socket)
 	if err := configureChildProcessCmd(cmd, m.daemonUser); err != nil {
