@@ -134,7 +134,7 @@ async function startDaemon(t: test.TestContext) {
       await setTimeout(20);
     }
   };
-  return { call, streams, child };
+  return { call, streams, child, exited };
 }
 
 const marker = 'synthetic_console_marker_0123456789';
@@ -209,7 +209,7 @@ test('output after a call ends is dropped and its buffers are released', { timeo
 });
 
 test('unhandled errors log daemon frame locations only and leave the daemon running', { timeout: 10000 }, async t => {
-  const { call, streams, child } = await startDaemon(t);
+  const { call, streams, child, exited } = await startDaemon(t);
 
   // A rejection that settles after the call has returned, one raised by a
   // customer-named function, one with a crafted stack and one whose value
@@ -235,7 +235,7 @@ test('unhandled errors log daemon frame locations only and leave the daemon runn
   assert.ok(!streams.output.includes('12345678901234567890'), 'frame numbers are length-limited');
 
   await call(`setTimeout(() => { throw new Error(${JSON.stringify(marker)}); }, 10); return 5;`);
-  await once(child, 'exit');
+  await exited;
   assert.match(streams.output, /uncaught exception \(details omitted\), exiting\n/);
   assert.ok(!streams.output.includes(marker), `customer text reached daemon stderr: ${streams.output}`);
   assert.ok(!/\n\n/.test(streams.output), 'no blank lines for errors without daemon frames');
