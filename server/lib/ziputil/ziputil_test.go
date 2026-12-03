@@ -3,8 +3,10 @@ package ziputil
 import (
 	"archive/zip"
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -287,4 +289,100 @@ func createMaliciousZip(t *testing.T, zipPath string) {
 
 	err = zipWriter.Close()
 	require.NoError(t, err)
+}
+
+func TestZipUnzipManyFilesAndConcurrent(t *testing.T) {
+	sourceDir := t.TempDir()
+	const numFiles = 300
+	for i := 0; i < numFiles; i++ {
+		name := fmt.Sprintf("sub_%02d/file_%03d.txt", i%10, i)
+		full := filepath.Join(sourceDir, name)
+		require.NoError(t, os.MkdirAll(filepath.Dir(full), 0755))
+		require.NoError(t, os.WriteFile(full, []byte(fmt.Sprintf("content-%03d", i)), 0644))
+	}
+
+	zipBytes, err := ZipDir(sourceDir)
+	require.NoError(t, err)
+	zipPath := filepath.Join(t.TempDir(), "many.zip")
+	require.NoError(t, os.WriteFile(zipPath, zipBytes, 0644))
+
+	// Exercise pooled copy buffers concurrently under -race.
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			destDir := t.TempDir()
+			if !assert.NoError(t, Unzip(zipPath, destDir)) {
+				return
+			}
+
+			gotBytes, err := ZipDir(destDir)
+			if !assert.NoError(t, err) || !assert.NotEmpty(t, gotBytes) {
+				return
+			}
+
+			for i := 0; i < numFiles; i += 37 {
+				name := fmt.Sprintf("sub_%02d/file_%03d.txt", i%10, i)
+				data, err := os.ReadFile(filepath.Join(destDir, name))
+				if !assert.NoError(t, err) {
+					return
+				}
+				assert.Equal(t, fmt.Sprintf("content-%03d", i), string(data))
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func makeBenchmarkSourceDir(b *testing.B, numFiles, fileSize int) string {
+	b.Helper()
+	dir := b.TempDir()
+	// Compressible pseudo-extension/profile payload (JSON + JS-like repetitive text).
+	chunk := []byte(`{"id":"item","enabled":true,"url":"https://example.com/path/to/resource","payload":"abcdefghijklmnopqrstuvwxyz0123456789"}` + "\n")
+	payload := bytes.Repeat(chunk, (fileSize/len(chunk))+1)[:fileSize]
+	for i := 0; i < numFiles; i++ {
+		sub := filepath.Join(dir, "dir_"+string(rune('a'+(i%8))))
+		if err := os.MkdirAll(sub, 0755); err != nil {
+			b.Fatal(err)
+		}
+		p := filepath.Join(sub, "file_"+string(rune('a'+(i/26)%26))+string(rune('a'+(i%26)))+".json")
+		if err := os.WriteFile(p, payload, 0644); err != nil {
+			b.Fatal(err)
+		}
+	}
+	return dir
+}
+
+func BenchmarkZipDir(b *testing.B) {
+	srcDir := makeBenchmarkSourceDir(b, 100, 8*1024)
+	b.ReportAllocs()
+	for b.Loop() {
+		out, err := ZipDir(srcDir)
+		if err != nil {
+			b.Fatal(err)
+		}
+		b.SetBytes(int64(len(out)))
+	}
+}
+
+func BenchmarkUnzip(b *testing.B) {
+	srcDir := makeBenchmarkSourceDir(b, 100, 8*1024)
+	zipBytes, err := ZipDir(srcDir)
+	if err != nil {
+		b.Fatal(err)
+	}
+	zipPath := filepath.Join(b.TempDir(), "bench.zip")
+	if err := os.WriteFile(zipPath, zipBytes, 0644); err != nil {
+		b.Fatal(err)
+	}
+	destDir := b.TempDir()
+
+	b.SetBytes(int64(len(zipBytes)))
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := Unzip(zipPath, destDir); err != nil {
+			b.Fatal(err)
+		}
+	}
 }
