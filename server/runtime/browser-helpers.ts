@@ -1070,6 +1070,20 @@ export class BrowserHelpers {
             return style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0';
           };
           ${SHADOW_HIT_TEST_SOURCE}
+          // The check at the parked pointer asks about the element the last
+          // resolution chose, kept in this isolated world's globals, rather
+          // than querying the selector again: hovering can reveal more
+          // matches without moving the target.
+          if (at) {
+            const el = globalThis.__browserReplClickTarget?.deref();
+            if (!el || !visible(el)) return { status: 'detached or hidden' };
+            if (el.matches(':disabled') || el.getAttribute('aria-disabled') === 'true') {
+              return { status: 'disabled' };
+            }
+            const parked = deepElementFromPoint(at.x, at.y);
+            return parked && composedContains(el, parked) ? { status: 'ready', x: at.x, y: at.y } : { status: 'off target' };
+          }
+          globalThis.__browserReplClickTarget = undefined;
           const matches = [...document.querySelectorAll(selector)];
           if (matches.length === 0) return { status: 'not found' };
           const candidates = matches.filter(visible);
@@ -1078,10 +1092,6 @@ export class BrowserHelpers {
           const el = candidates[0];
           if (el.matches(':disabled') || el.getAttribute('aria-disabled') === 'true') {
             return { status: 'disabled' };
-          }
-          if (at) {
-            const parked = deepElementFromPoint(at.x, at.y);
-            return parked && composedContains(el, parked) ? { status: 'ready', x: at.x, y: at.y } : { status: 'off target' };
           }
           el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
           const before = el.getBoundingClientRect();
@@ -1108,6 +1118,7 @@ export class BrowserHelpers {
               hit: hit ? hit.tagName.toLowerCase() : null,
             };
           }
+          globalThis.__browserReplClickTarget = new WeakRef(el);
           return { status: 'ready', x, y };
         })(${JSON.stringify(selector)}, ${JSON.stringify(at)})`,
     ) as Promise<{ status?: string; count?: number; x?: number; y?: number }>;

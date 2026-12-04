@@ -492,3 +492,44 @@ test('the backend node guard rejects another world without calling into its Erro
   assert.equal(errorCalls, 0);
   assert.ok(!/\bError\b/.test(declaration.replace('function () { return 1; }', '')));
 });
+
+test('the check at the parked pointer ignores matches the hover revealed', async () => {
+  const rect = { x: 0, y: 0, left: 0, top: 0, right: 200, bottom: 100, width: 200, height: 100 };
+  const target = {
+    ...fakeElement({ visible: true }),
+    matches: () => false,
+    getAttribute: () => null,
+    scrollIntoView() {},
+    getBoundingClientRect: () => rect,
+  };
+  const revealed = fakeElement({ visible: true });
+  let hovered = false;
+  const page = vm.createContext({
+    WeakRef,
+    ShadowRoot: class {},
+    innerWidth: 800,
+    innerHeight: 600,
+    requestAnimationFrame: (fn: () => void) => setImmediate(fn),
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+    document: {
+      querySelectorAll: () => (hovered ? [target, revealed] : [target]),
+      elementFromPoint: () => target,
+    },
+  });
+  const client = {
+    sessionId: 'session',
+    executionDeadlineMs: null,
+    async ensureAttached() {},
+    async evaluateInHelperWorld<T>(expression: string): Promise<T> {
+      return vm.runInContext(expression, page) as T;
+    },
+    async sessionCommand(method: string, params?: any) {
+      if (method === 'Input.dispatchMouseEvent' && params.type === 'mouseMoved') hovered = true;
+      if (method === 'Page.getLayoutMetrics') return { cssLayoutViewport: { clientWidth: 800, clientHeight: 600 } };
+      return {};
+    },
+  };
+  const helpers = new BrowserHelpers(client as unknown as BrowserReplCdpClient);
+  helpers.waitMs = async () => {};
+  await helpers.click('.menu', { timeoutSec: 0 });
+});
