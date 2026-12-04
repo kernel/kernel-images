@@ -5,7 +5,9 @@ import ts from 'typescript'
 import { parseComponent } from 'vue-template-compiler'
 import createKeyboard from '../src/utils/guacamole-keyboard'
 import { TextInput, XK_BACKSPACE, XK_RETURN } from '../src/utils/text-input'
-import { TypedText, isModifier } from '../src/utils/typed-text'
+import { isModifier } from '../src/utils/typed-text'
+import * as textInput from '../src/utils/text-input'
+import { DesktopIme } from '../src/utils/desktop-ime'
 
 // Load the real component methods without mounting its media player or child components.
 const script = parseComponent(readFileSync(new URL('../src/components/video.vue', import.meta.url), 'utf8')).script!
@@ -29,6 +31,7 @@ function videoComponent() {
           Prop: noDecorator,
         }
       }
+      if (name === '~/utils/text-input') return textInput
       if (name === '~/utils/typed-text') return { isModifier }
       return {}
     },
@@ -38,17 +41,16 @@ function videoComponent() {
 }
 
 const XK_LEFT = 0xff51
-const SENTINEL = ' '
 
 // The live view in a desktop browser, as far as typing goes: the overlay
 // textarea, the Guacamole keyboard listening on it, and the remote field the
 // keys reach. Events are the ones the browser fires for a hardware keyboard and
 // for an IME; the browser applies an edit to the overlay before its input event.
-function desktop() {
+function desktop(webkitKorean = true, initial = '', maxLength = Infinity) {
   const proto = videoComponent()
 
   // the remote field: its text and caret
-  let before = ''
+  let before = initial
   let after = ''
   const keys: number[] = []
   const remoteKey = (event: string, key: number) => {
@@ -61,7 +63,7 @@ function desktop() {
       const chars = Array.from(before)
       after = (chars.pop() || '') + after
       before = chars.join('')
-    } else before += String.fromCodePoint(key & 0x00ffffff)
+    } else if ((before + after).length < maxLength) before += String.fromCodePoint(key & 0x00ffffff)
   }
 
   const listeners: Record<string, ((e: unknown) => void)[]> = {}
@@ -77,13 +79,16 @@ function desktop() {
     locked: false,
     controlling: true,
     keepText: false,
+    overlayKeys: new Set<number>(),
+    keyMap: (key: number) => key,
+    keyboard: createKeyboard(),
     _overlay: el,
     pressedMouseButtons: new Set<number>(),
     $client: { sendData: (event: string, data: { key: number }) => remoteKey(event, data.key) },
     unmuteOnInteraction: () => {},
     sendMousePos: () => {},
   }
-  for (const name of ['overlayTyped', 'inputEnabled']) {
+  for (const name of ['desktopDraft', 'imePreview', 'focusLive', 'inputEnabled']) {
     Object.defineProperty(ctx, name, { get: () => Object.getOwnPropertyDescriptor(proto, name)!.get!.call(ctx) })
   }
   for (const name of Object.getOwnPropertyNames(proto)) {
@@ -92,28 +97,14 @@ function desktop() {
       ctx[name] = descriptor.value.bind(ctx)
     }
   }
-  // wired as the component wires them when it mounts
-  ctx.textInput = new TextInput(
-    (event, key) => ctx.sendKey(event, key),
-    () => false,
-  )
-  ctx.typedText = new TypedText(SENTINEL, {
-    type: (text) => ctx.textInput.type(text),
-    backspace: () => ctx.textInput.key(XK_BACKSPACE),
-  })
-  const keyboard = createKeyboard(el as unknown as Element)
-  keyboard.onkeydown = (key) => {
-    if (!ctx.inputEnabled) return true
-    ctx.textInput.keyDown(key)
-    return false
-  }
-  keyboard.onkeyup = (key) => {
-    if (ctx.inputEnabled) ctx.textInput.keyUp(key)
-  }
+  ctx.textInput = new TextInput(remoteKey, () => false)
+  ctx.desktopIme = new DesktopIme((text) => ctx.textInput.type(text), webkitKorean)
+  ctx.listenToKeyboard()
 
   // capture listeners (the Guacamole keyboard) run before the overlay's own
   const fire = (type: string, init: Record<string, unknown>) => {
     let prevented = false
+    let stopped = false
     const e = {
       type,
       shiftKey: false,
@@ -123,22 +114,24 @@ function desktop() {
       location: 0,
       repeat: false,
       preventDefault: () => (prevented = true),
+      stopImmediatePropagation: () => (stopped = true),
       getModifierState: () => false,
       ...init,
     }
+    if (type === 'keydown') ctx.onComposingKeyDown(e)
+    if (stopped) return prevented
     for (const fn of listeners[type] || []) fn(e)
     if (type === 'keydown' || type === 'keyup') ctx.onOverlayKey(e)
     return prevented
   }
-  // the overlay's text after the edit, without the sentinel
+  // The actual textarea value after the edit. Desktop has no sentinel.
   const input = (inputType: string, data: string | null, text: string) => {
-    el.value = SENTINEL + text
+    el.value = text
     ctx.onOverlayInput({ inputType, data })
   }
-  const text = () => el.value.slice(SENTINEL.length)
+  const text = () => el.value
   const mouseDown = () => ctx.onMouseDown({ button: 0 })
-  // the click that takes control focuses the overlay
-  mouseDown()
+  // Deliberately no initial mouseDown: desktop can focus on hover or Tab.
 
   return {
     ctx,
@@ -147,6 +140,8 @@ function desktop() {
     input,
     text,
     remote: () => before + after,
+    draft: () => ctx.desktopIme.pending,
+    fire,
     // a key the browser reports as itself; its text goes into the overlay unless the page prevents it
     key(key: string, keyCode: number) {
       const printable = key.length === 1
@@ -188,35 +183,35 @@ describe('desktop keyboard', () => {
 describe('desktop IME with composition events', () => {
   // Chrome with the macOS Korean 2-Set IME: every keydown is keyCode 229, and
   // the syllable being typed is a composition
-  const compose = (d: ReturnType<typeof desktop>, steps: string[], committed = '') => {
+  const compose = (d: ReturnType<typeof desktop>, steps: string[]) => {
     d.imeKeyDown()
     d.compositionStart()
     for (const [i, step] of steps.entries()) {
       if (i > 0) d.imeKeyDown()
-      d.input('insertCompositionText', step, committed + step)
+      d.input('insertCompositionText', step, step)
     }
   }
 
   test('shows the syllable being composed and keeps the space that commits it', () => {
     const d = desktop()
     compose(d, ['ㅇ'])
-    expect(d.remote()).toBe('ㅇ')
+    expect(d.draft()).toBe('ㅇ')
     d.imeKeyDown()
     d.input('insertCompositionText', '아', '아')
-    expect(d.remote()).toBe('아')
+    expect(d.draft()).toBe('아')
     d.imeKeyDown()
     d.input('insertCompositionText', '안', '안')
-    expect(d.remote()).toBe('안')
+    expect(d.draft()).toBe('안')
 
     // the space ends the composition and is then inserted as text
     d.imeKeyDown()
     d.input('insertCompositionText', '안', '안')
     d.compositionEnd('안')
-    d.input('insertText', ' ', '안 ')
+    d.input('insertText', ' ', ' ')
     d.imeKeyUp(' ', 32)
     expect(d.remote()).toBe('안 ')
 
-    compose(d, ['ㄴ', '녀', '녕'], '안 ')
+    compose(d, ['ㄴ', '녀', '녕'])
     d.compositionEnd('녕')
     expect(d.remote()).toBe('안 녕')
   })
@@ -229,21 +224,22 @@ describe('desktop IME with composition events', () => {
     d.input('insertCompositionText', '한', '한')
     d.compositionEnd('한')
     d.compositionStart()
-    d.input('insertCompositionText', 'ㄱ', '한ㄱ')
+    d.input('insertCompositionText', 'ㄱ', 'ㄱ')
     d.imeKeyDown()
-    d.input('insertCompositionText', '그', '한그')
+    d.input('insertCompositionText', '그', '그')
     d.compositionEnd('그')
     expect(d.remote()).toBe('한그')
-    expect(d.keys.filter((k) => k === XK_BACKSPACE)).toHaveLength(3)
+    expect(d.keys.filter((k) => k === XK_BACKSPACE)).toHaveLength(0)
   })
 
   test('replaces the reading with the conversion, and the Enter that accepts it types no line break', () => {
     const d = desktop()
     compose(d, ['に', 'にほ', 'にほん', 'にほんご'])
-    expect(d.remote()).toBe('にほんご')
+    expect(d.draft()).toBe('にほんご')
     d.imeKeyDown()
     d.input('insertCompositionText', '日本語', '日本語')
-    expect(d.remote()).toBe('日本語')
+    expect(d.draft()).toBe('日本語')
+    expect(d.remote()).toBe('')
     d.imeKeyDown('Enter')
     d.compositionEnd('日本語')
     expect(d.remote()).toBe('日本語')
@@ -266,6 +262,7 @@ describe('desktop IME with composition events', () => {
     compose(d, ['ㅇ', '아'])
     d.compositionEnd('아')
     d.input('insertCompositionText', '아', '아')
+    d.input('insertText', '아', '')
     expect(d.remote()).toBe('아')
   })
 
@@ -284,7 +281,8 @@ describe('desktop IME with composition events', () => {
     compose(d, ['ㅇ', '아', '안'])
     d.imeKeyDown('Backspace')
     d.input('insertCompositionText', '아', '아')
-    expect(d.remote()).toBe('아')
+    expect(d.draft()).toBe('아')
+    expect(d.keys).toEqual([])
   })
 })
 
@@ -302,10 +300,10 @@ describe('desktop IME without composition events', () => {
     // insertText and is rewritten with insertReplacementText
     const d = desktop()
     imeKey(d, 'ㅇ', 'insertText', 'ㅇ', 'ㅇ')
-    expect(d.remote()).toBe('ㅇ')
+    expect(d.draft()).toBe('ㅇ')
     imeKey(d, 'ㅏ', 'insertReplacementText', '아', '아')
     imeKey(d, 'ㄴ', 'insertReplacementText', '안', '안')
-    expect(d.remote()).toBe('안')
+    expect(d.draft()).toBe('안')
     d.input('insertReplacementText', '안', '안')
     imeKey(d, 'ㄴ', 'insertText', 'ㄴ', '안ㄴ')
     imeKey(d, 'ㅕ', 'insertReplacementText', '녀', '안녀')
@@ -315,7 +313,8 @@ describe('desktop IME without composition events', () => {
     imeKey(d, 'ㅏ', 'insertReplacementText', '하', '안녕하')
     // ㅅ joins 하 until the next vowel takes it
     imeKey(d, 'ㅅ', 'insertReplacementText', '핫', '안녕핫')
-    expect(d.remote()).toBe('안녕핫')
+    expect(d.remote()).toBe('안녕')
+    expect(d.draft()).toBe('핫')
     d.input('insertReplacementText', '하', '안녕하')
     imeKey(d, 'ㅔ', 'insertText', '세', '안녕하세')
     imeKey(d, 'ㅇ', 'insertReplacementText', '셍', '안녕하셍')
@@ -331,9 +330,9 @@ describe('desktop IME without composition events', () => {
     imeKey(d, 'ㅇ', 'insertText', 'ㅇ', 'ㅇ')
     imeKey(d, 'ㅏ', 'insertReplacementText', '아', '아')
     imeKey(d, ' ', 'insertText', ' ', '아 ')
-    imeKey(d, 'ㅇ', 'insertText', 'ㅇ', '아 ㅇ')
-    imeKey(d, 'ㅏ', 'insertReplacementText', '아', '아 아')
-    imeKey(d, '.', 'insertText', '.', '아 아.')
+    imeKey(d, 'ㅇ', 'insertText', 'ㅇ', 'ㅇ')
+    imeKey(d, 'ㅏ', 'insertReplacementText', '아', '아')
+    imeKey(d, '.', 'insertText', '.', '아.')
     expect(d.remote()).toBe('아 아.')
   })
 
@@ -342,7 +341,7 @@ describe('desktop IME without composition events', () => {
     imeKey(d, 'ㅇ', 'insertText', 'ㅇ', 'ㅇ')
     imeKey(d, 'ㅏ', 'insertReplacementText', '아', '아')
     imeKey(d, 'Backspace', 'insertReplacementText', 'ㅇ', 'ㅇ')
-    expect(d.remote()).toBe('ㅇ')
+    expect(d.draft()).toBe('ㅇ')
     imeKey(d, 'Backspace', 'deleteContentBackward', '', '')
     expect(d.remote()).toBe('')
     d.key('a', 65)
@@ -361,6 +360,7 @@ describe('desktop IME text and the remote caret', () => {
     expect(d.text()).toBe('')
     // the overlay starts over, so this types 나 and deletes nothing
     d.input('insertText', '나', '나')
+    d.mouseDown()
     expect(d.remote()).toBe('나아')
     expect(d.keys).not.toContain(XK_BACKSPACE)
   })
@@ -371,6 +371,7 @@ describe('desktop IME text and the remote caret', () => {
     d.input('insertReplacementText', '하', '하')
     d.key('Shift', 16)
     d.input('insertReplacementText', '했', '했')
+    d.mouseDown()
     expect(d.remote()).toBe('했')
   })
 
@@ -380,6 +381,7 @@ describe('desktop IME text and the remote caret', () => {
     d.mouseDown()
     expect(d.text()).toBe('')
     d.input('insertText', '나', '나')
+    d.mouseDown()
     expect(d.remote()).toBe('아나')
     expect(d.keys).not.toContain(XK_BACKSPACE)
   })
@@ -398,8 +400,8 @@ describe('desktop IME text and the remote caret', () => {
     d.imeKeyDown()
     d.input('insertCompositionText', '日本', '日本')
     d.compositionEnd('日本')
-    // the reading typed before the click stays where it was
-    expect(d.remote()).toBe('に日本')
+    expect(d.remote()).toBe('')
+    expect(d.keys).toEqual([])
   })
 })
 
@@ -420,6 +422,92 @@ describe('desktop IME without control', () => {
 
     d.ctx.locked = false
     d.input('insertText', '나', '나')
+    d.mouseDown()
     expect(d.remote()).toBe('나')
+  })
+})
+
+describe('desktop IME isolation', () => {
+  test('cancel on first focus does not backspace into existing text', () => {
+    const d = desktop(false, 'old')
+    d.compositionStart()
+    d.input('insertCompositionText', 'に', 'に')
+    d.fire('keydown', { key: 'Backspace', keyCode: 8, isComposing: true })
+    d.input('insertCompositionText', '', '')
+    d.compositionEnd('')
+    expect(d.remote()).toBe('old')
+    expect(d.keys).toEqual([])
+  })
+
+  test('rejected input in a full field cannot erase earlier characters', () => {
+    const d = desktop(true, 'abc', 3)
+    d.input('insertText', 'ㅎ', 'ㅎ')
+    d.input('insertReplacementText', '하', '하')
+    d.input('insertText', 'ㄴ', '하ㄴ')
+    d.input('insertReplacementText', '나', '하나')
+    d.mouseDown()
+    expect(d.keys).not.toContain(XK_BACKSPACE)
+    expect(d.remote()).toBe('abc')
+  })
+
+  test('revising a multi-codepoint grapheme sends only the final text', () => {
+    const d = desktop(false, 'before')
+    d.compositionStart()
+    d.input('insertCompositionText', '👍🏽', '👍🏽')
+    d.input('insertCompositionText', '👍🏻', '👍🏻')
+    d.compositionEnd('👍🏻')
+    expect(d.remote()).toBe('before👍🏻')
+    expect(d.keys).not.toContain(XK_BACKSPACE)
+  })
+
+  test('interrupted composition never replays a committed prefix at a new caret', () => {
+    const d = desktop()
+    d.compositionStart()
+    d.input('insertCompositionText', '前', '前')
+    d.compositionEnd('前')
+    d.compositionStart()
+    d.input('insertCompositionText', 'に', 'に')
+    d.mouseDown()
+    d.input('insertCompositionText', '日本', '日本')
+    d.compositionEnd('日本')
+    d.input('insertFromComposition', '日本', '日本')
+    expect(d.remote()).toBe('前')
+    expect(d.el.value).toBe('')
+  })
+
+  test('an edit during loss of control cannot commit after regaining it', () => {
+    const d = desktop(false, 'before')
+    d.compositionStart()
+    d.input('insertCompositionText', 'に', 'に')
+    d.ctx.locked = true
+    d.ctx.onInputEnabledChanged(false)
+    d.ctx.locked = false
+    d.compositionEnd('日本')
+    expect(d.keys).toEqual([])
+    d.input('insertText', '나', '나') // not WebKit: committed insert, no wait
+    expect(d.remote()).toBe('before나')
+  })
+
+  test('a physical Backspace removes only the pending Safari syllable', () => {
+    const d = desktop(true, 'old')
+    d.input('insertText', 'ㅎ', 'ㅎ')
+    d.key('Backspace', 8)
+    expect(d.keys).toEqual([])
+    expect(d.remote()).toBe('old')
+    d.key('Backspace', 8)
+    expect(d.remote()).toBe('ol')
+  })
+
+  test('preedit preview is masked for unknown or sensitive destinations', () => {
+    const d = desktop()
+    d.compositionStart()
+    d.input('insertCompositionText', 'あ', 'あ')
+    expect(d.ctx.imePreview).toBe('•••')
+    const state = { focus: { type: 'password' } }
+    d.ctx.remoteFocus = { live: true, state }
+    expect(d.ctx.imePreview).toBe('•••')
+    state.focus.type = 'textarea'
+    expect(d.ctx.imePreview).toBe('あ')
+    expect(d.keys).toEqual([])
   })
 })

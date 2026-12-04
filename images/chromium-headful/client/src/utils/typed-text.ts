@@ -5,9 +5,7 @@
 // it. Each change to the overlay is diffed against what was sent and goes to
 // the remote as backspaces and text, so the text before the remote caret
 // keeps matching the overlay. AutoFill replaces the field's text the same
-// way, so text it fills in more than one edit is sent once. On desktop the
-// only text that reaches the overlay is an input method's, which composes and
-// rewrites it the same way.
+// way, so text it fills in more than one edit is sent once.
 
 import { XK_BACKSPACE, textDiff } from './text-input'
 

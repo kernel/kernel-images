@@ -29,13 +29,14 @@
           @touchmove.stop.prevent="onTouchMove"
           @touchend.stop.prevent="onTouchEnd"
           @touchcancel.stop.prevent="onTouchCancel"
+          @keydown.capture="onComposingKeyDown"
           @keydown="onOverlayKey"
           @keyup="onOverlayKey"
           @input="onOverlayInput"
           @compositionstart="onCompositionStart"
           @compositionend="onCompositionEnd"
-          @paste.stop.prevent="onPaste"
           @drop.prevent
+          @paste.stop.prevent="onPaste"
           @focus="onOverlayFocus"
           @blur="onOverlayBlur"
         />
@@ -47,6 +48,9 @@
           <i class="fas fa-volume-up" />
         </div>
 -->
+        <span v-if="desktopDraft && inputEnabled" class="ime-preview" aria-hidden="true">
+          {{ imePreview }}
+        </span>
         <div ref="aspect" class="player-aspect" />
       </div>
       <ul v-if="!fullscreen && !hideControls" class="video-menu top">
@@ -308,6 +312,20 @@
           font-size: 16px;
         }
 
+        .ime-preview {
+          position: absolute;
+          bottom: 12px;
+          left: 12px;
+          max-width: 90%;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
+          padding: 3px 8px;
+          background: #222;
+          color: white;
+          pointer-events: none;
+        }
+
         .player-aspect {
           display: block;
           padding-bottom: 56.25%;
@@ -334,12 +352,13 @@
   } from '~/utils/touch-controls'
   import { get, set } from '~/utils/localstorage'
   import { CursorImage, CursorKind, cachedCursorKind, classifyCursor } from '~/utils/cursor-shape'
-  import { TextInput, XK_BACKSPACE, XK_RETURN, focusNeedsGesture } from '~/utils/text-input'
+  import { TextInput, XK_BACKSPACE, XK_RETURN, XK_SHIFT_L, XK_SHIFT_R, focusNeedsGesture } from '~/utils/text-input'
   import { Clock, TapKeyboard, TapKeyboardMode } from '~/utils/tap-keyboard'
   import { FocusKeyboard } from '~/utils/focus-keyboard'
   import { RemoteField, RemoteFocus, focusUrls } from '~/utils/remote-focus'
   import { SoftKeyboard, isPhone } from '~/utils/soft-keyboard'
   import { DEFAULT_KEYBOARD, applyKeyboard, keyboardFor, setInputMode } from '~/utils/field-keyboard'
+  import { DesktopIme } from '~/utils/desktop-ime'
   import { TypedText, isModifier, typesIntoOverlay } from '~/utils/typed-text'
   import { keyboardPan, keyboardShrink } from '~/utils/keyboard-pan'
   import { VideoResume } from '~/utils/video-resume'
@@ -353,6 +372,7 @@
   // @ts-ignore
   import GuacamoleKeyboard from '~/utils/guacamole-keyboard.ts'
 
+  const XK_ESCAPE = 0xff1b
   const WHEEL_LINE_HEIGHT = 19
   const SCROLL_SENSITIVITY_BASE = 10
   const INT16_MAX = 32767
@@ -430,6 +450,7 @@
     private overlayHeld = false
     // the overlay is being blurred by this client, not dismissed by the user
     private ownBlur = false
+    private desktopIme: DesktopIme | null = null
     private typedText!: TypedText
     // the overlay keeps the typed text, for autocorrect in a plain text field
     private keepText = false
@@ -599,15 +620,6 @@
       )
     }
 
-    // The overlay's edits are what is typed. On a touch device that is the text
-    // kept for autocorrect. On desktop it is any text that reaches the overlay:
-    // a hardware keyboard's keys are sent as keys and never do, which leaves the
-    // text of an input method (IME), whose keys report keyCode 229 and are
-    // ignored by the Guacamole keyboard.
-    get overlayTyped() {
-      return this.keepText || !this.is_touch_device
-    }
-
     get showTouchControls() {
       return this.hosting && this.is_touch_device && !this.hideControls && !this.fullscreen
     }
@@ -640,6 +652,19 @@
       return this.overlayFocused && this.softKeyboardUp
     }
 
+    get desktopDraft() {
+      return !!this.desktopIme?.pending
+    }
+
+    get imePreview() {
+      const field = this.remoteFocus?.state?.focus
+      // Only show clear text for known plain fields. Standalone viewers have no focus stream.
+      const plain = field && ['text', 'search', 'textarea', 'contenteditable'].includes(field.type)
+      return this.focusLive && plain && !field.code && (!field.autocomplete || field.autocomplete === 'off')
+        ? this.desktopIme?.pending
+        : '•••'
+    }
+
     get inputEnabled() {
       return this.hosting && !this.locked
     }
@@ -648,6 +673,7 @@
     // checking for it.
     @Watch('inputEnabled')
     onInputEnabledChanged(enabled: boolean) {
+      if (!enabled && this.desktopIme) this.finishDesktopIme(false)
       if (enabled || !this.gestures) return
       this.gestures.cancel()
       this.tapKeyboard.cancel()
@@ -658,9 +684,14 @@
     // phone that is put away does not keep it open.
     @Watch('inputEnabled')
     @Watch('connected')
+    @Watch('desktopDraft')
+    @Watch('overlayFocused')
     updateFocusStream() {
       if (!this.remoteFocus) return
-      if (this.inputEnabled && this.connected && !document.hidden) {
+      // Start lazily for desktop IME, but keep the stream across syllables
+      // until blur instead of reconnecting on every compositionend.
+      const needed = this.is_touch_device || (this.overlayFocused && (this.desktopDraft || this.remoteFocus.running))
+      if (this.inputEnabled && this.connected && !document.hidden && needed) {
         this.remoteFocus.start()
       } else {
         this.remoteFocus.stop()
@@ -829,25 +860,38 @@
         },
         clock,
       )
-      const urls = this.is_touch_device ? focusUrls(location) : null
+      const urls = focusUrls(location)
       if (urls) {
-        this.blurUrl = urls.blur
+        if (this.is_touch_device) this.blurUrl = urls.blur
         this.remoteFocus = new RemoteFocus(
           urls.stream,
           (url) => new EventSource(url),
           () => performance.now(),
-          (state) => this.focusKeyboard.focus(state.focus, state.pageFocused),
+          (state) => {
+            if (this.is_touch_device) this.focusKeyboard.focus(state.focus, state.pageFocused)
+          },
         )
         this.updateFocusStream()
       }
       this.textInput = new TextInput(
-        (event, key) => this.sendKey(event, key),
+        (event, key) => {
+          this.$client.sendData(event, { key })
+          if (event !== 'keydown' || !this.is_touch_device) return
+          // the focus stream sees a submit as a blur
+          if (key === XK_RETURN && !this.focusLive) this.tapKeyboard.submit()
+          // a key from anywhere but the overlay's own edits moved the remote caret or changed its text
+          if (this.keepText && !this.typedText.editing && !isModifier(key)) this.resetInputSentinel()
+        },
         () => this.is_touch_device,
       )
       this.typedText = new TypedText(INPUT_SENTINEL, {
         type: (text) => this.textInput.type(text),
         backspace: () => this.textInput.key(XK_BACKSPACE),
       })
+      if (!this.is_touch_device) {
+        const webkitKorean = this.hasMacOSKbd && navigator.vendor === 'Apple Computer, Inc.'
+        this.desktopIme = new DesktopIme((text) => this.textInput.type(text), webkitKorean)
+      }
       this.textInput.onCtrlLatch = (latched) => (this.ctrlLatched = latched)
       // only touch input reads the cursor shape
       if (this.is_touch_device) this.$client.on('cursor', this.onCursorImage)
@@ -921,7 +965,10 @@
       document.addEventListener('visibilitychange', this.resetKeyboardWhenHidden)
       document.addEventListener('visibilitychange', this.updateFocusStream)
 
-      /* Initialize Guacamole Keyboard */
+      this.listenToKeyboard()
+    }
+
+    listenToKeyboard() {
       this.keyboard.onkeydown = (key: number) => {
         this.unmuteOnInteraction()
         this.resumeVideo()
@@ -931,6 +978,17 @@
         }
 
         const { ctrl, meta } = this.keyboard.modifiers
+        if (this.desktopIme) {
+          // A physical Backspace removes the unsent syllable, not remote text.
+          if (!ctrl && !meta && key === XK_BACKSPACE && this.desktopIme.pendingSyllable) {
+            this.finishDesktopIme(false)
+            this.overlayKeys.add(key)
+            return false
+          }
+          // Flush before a shortcut modifier goes down: otherwise a pending
+          // syllable would be typed with Ctrl/Alt held on the remote.
+          if (key !== XK_SHIFT_L && key !== XK_SHIFT_R) this.finishDesktopIme(key !== XK_ESCAPE)
+        }
         const isPaste = key === 0x0076 && !!(ctrl || meta)
 
         if (isPaste) {
@@ -1455,6 +1513,7 @@
     pasteText(text: string) {
       text = text.replace(/[\r\n]+$/, '')
       if (!text || !this.inputEnabled) return
+      if (this.desktopIme) this.finishDesktopIme(true)
       if (text.length <= TYPED_PASTE_MAX && !/[\r\n]/.test(text)) {
         this.textInput.paste(text)
         return
@@ -1473,7 +1532,8 @@
 
     // Ctrl and a letter key, mapped for the remote keyboard
     pressShortcut(keysym: number) {
-      if (this.overlayTyped) this.resetInputSentinel()
+      if (this.desktopIme) this.finishDesktopIme(true)
+      if (this.keepText) this.resetInputSentinel()
       const ctrl = this.keyMap(0xffe3)
       const key = this.keyMap(keysym)
       this.$client.sendData('keydown', { key: ctrl })
@@ -1678,33 +1738,13 @@
       return !!this.remoteFocus && this.remoteFocus.live
     }
 
-    sendKey(event: 'keydown' | 'keyup', key: number) {
-      this.$client.sendData(event, { key })
-      if (event !== 'keydown') return
-      // a key from anywhere but the overlay's own edits moved the remote caret or changed its text
-      const outside = !this.typedText.editing && !isModifier(key)
-      if (!this.is_touch_device) {
-        if (outside) this.forgetTypedText()
-        return
-      }
-      // the focus stream sees a submit as a blur
-      if (key === XK_RETURN && !this.focusLive) this.tapKeyboard.submit()
-      if (this.keepText && outside) this.resetInputSentinel()
-    }
-
-    // The remote caret moved, or its text changed, by something other than the
-    // overlay's edits, so the text typed so far is out of their reach. Setting
-    // the overlay's text ends a composition, so one that is open keeps its text
-    // and what it types next is new.
-    forgetTypedText() {
-      if (this.textInput.composing) this.typedText.reset()
-      else this.resetInputSentinel()
+    finishDesktopIme(commit: boolean) {
+      if (this.desktopIme?.finish(commit && this.inputEnabled) && this._overlay.value) this._overlay.value = ''
     }
 
     resetInputSentinel() {
+      if (!this.is_touch_device) return
       this.typedText.reset()
-      // every key from a desktop keyboard comes here, with the overlay as it should be
-      if (!this.is_touch_device && this._overlay.value === INPUT_SENTINEL) return
       this._overlay.value = INPUT_SENTINEL
       this._overlay.setSelectionRange(INPUT_SENTINEL.length, INPUT_SENTINEL.length)
     }
@@ -1717,13 +1757,16 @@
       this._overlay.setSelectionRange(this._overlay.value.length, this._overlay.value.length)
     }
 
-    // Soft keyboards that report keyCode 229 (Android) and desktop IMEs deliver
-    // text only through input events, which the Guacamole keyboard does not
-    // handle. A desktop IME's text is sent as the overlay's edits, so the remote
-    // shows the text being composed, and an IME that rewrites a syllable in
-    // place without composition events (Korean in Safari) is followed too.
+    // Soft keyboards that report keyCode 229 (Android) deliver text only through
+    // input events, which the Guacamole keyboard does not handle.
     onOverlayInput(e: Event) {
-      if (this.overlayTyped) {
+      if (this.desktopIme) {
+        const event = e as InputEvent
+        if (!this.inputEnabled) this.finishDesktopIme(false)
+        else if (this.desktopIme.input(event.inputType, event.data, this._overlay.value)) this._overlay.value = ''
+        return
+      }
+      if (this.keepText) {
         const kept = this.inputEnabled && this.typedText.edit(this._overlay.value)
         if (this.textInput.composing) return
         if (kept) this.restoreInputSentinel()
@@ -1739,19 +1782,33 @@
       if (!this.textInput.composing) this.resetInputSentinel()
     }
 
+    // Guacamole listens in capture too. Let the IME handle native editing
+    // keys even on browsers that report their real keycode instead of 229.
+    onComposingKeyDown(e: KeyboardEvent) {
+      if (this.desktopIme && e.isComposing) e.stopImmediatePropagation()
+    }
+
     onOverlayKey(e: KeyboardEvent) {
       this.textInput.keyEvent(e.type === 'keyup')
     }
 
     onCompositionStart() {
+      if (this.desktopIme) {
+        this.desktopIme.start(this.inputEnabled)
+        return
+      }
       this.textInput.compositionStart()
     }
 
     onCompositionEnd(e: CompositionEvent) {
+      if (this.desktopIme) {
+        this.desktopIme.end(this.inputEnabled ? e.data : '')
+        this._overlay.value = ''
+        return
+      }
       // the overlay's edits already sent a composition it keeps
-      const typed = this.overlayTyped
-      this.textInput.compositionEnd(e.data || '', this.inputEnabled && !typed)
-      if (typed && this.inputEnabled && this.typedText.edit(this._overlay.value)) this.restoreInputSentinel()
+      this.textInput.compositionEnd(e.data || '', this.inputEnabled && !this.keepText)
+      if (this.keepText && this.inputEnabled && this.typedText.edit(this._overlay.value)) this.restoreInputSentinel()
       else this.resetInputSentinel()
     }
 
@@ -1781,9 +1838,8 @@
         return
       }
 
+      this.finishDesktopIme(true)
       this.focusOverlay()
-      // the click can move the remote caret
-      if (!this.is_touch_device) this.forgetTypedText()
 
       this.sendMousePos(e)
       this.pressedMouseButtons.add(e.button + 1)
@@ -1858,6 +1914,7 @@
     @Watch('connected')
     onConnectedChanged(connected: boolean) {
       if (!connected) {
+        this.finishDesktopIme(false)
         this.resetKeyboard()
         // a tap can't start a stream that is gone; the next one asks again if refused
         this.videoBlocked = false
@@ -1874,6 +1931,8 @@
           if (text) this.pasteText(text)
           return
         }
+
+        if (this.desktopIme) this.finishDesktopIme(true)
 
         // Read clipboard text directly from the paste event. This is
         // synchronous and works in every browser — including Safari
@@ -1899,6 +1958,7 @@
         // Send the full Ctrl+V sequence. We can't rely on Guacamole having
         // captured the original Cmd/Ctrl keydown because Safari may intercept
         // modifier shortcuts before they reach iframe JavaScript.
+        if (this.desktopIme) this.finishDesktopIme(true)
         const ctrlKey = this.keyMap(0xffe3)
         const vKey = this.keyMap(0x0076)
         this.$client.sendData('keydown', { key: ctrlKey })
@@ -1925,6 +1985,7 @@
     }
 
     onOverlayBlur() {
+      this.finishDesktopIme(true)
       // the keyboard's own Done, or another dismissal by the user; leaving the
       // page for another app or tab keeps the remote's focus
       if (!this.ownBlur && this.keyboardOpen && document.hasFocus()) this.blurRemote()
