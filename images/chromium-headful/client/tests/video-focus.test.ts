@@ -176,7 +176,7 @@ function phone(
     remotePoint: (p: unknown) => p,
     remotePerClient: () => 1,
   }
-  for (const name of ['keyboardShown', 'showTouchKeys', 'focusLive']) {
+  for (const name of ['keyboardShown', 'showTouchKeys', 'focusLive', 'overlayTyped']) {
     Object.defineProperty(ctx, name, { get: () => Object.getOwnPropertyDescriptor(proto, name)!.get!.call(ctx) })
   }
   for (const name of Object.getOwnPropertyNames(proto)) {

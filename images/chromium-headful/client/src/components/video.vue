@@ -35,6 +35,7 @@
           @compositionstart="onCompositionStart"
           @compositionend="onCompositionEnd"
           @paste.stop.prevent="onPaste"
+          @drop.prevent
           @focus="onOverlayFocus"
           @blur="onOverlayBlur"
         />
@@ -598,6 +599,15 @@
       )
     }
 
+    // The overlay's edits are what is typed. On a touch device that is the text
+    // kept for autocorrect. On desktop it is any text that reaches the overlay:
+    // a hardware keyboard's keys are sent as keys and never do, which leaves the
+    // text of an input method (IME), whose keys report keyCode 229 and are
+    // ignored by the Guacamole keyboard.
+    get overlayTyped() {
+      return this.keepText || !this.is_touch_device
+    }
+
     get showTouchControls() {
       return this.hosting && this.is_touch_device && !this.hideControls && !this.fullscreen
     }
@@ -831,14 +841,7 @@
         this.updateFocusStream()
       }
       this.textInput = new TextInput(
-        (event, key) => {
-          this.$client.sendData(event, { key })
-          if (event !== 'keydown' || !this.is_touch_device) return
-          // the focus stream sees a submit as a blur
-          if (key === XK_RETURN && !this.focusLive) this.tapKeyboard.submit()
-          // a key from anywhere but the overlay's own edits moved the remote caret or changed its text
-          if (this.keepText && !this.typedText.editing && !isModifier(key)) this.resetInputSentinel()
-        },
+        (event, key) => this.sendKey(event, key),
         () => this.is_touch_device,
       )
       this.typedText = new TypedText(INPUT_SENTINEL, {
@@ -1470,7 +1473,7 @@
 
     // Ctrl and a letter key, mapped for the remote keyboard
     pressShortcut(keysym: number) {
-      if (this.keepText) this.resetInputSentinel()
+      if (this.overlayTyped) this.resetInputSentinel()
       const ctrl = this.keyMap(0xffe3)
       const key = this.keyMap(keysym)
       this.$client.sendData('keydown', { key: ctrl })
@@ -1675,9 +1678,33 @@
       return !!this.remoteFocus && this.remoteFocus.live
     }
 
+    sendKey(event: 'keydown' | 'keyup', key: number) {
+      this.$client.sendData(event, { key })
+      if (event !== 'keydown') return
+      // a key from anywhere but the overlay's own edits moved the remote caret or changed its text
+      const outside = !this.typedText.editing && !isModifier(key)
+      if (!this.is_touch_device) {
+        if (outside) this.forgetTypedText()
+        return
+      }
+      // the focus stream sees a submit as a blur
+      if (key === XK_RETURN && !this.focusLive) this.tapKeyboard.submit()
+      if (this.keepText && outside) this.resetInputSentinel()
+    }
+
+    // The remote caret moved, or its text changed, by something other than the
+    // overlay's edits, so the text typed so far is out of their reach. Setting
+    // the overlay's text ends a composition, so one that is open keeps its text
+    // and what it types next is new.
+    forgetTypedText() {
+      if (this.textInput.composing) this.typedText.reset()
+      else this.resetInputSentinel()
+    }
+
     resetInputSentinel() {
-      if (!this.is_touch_device) return
       this.typedText.reset()
+      // every key from a desktop keyboard comes here, with the overlay as it should be
+      if (!this.is_touch_device && this._overlay.value === INPUT_SENTINEL) return
       this._overlay.value = INPUT_SENTINEL
       this._overlay.setSelectionRange(INPUT_SENTINEL.length, INPUT_SENTINEL.length)
     }
@@ -1690,11 +1717,13 @@
       this._overlay.setSelectionRange(this._overlay.value.length, this._overlay.value.length)
     }
 
-    // Soft keyboards that report keyCode 229 (Android) deliver text only through
-    // input events, which the Guacamole keyboard does not handle.
+    // Soft keyboards that report keyCode 229 (Android) and desktop IMEs deliver
+    // text only through input events, which the Guacamole keyboard does not
+    // handle. A desktop IME's text is sent as the overlay's edits, so the remote
+    // shows the text being composed, and an IME that rewrites a syllable in
+    // place without composition events (Korean in Safari) is followed too.
     onOverlayInput(e: Event) {
-      if (!this.is_touch_device) return
-      if (this.keepText) {
+      if (this.overlayTyped) {
         const kept = this.inputEnabled && this.typedText.edit(this._overlay.value)
         if (this.textInput.composing) return
         if (kept) this.restoreInputSentinel()
@@ -1720,8 +1749,9 @@
 
     onCompositionEnd(e: CompositionEvent) {
       // the overlay's edits already sent a composition it keeps
-      this.textInput.compositionEnd(e.data || '', this.inputEnabled && !this.keepText)
-      if (this.keepText && this.inputEnabled && this.typedText.edit(this._overlay.value)) this.restoreInputSentinel()
+      const typed = this.overlayTyped
+      this.textInput.compositionEnd(e.data || '', this.inputEnabled && !typed)
+      if (typed && this.inputEnabled && this.typedText.edit(this._overlay.value)) this.restoreInputSentinel()
       else this.resetInputSentinel()
     }
 
@@ -1752,6 +1782,8 @@
       }
 
       this.focusOverlay()
+      // the click can move the remote caret
+      if (!this.is_touch_device) this.forgetTypedText()
 
       this.sendMousePos(e)
       this.pressedMouseButtons.add(e.button + 1)
