@@ -9,9 +9,70 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/klauspost/compress/zstd"
 )
+
+type (
+	// readerOnly and writerOnly hide os.File's io.WriterTo / io.ReaderFrom
+	// methods so io.CopyBuffer actually reuses copyBuf instead of falling back
+	// to os.File's internal 32 KiB allocation when the peer is tar/zstd.
+	readerOnly struct{ io.Reader }
+	writerOnly struct{ io.Writer }
+)
+
+var (
+	copyBufPool = sync.Pool{
+		New: func() any {
+			buf := make([]byte, 32*1024)
+			return &buf
+		},
+	}
+
+	// Pools for single-concurrency zstd encoders (keyed by level) and decoders.
+	// Per klauspost/compress/zstd docs, reusing encoders/decoders via Reset avoids
+	// allocating multi-megabyte compression tables and history buffers on each call.
+	encoderPools = map[zstd.EncoderLevel]*sync.Pool{
+		zstd.SpeedFastest:           {},
+		zstd.SpeedDefault:           {},
+		zstd.SpeedBetterCompression: {},
+		zstd.SpeedBestCompression:   {},
+	}
+	decoderPool sync.Pool
+)
+
+func getZstdEncoder(w io.Writer, level zstd.EncoderLevel) (*zstd.Encoder, *sync.Pool, error) {
+	pool := encoderPools[level]
+	if pool != nil {
+		if v := pool.Get(); v != nil {
+			enc := v.(*zstd.Encoder)
+			enc.Reset(w)
+			return enc, pool, nil
+		}
+	}
+	enc, err := zstd.NewWriter(w,
+		zstd.WithEncoderLevel(level),
+		zstd.WithEncoderConcurrency(1), // Synchronous for predictable streaming
+	)
+	if err != nil {
+		return nil, nil, err
+	}
+	return enc, pool, nil
+}
+
+func getZstdDecoder(r io.Reader) (*zstd.Decoder, error) {
+	if v := decoderPool.Get(); v != nil {
+		dec := v.(*zstd.Decoder)
+		if err := dec.Reset(r); err == nil {
+			return dec, nil
+		}
+		dec.Close()
+	}
+	return zstd.NewReader(r,
+		zstd.WithDecoderConcurrency(1), // Synchronous for predictable streaming and no background goroutines
+	)
+}
 
 // CompressionLevel represents the zstd compression level.
 type CompressionLevel string
@@ -46,15 +107,24 @@ func TarZstdDir(w io.Writer, sourceDir string, level CompressionLevel) error {
 		return fmt.Errorf("resolve source dir: %w", err)
 	}
 
-	// Create zstd encoder
-	zw, err := zstd.NewWriter(w,
-		zstd.WithEncoderLevel(level.ToZstdLevel()),
-		zstd.WithEncoderConcurrency(1), // Synchronous for predictable streaming
-	)
+	// Acquire pooled zstd encoder
+	zw, encPool, err := getZstdEncoder(w, level.ToZstdLevel())
 	if err != nil {
 		return fmt.Errorf("create zstd encoder: %w", err)
 	}
-	defer zw.Close()
+	returnEncoderToPool := false
+	defer func() {
+		if returnEncoderToPool && encPool != nil {
+			zw.Reset(nil)
+			encPool.Put(zw)
+		} else if !returnEncoderToPool {
+			_ = zw.Close()
+		}
+	}()
+
+	copyBufPtr := copyBufPool.Get().(*[]byte)
+	defer copyBufPool.Put(copyBufPtr)
+	copyBuf := *copyBufPtr
 
 	// Create tar writer on top of zstd
 	tw := tar.NewWriter(zw)
@@ -106,7 +176,7 @@ func TarZstdDir(w io.Writer, sourceDir string, level CompressionLevel) error {
 			}
 			defer f.Close()
 
-			if _, err := io.Copy(tw, f); err != nil {
+			if _, err := io.CopyBuffer(tw, readerOnly{f}, copyBuf); err != nil {
 				return fmt.Errorf("copy file %s: %w", path, err)
 			}
 		}
@@ -127,6 +197,7 @@ func TarZstdDir(w io.Writer, sourceDir string, level CompressionLevel) error {
 	if err := zw.Close(); err != nil {
 		return fmt.Errorf("close zstd writer: %w", err)
 	}
+	returnEncoderToPool = true
 
 	return nil
 }
@@ -134,14 +205,24 @@ func TarZstdDir(w io.Writer, sourceDir string, level CompressionLevel) error {
 // UntarZstd extracts a tar.zst archive from the reader to the destination directory.
 // stripComponents specifies the number of leading path components to strip.
 func UntarZstd(r io.Reader, destDir string, stripComponents int) error {
-	// Create zstd decoder
-	zr, err := zstd.NewReader(r,
-		zstd.WithDecoderConcurrency(1), // Synchronous for predictable streaming
-	)
+	// Acquire pooled zstd decoder
+	zr, err := getZstdDecoder(r)
 	if err != nil {
 		return fmt.Errorf("create zstd decoder: %w", err)
 	}
-	defer zr.Close()
+	returnDecoderToPool := false
+	defer func() {
+		if returnDecoderToPool {
+			_ = zr.Reset(nil)
+			decoderPool.Put(zr)
+		} else {
+			zr.Close()
+		}
+	}()
+
+	copyBufPtr := copyBufPool.Get().(*[]byte)
+	defer copyBufPool.Put(copyBufPtr)
+	copyBuf := *copyBufPtr
 
 	// Create tar reader on top of zstd
 	tr := tar.NewReader(zr)
@@ -202,11 +283,13 @@ func UntarZstd(r io.Reader, destDir string, stripComponents int) error {
 				return fmt.Errorf("create file %s: %w", destPath, err)
 			}
 
-			if _, err := io.Copy(f, tr); err != nil {
-				f.Close()
+			if _, err := io.CopyBuffer(writerOnly{f}, tr, copyBuf); err != nil {
+				_ = f.Close()
 				return fmt.Errorf("extract file %s: %w", destPath, err)
 			}
-			f.Close()
+			if err := f.Close(); err != nil {
+				return fmt.Errorf("close file %s: %w", destPath, err)
+			}
 
 		case tar.TypeSymlink:
 			// Security check for relative symlinks: ensure they don't escape destDir
@@ -267,6 +350,7 @@ func UntarZstd(r io.Reader, destDir string, stripComponents int) error {
 		}
 	}
 
+	returnDecoderToPool = true
 	return nil
 }
 
