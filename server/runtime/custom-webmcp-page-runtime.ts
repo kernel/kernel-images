@@ -114,7 +114,11 @@ export class CustomWebMCPPageRuntime {
 
   async dispose(sessionId: string, runtimeKey: string, contextId?: number): Promise<boolean> {
     const params: Record<string, unknown> = {
-      expression: `globalThis[${JSON.stringify(runtimeKey)}]?.dispose?.()`,
+      expression: `(() => {
+        const key = ${JSON.stringify(runtimeKey)};
+        globalThis[key]?.dispose?.();
+        delete globalThis[key];
+      })()`,
       awaitPromise: true,
     };
     if (contextId !== undefined) params.contextId = contextId;

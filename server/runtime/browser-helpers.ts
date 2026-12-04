@@ -3,12 +3,23 @@ import sharp from 'sharp';
 import { BrowserReplCdpClient, isInternalUrl, type CdpEvent } from './browser-cdp-client.ts';
 import { browserReplBrowserMethodNames } from './browser-repl-help.ts';
 import {
+  budgetScale,
+  gaussianDelay,
+  keystrokeInterval,
+  mousePath,
+  typingSchedule,
+  uniformJitter,
+  type KeyTiming,
+  type Point,
+  type Random,
+} from './humanize.ts';
+import {
   buildFunctionCallExpression,
   normalizeJsOptions,
   type JsOptions,
   type PageFunction,
 } from './page-evaluation.ts';
-import { resolveUSKey, supportedUSKeyNames } from './us-keyboard-layout.ts';
+import { resolveUSKey, supportedUSKeyNames, type ResolvedKeyDefinition } from './us-keyboard-layout.ts';
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 
@@ -17,6 +28,27 @@ const SCROLL_COMMAND_TIMEOUT_MS = 5_000;
 
 // Leave time for helper errors to beat the destructive execution deadline.
 const EXECUTION_DEADLINE_MARGIN_MS = 500;
+
+const SHIFT_KEY = {
+  key: 'Shift',
+  code: 'ShiftLeft',
+  windowsVirtualKeyCode: 16,
+  nativeVirtualKeyCode: 16,
+  location: 1,
+};
+
+// Mean delay between pointer moves along a humanized path.
+const MOUSE_STEP_MS = 10;
+
+// Time humanized pauses leave for the input commands themselves when a cell's
+// execution deadline forces the pauses to shrink.
+const INPUT_COMMAND_RESERVE_MS = 1_000;
+
+// Acknowledgement time assumed for each key command before typing has timed
+// any, so the first key can be budgeted like the rest.
+const ASSUMED_KEY_COMMAND_ACK_MS = 15;
+
+const SHIFT_MODIFIER = 8;
 
 const SHADOW_HIT_TEST_SOURCE = `
   const composedContains = (ancestor, node) => {
@@ -93,6 +125,37 @@ interface WaitForEventOptions {
 interface FillInputOptions {
   clearFirst?: boolean;
   timeoutSec?: number;
+  instant?: boolean;
+}
+
+interface TypeTextOptions {
+  instant?: boolean;
+}
+
+// Number of Input.dispatchKeyEvent commands typing sends for each key:
+// key-down, char for printable text, and key-up, plus Shift's down and up at
+// the start and end of each run of shifted characters.
+function keyCommandCounts(keys: ResolvedKeyDefinition[]): number[] {
+  return keys.map((def, index) => {
+    const printable = [...def.key].length === 1 && !!def.text;
+    let count = printable ? 3 : 2;
+    if (def.shifted && !keys[index - 1]?.shifted) count++;
+    if (def.shifted && !keys[index + 1]?.shifted) count++;
+    return count;
+  });
+}
+
+// The value of a thrown string, which has no description.
+function thrownString(remote: any): string | undefined {
+  return typeof remote?.value === 'string' ? remote.value : undefined;
+}
+
+function instantOption(options: Record<string, unknown>, helper: string): boolean {
+  const instant = options.instant ?? false;
+  if (typeof instant !== 'boolean') {
+    throw new Error(`${helper}: instant must be a boolean`);
+  }
+  return instant;
 }
 
 function optionsObject(raw: unknown, helper: string): Record<string, unknown> {
@@ -195,12 +258,17 @@ function normalizeKeyModifiers(modifiers?: string[] | Record<string, boolean>): 
 
 export class BrowserHelpers {
   private readonly client: BrowserReplCdpClient;
+  private readonly random: Random;
+  // Last pointer position dispatched to each target, where the next
+  // humanized move starts.
+  private readonly pointers = new Map<string, Point>();
 
   executionDeadlineMs: number | null = null;
   onLog?: (message: string) => void;
 
-  constructor(client: BrowserReplCdpClient) {
+  constructor(client: BrowserReplCdpClient, random: Random = Math.random) {
     this.client = client;
+    this.random = random;
   }
 
   private waitDeadline(timeoutMs: number): { deadline: number; clamped: boolean } {
@@ -324,8 +392,7 @@ export class BrowserHelpers {
       }
       return info;
     }
-    const evalRes = await this.client.sessionCommand<any>('Runtime.evaluate', {
-      expression: `(() => ({
+    const value = await this.client.evaluateInHelperWorld<Record<string, unknown>>(`(() => ({
         url: location.href,
         title: document.title,
         viewport: { width: window.innerWidth, height: window.innerHeight },
@@ -335,13 +402,10 @@ export class BrowserHelpers {
           height: document.documentElement ? document.documentElement.scrollHeight : 0,
         },
         ready_state: document.readyState,
-      }))()`,
-      returnByValue: true,
-    });
-    const value = evalRes.result?.value ?? {};
+      }))()`);
     const dialog = this.client.pendingDialog;
     return {
-      ...value,
+      ...(value ?? {}),
       dialog: dialog ? { type: dialog.type, message: dialog.message } : null,
     };
   };
@@ -362,19 +426,37 @@ export class BrowserHelpers {
     }
 
     let point: ClickPoint;
+    // Resolves an element target to its clickable point, within one deadline
+    // shared by the first resolution and the check after the pointer moves.
+    let resolve: (() => Promise<ClickPoint>) | null = null;
+    // Reports 'ready' if the element target is still under the given point.
+    let statusAt: ((at: ClickPoint) => Promise<string>) | null = null;
+    let deadline = 0;
+    let notActionable = '';
     if (typeof target === 'string') {
       if (target.length === 0) throw new Error('click: selector must not be empty');
-      point = await this.waitForClickablePoint(
-        target,
-        nonNegativeSeconds(options.timeoutSec, 10, 'click'),
-      );
+      const timeoutSec = nonNegativeSeconds(options.timeoutSec, 10, 'click');
+      deadline = this.waitDeadline(timeoutSec * 1000).deadline;
+      notActionable = `click: selector ${JSON.stringify(target)} was not actionable within ${timeoutSec}s`;
+      resolve = () => this.waitForClickablePoint(target, timeoutSec, deadline);
+      statusAt = async (at) => (await this.selectorClickProbe(target, at))?.status ?? 'not actionable';
+      point = await resolve();
     } else {
       const nodeId = backendNodeId(target, 'click');
       if (nodeId !== null) {
-        point = await this.waitForClickableBackendNode(
-          nodeId,
-          nonNegativeSeconds(options.timeoutSec, 10, 'click'),
-        );
+        const timeoutSec = nonNegativeSeconds(options.timeoutSec, 10, 'click');
+        deadline = this.waitDeadline(timeoutSec * 1000).deadline;
+        notActionable = `click: backend node ${nodeId} was not actionable within ${timeoutSec}s`;
+        resolve = () => this.waitForClickableBackendNode(nodeId, timeoutSec, deadline);
+        statusAt = async (at) => {
+          try {
+            return (await this.backendClickProbe(nodeId, at))?.status ?? 'not actionable';
+          } catch (error) {
+            if (!this.backendNodeGone(error)) throw error;
+            return 'not found';
+          }
+        };
+        point = await resolve();
       } else {
         const coordinate = target as ClickPoint;
         if (
@@ -392,14 +474,21 @@ export class BrowserHelpers {
       }
     }
 
-    await this.client.sessionCommand('Input.dispatchMouseEvent', {
-      type: 'mouseMoved',
-      x: point.x,
-      y: point.y,
-      button: 'none',
-    });
+    await this.moveMouseTo(point);
+    // The pointer's path can hover other elements on the way, which may open
+    // something over the target or move it. Press only while the target is
+    // still under the parked pointer, which is where the button is pressed;
+    // otherwise move to the target again, within the same deadline.
+    while (resolve && statusAt) {
+      const status = await statusAt(point);
+      if (status === 'ready') break;
+      if (Date.now() >= deadline) throw new Error(`${notActionable} (${status})`);
+      point = await resolve();
+      await this.moveMouseTo(point);
+    }
     const buttons = button === 'left' ? 1 : button === 'right' ? 2 : 4;
     for (let count = 1; count <= (clickCount as number); count++) {
+      if (count > 1) await this.humanPause(uniformJitter(110, 30, 60, this.random));
       await this.client.sessionCommand('Input.dispatchMouseEvent', {
         type: 'mousePressed',
         x: point.x,
@@ -408,6 +497,7 @@ export class BrowserHelpers {
         buttons,
         clickCount: count,
       });
+      await this.humanPause(uniformJitter(90, 30, 50, this.random));
       await this.client.sessionCommand('Input.dispatchMouseEvent', {
         type: 'mouseReleased',
         x: point.x,
@@ -419,8 +509,13 @@ export class BrowserHelpers {
     }
   };
 
-  typeText = async (text: string): Promise<void> => {
-    await this.client.sessionCommand('Input.insertText', { text });
+  typeText = async (text: string, rawOptions?: TypeTextOptions): Promise<void> => {
+    if (typeof text !== 'string') {
+      throw new Error('typeText: text must be a string');
+    }
+    const options = optionsObject(rawOptions, 'typeText');
+    rejectUnknownOptions(options, ['instant'], 'typeText');
+    await this.typeInto(text, instantOption(options, 'typeText'));
   };
 
   fillInput = async (
@@ -438,11 +533,12 @@ export class BrowserHelpers {
       throw new Error('fillInput: text must be a string');
     }
     const options = optionsObject(rawOptions, 'fillInput');
-    rejectUnknownOptions(options, ['clearFirst', 'timeoutSec'], 'fillInput');
+    rejectUnknownOptions(options, ['clearFirst', 'timeoutSec', 'instant'], 'fillInput');
     const clearFirst = options.clearFirst ?? true;
     if (typeof clearFirst !== 'boolean') {
       throw new Error('fillInput: clearFirst must be a boolean');
     }
+    const instant = instantOption(options, 'fillInput');
     const timeoutSec = nonNegativeSeconds(options.timeoutSec, 10, 'fillInput');
     if (typeof target === 'string') {
       await this.waitForFillTarget(target, timeoutSec);
@@ -459,21 +555,14 @@ export class BrowserHelpers {
         windowsVirtualKeyCode: 65,
         nativeVirtualKeyCode: 65,
       };
+      // Clearing takes no pauses: nothing about it predicts how long the
+      // typing's key commands will take, and the typing's adaptive pauses
+      // cannot recover time already spent.
       await this.client.sessionCommand('Input.dispatchKeyEvent', { type: 'rawKeyDown', ...selectAll });
       await this.client.sessionCommand('Input.dispatchKeyEvent', { type: 'keyUp', ...selectAll });
-      await this.pressKey('Backspace');
+      await this.keyPress('Backspace', undefined, 0);
     }
-    // pressKey accepts any single Unicode code point. Characters outside the
-    // US layout use CDP char events with no synthetic physical key code.
-    for (const char of text) {
-      await this.pressKey(char);
-    }
-    await this.evaluateInPage(`(() => {
-      const el = document.activeElement;
-      if (!el) return;
-      el.dispatchEvent(new Event('input', { bubbles: true }));
-      el.dispatchEvent(new Event('change', { bubbles: true }));
-    })()`);
+    await this.typeInto(text, instant);
   };
 
   private static readonly MODIFIER_BITS: Record<string, number> = {
@@ -487,6 +576,16 @@ export class BrowserHelpers {
     key: string,
     modifiers?: number | string[] | Record<string, boolean>,
   ): Promise<void> => {
+    await this.keyPress(key, modifiers);
+  };
+
+  // Presses one key, holding it for holdMs (by default half of a typing
+  // keystroke interval) between key-down and key-up.
+  private async keyPress(
+    key: string,
+    modifiers?: number | string[] | Record<string, boolean>,
+    holdMs?: number,
+  ): Promise<void> {
     let modifierBits = 0;
     if (typeof modifiers === 'number') {
       if (!Number.isInteger(modifiers) || modifiers < 0 || modifiers > 15) {
@@ -514,6 +613,29 @@ export class BrowserHelpers {
       );
     }
 
+    holdMs ??= Math.floor(keystrokeInterval(this.random) / 2);
+    // A shifted character, such as a capital or `!`, is typed with Shift
+    // held. Shortcuts and presses that already name modifiers keep them as
+    // given.
+    if (!def.shifted || modifierBits !== 0) {
+      await this.strokeKey(def, modifierBits, holdMs);
+      return;
+    }
+    await this.shiftDown();
+    try {
+      await this.humanPause(this.shiftLeadMs(holdMs));
+      await this.strokeKey(def, SHIFT_MODIFIER, holdMs);
+      await this.humanPause(this.shiftTrailMs(holdMs));
+    } catch (err) {
+      await this.releaseShiftAfterError();
+      throw err;
+    }
+    await this.shiftUp();
+  }
+
+  // Presses and releases one key with the given modifiers already held, and
+  // returns how long it paused while holding the key.
+  private async strokeKey(def: ResolvedKeyDefinition, modifierBits: number, holdMs: number): Promise<number> {
     const base = {
       code: def.code,
       key: def.key,
@@ -538,10 +660,44 @@ export class BrowserHelpers {
         text: def.text,
       });
     }
+    const pausedMs = await this.humanPause(holdMs);
     await this.client.sessionCommand('Input.dispatchKeyEvent', { ...base, type: 'keyUp' });
-  };
+    return pausedMs;
+  }
+
+  private async shiftDown(): Promise<void> {
+    await this.client.sessionCommand('Input.dispatchKeyEvent', { type: 'rawKeyDown', ...SHIFT_KEY, modifiers: SHIFT_MODIFIER });
+  }
+
+  private async shiftUp(): Promise<void> {
+    await this.client.sessionCommand('Input.dispatchKeyEvent', { type: 'keyUp', ...SHIFT_KEY, modifiers: 0 });
+  }
+
+  // Releases Shift after a failed key press so later input does not arrive
+  // shifted. The press's own error is the one worth reporting.
+  private async releaseShiftAfterError(): Promise<void> {
+    try {
+      await this.shiftUp();
+    } catch {
+      // The connection that failed the press usually fails the release too.
+    }
+  }
+
+  // Shift's lead and trail are fractions of the key's hold, so typing that
+  // scales holds down to fit a deadline scales them too.
+  private shiftLeadMs(holdMs: number): number {
+    return Math.floor(holdMs * (0.3 + 0.3 * this.random()));
+  }
+
+  private shiftTrailMs(holdMs: number): number {
+    return Math.floor(holdMs * (0.2 + 0.2 * this.random()));
+  }
 
   scroll = async (x: number, y: number, dy = -300, dx = 0): Promise<void> => {
+    if (typeof x !== 'number' || !Number.isFinite(x) || typeof y !== 'number' || !Number.isFinite(y)) {
+      throw new Error('scroll: x and y must be finite viewport coordinates');
+    }
+    await this.moveMouseTo({ x, y });
     await this.client.sessionCommand(
       'Input.dispatchMouseEvent',
       {
@@ -686,11 +842,7 @@ export class BrowserHelpers {
   waitForLoad = async (timeoutSec = 15): Promise<boolean> => {
     const { deadline } = this.waitDeadline(timeoutSec * 1000);
     while (Date.now() <= deadline) {
-      const res = await this.client.sessionCommand<any>('Runtime.evaluate', {
-        expression: 'document.readyState',
-        returnByValue: true,
-      });
-      if (res.result?.value === 'complete') return true;
+      if (await this.client.evaluateInHelperWorld('document.readyState') === 'complete') return true;
       await this.waitMs(300);
     }
     return false;
@@ -715,7 +867,7 @@ export class BrowserHelpers {
     const timeoutSec = nonNegativeSeconds(options.timeoutSec, 10, 'waitForElement');
     const { deadline } = this.waitDeadline(timeoutSec * 1000);
     for (;;) {
-      const found = typeof target === 'string' ? await this.evaluateInPage(
+      const found = typeof target === 'string' ? await this.client.evaluateInHelperWorld(
         `(function elementState(selector, state) {
           const elements = [...document.querySelectorAll(selector)];
           const visible = (el) => {
@@ -855,43 +1007,128 @@ export class BrowserHelpers {
     functionDeclaration: string,
     args: unknown[] = [],
   ): Promise<any> {
-    const resolved = await this.client.sessionCommand<any>('DOM.resolveNode', { backendNodeId: id });
-    const objectId = resolved.object?.objectId;
-    if (!objectId) throw new Error(`could not resolve backend node ${id}`);
-    try {
-      const result = await this.client.sessionCommand<any>('Runtime.callFunctionOn', {
-        objectId,
-        functionDeclaration,
-        arguments: args.map((value) => ({ value })),
-        awaitPromise: true,
-        returnByValue: true,
+    return this.client.withHelperWorld(async ({ contextId, marker }) => {
+      const resolved = await this.client.sessionCommand<any>('DOM.resolveNode', {
+        backendNodeId: id,
+        executionContextId: contextId,
       });
-      if (result.exceptionDetails || result.result?.subtype === 'error') {
-        const description =
-          result.result?.description ??
-          result.exceptionDetails?.exception?.description ??
-          result.exceptionDetails?.text ??
-          `backend node ${id} evaluation failed`;
-        throw new Error(description);
-      }
-      return result.result?.value;
-    } finally {
+      const objectId = resolved.object?.objectId;
+      if (!objectId) throw new Error(`could not resolve backend node ${id}`);
       try {
-        await this.client.sessionCommand('Runtime.releaseObject', { objectId });
-      } catch {
-        // The object is already gone when its target or connection closes.
+        // A context ID can name another process's context after a navigation;
+        // refuse to run unless this is the helper world. The check uses the
+        // real global object and `delete`, which page code cannot override;
+        // see BrowserReplCdpClient.helperWorldHandle. It throws a string
+        // because constructing an Error in the page's world would call into
+        // its Error, which page code can replace.
+        const guarded = `function (...args) {
+          const global = (function () { return this; })();
+          if ((delete global[${JSON.stringify(marker)}]) !== false) throw 'Cannot find context with specified id';
+          return (${functionDeclaration}).apply(this, args);
+        }`;
+        const result = await this.client.sessionCommand<any>('Runtime.callFunctionOn', {
+          objectId,
+          functionDeclaration: guarded,
+          arguments: args.map((value) => ({ value })),
+          awaitPromise: true,
+          returnByValue: true,
+        });
+        if (result.exceptionDetails || result.result?.subtype === 'error') {
+          const description =
+            result.result?.description ??
+            thrownString(result.result) ??
+            result.exceptionDetails?.exception?.description ??
+            thrownString(result.exceptionDetails?.exception) ??
+            result.exceptionDetails?.text ??
+            `backend node ${id} evaluation failed`;
+          throw new Error(description);
+        }
+        return result.result?.value;
+      } finally {
+        try {
+          await this.client.sessionCommand('Runtime.releaseObject', { objectId });
+        } catch {
+          // The object is already gone when its target or connection closes.
+        }
       }
-    }
+    });
   }
 
-  private async waitForClickableBackendNode(id: number, timeoutSec: number): Promise<ClickPoint> {
-    const { deadline } = this.waitDeadline(timeoutSec * 1000);
-    let lastStatus = 'not found';
-    for (;;) {
-      try {
-        const result = await this.callOnBackendNode(
-          id,
-          `async function resolveBackendClickTarget() {
+
+  // Checks a selector's click target once. Without `at`, it scrolls the
+  // target into view and reports its center if it is stable and unobscured;
+  // with `at`, it only reports whether the target is under that point.
+  private selectorClickProbe(selector: string, at: ClickPoint | null) {
+    return this.client.evaluateInHelperWorld(
+      `(async function resolveClickTarget(selector, at) {
+          const visible = (el) => {
+            if (!el.isConnected || el.getClientRects().length === 0) return false;
+            if (typeof el.checkVisibility === 'function') {
+              return el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true });
+            }
+            const style = getComputedStyle(el);
+            return style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0';
+          };
+          ${SHADOW_HIT_TEST_SOURCE}
+          // The check at the parked pointer asks about the element the last
+          // resolution chose, kept in this isolated world's globals, rather
+          // than querying the selector again: hovering can reveal more
+          // matches without moving the target.
+          if (at) {
+            const el = globalThis.__browserReplClickTarget?.deref();
+            if (!el || !visible(el)) return { status: 'detached or hidden' };
+            if (el.matches(':disabled') || el.getAttribute('aria-disabled') === 'true') {
+              return { status: 'disabled' };
+            }
+            const parked = deepElementFromPoint(at.x, at.y);
+            return parked && composedContains(el, parked) ? { status: 'ready', x: at.x, y: at.y } : { status: 'off target' };
+          }
+          globalThis.__browserReplClickTarget = undefined;
+          const matches = [...document.querySelectorAll(selector)];
+          if (matches.length === 0) return { status: 'not found' };
+          const candidates = matches.filter(visible);
+          if (candidates.length === 0) return { status: 'not visible' };
+          if (candidates.length > 1) return { status: 'multiple', count: candidates.length };
+          const el = candidates[0];
+          if (el.matches(':disabled') || el.getAttribute('aria-disabled') === 'true') {
+            return { status: 'disabled' };
+          }
+          el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+          const before = el.getBoundingClientRect();
+          await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+          if (!el.isConnected || !visible(el)) return { status: 'detached or hidden' };
+          const after = el.getBoundingClientRect();
+          const stable =
+            Math.abs(before.x - after.x) < 0.25 &&
+            Math.abs(before.y - after.y) < 0.25 &&
+            Math.abs(before.width - after.width) < 0.25 &&
+            Math.abs(before.height - after.height) < 0.25;
+          if (!stable) return { status: 'moving' };
+          const left = Math.max(0, after.left);
+          const right = Math.min(innerWidth, after.right);
+          const top = Math.max(0, after.top);
+          const bottom = Math.min(innerHeight, after.bottom);
+          if (right <= left || bottom <= top) return { status: 'outside viewport' };
+          const x = left + (right - left) / 2;
+          const y = top + (bottom - top) / 2;
+          const hit = deepElementFromPoint(x, y);
+          if (!hit || !composedContains(el, hit)) {
+            return {
+              status: 'intercepted',
+              hit: hit ? hit.tagName.toLowerCase() : null,
+            };
+          }
+          globalThis.__browserReplClickTarget = new WeakRef(el);
+          return { status: 'ready', x, y };
+        })(${JSON.stringify(selector)}, ${JSON.stringify(at)})`,
+    ) as Promise<{ status?: string; count?: number; x?: number; y?: number }>;
+  }
+
+  // The backend-node counterpart of selectorClickProbe.
+  private backendClickProbe(id: number, at: ClickPoint | null) {
+    return this.callOnBackendNode(
+      id,
+      `async function resolveBackendClickTarget(at) {
             const el = this;
             const visible = (candidate) => {
               if (!(candidate instanceof Element) || !candidate.isConnected || candidate.getClientRects().length === 0) return false;
@@ -901,8 +1138,13 @@ export class BrowserHelpers {
               const style = getComputedStyle(candidate);
               return style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0';
             };
+            ${SHADOW_HIT_TEST_SOURCE}
             if (!visible(el)) return { status: 'not visible' };
             if (el.matches(':disabled') || el.getAttribute('aria-disabled') === 'true') return { status: 'disabled' };
+            if (at) {
+              const parked = deepElementFromPoint(at.x, at.y);
+              return parked && composedContains(el, parked) ? { status: 'ready', x: at.x, y: at.y } : { status: 'off target' };
+            }
             el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
             const before = el.getBoundingClientRect();
             await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
@@ -921,14 +1163,25 @@ export class BrowserHelpers {
             if (right <= left || bottom <= top) return { status: 'outside viewport' };
             const x = left + (right - left) / 2;
             const y = top + (bottom - top) / 2;
-            ${SHADOW_HIT_TEST_SOURCE}
             const hit = deepElementFromPoint(x, y);
             if (!hit || !composedContains(el, hit)) {
               return { status: 'intercepted', hit: hit ? hit.tagName.toLowerCase() : null };
             }
             return { status: 'ready', x, y };
           }`,
-        ) as { status?: string; x?: number; y?: number };
+      [at],
+    ) as Promise<{ status?: string; x?: number; y?: number }>;
+  }
+
+  private async waitForClickableBackendNode(
+    id: number,
+    timeoutSec: number,
+    deadline = this.waitDeadline(timeoutSec * 1000).deadline,
+  ): Promise<ClickPoint> {
+    let lastStatus = 'not found';
+    for (;;) {
+      try {
+        const result = await this.backendClickProbe(id, null);
         if (result?.status === 'ready' && typeof result.x === 'number' && typeof result.y === 'number') {
           return { x: result.x, y: result.y };
         }
@@ -1018,59 +1271,14 @@ export class BrowserHelpers {
     }
   }
 
-  private async waitForClickablePoint(selector: string, timeoutSec: number): Promise<ClickPoint> {
-    const { deadline } = this.waitDeadline(timeoutSec * 1000);
+  private async waitForClickablePoint(
+    selector: string,
+    timeoutSec: number,
+    deadline = this.waitDeadline(timeoutSec * 1000).deadline,
+  ): Promise<ClickPoint> {
     let lastStatus = 'not found';
     for (;;) {
-      const result = await this.evaluateInPage(
-        `(async function resolveClickTarget(selector) {
-          const visible = (el) => {
-            if (!el.isConnected || el.getClientRects().length === 0) return false;
-            if (typeof el.checkVisibility === 'function') {
-              return el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true });
-            }
-            const style = getComputedStyle(el);
-            return style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0';
-          };
-          const matches = [...document.querySelectorAll(selector)];
-          if (matches.length === 0) return { status: 'not found' };
-          const candidates = matches.filter(visible);
-          if (candidates.length === 0) return { status: 'not visible' };
-          if (candidates.length > 1) return { status: 'multiple', count: candidates.length };
-          const el = candidates[0];
-          if (el.matches(':disabled') || el.getAttribute('aria-disabled') === 'true') {
-            return { status: 'disabled' };
-          }
-          el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-          const before = el.getBoundingClientRect();
-          await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-          if (!el.isConnected || !visible(el)) return { status: 'detached or hidden' };
-          const after = el.getBoundingClientRect();
-          const stable =
-            Math.abs(before.x - after.x) < 0.25 &&
-            Math.abs(before.y - after.y) < 0.25 &&
-            Math.abs(before.width - after.width) < 0.25 &&
-            Math.abs(before.height - after.height) < 0.25;
-          if (!stable) return { status: 'moving' };
-          const left = Math.max(0, after.left);
-          const right = Math.min(innerWidth, after.right);
-          const top = Math.max(0, after.top);
-          const bottom = Math.min(innerHeight, after.bottom);
-          if (right <= left || bottom <= top) return { status: 'outside viewport' };
-          const x = left + (right - left) / 2;
-          const y = top + (bottom - top) / 2;
-          ${SHADOW_HIT_TEST_SOURCE}
-          const hit = deepElementFromPoint(x, y);
-          if (!hit || !composedContains(el, hit)) {
-            return {
-              status: 'intercepted',
-              hit: hit ? hit.tagName.toLowerCase() : null,
-            };
-          }
-          return { status: 'ready', x, y };
-        })(${JSON.stringify(selector)})`,
-      ) as { status?: string; count?: number; x?: number; y?: number };
-
+      const result = await this.selectorClickProbe(selector, null);
       if (result?.status === 'ready' && typeof result.x === 'number' && typeof result.y === 'number') {
         return { x: result.x, y: result.y };
       }
@@ -1093,7 +1301,7 @@ export class BrowserHelpers {
     const { deadline } = this.waitDeadline(timeoutSec * 1000);
     let lastStatus = 'not found';
     for (;;) {
-      const result = await this.evaluateInPage(
+      const result = await this.client.evaluateInHelperWorld(
         `(function resolveFillTarget(selector) {
           const visible = (el) => {
             if (!el.isConnected || el.getClientRects().length === 0) return false;
@@ -1146,9 +1354,154 @@ export class BrowserHelpers {
     }
   }
 
+  // js() runs caller code in the page's own world, where the caller expects
+  // page globals. Built-in helpers use the client's isolated helper world.
   private async evaluateInPage(expression: string): Promise<any> {
     await this.client.ensureAttached();
     return this.client.evaluate(this.client.sessionId!, expression);
+  }
+
+  // Milliseconds humanized pauses may use before the cell's execution
+  // deadline, leaving room for the input commands themselves.
+  private pauseBudgetMs(): number {
+    const exec = this.executionDeadlineMs;
+    if (exec === null) return Number.POSITIVE_INFINITY;
+    return exec - EXECUTION_DEADLINE_MARGIN_MS - INPUT_COMMAND_RESERVE_MS - Date.now();
+  }
+
+  // Pauses for up to ms, less if the execution deadline is near, and returns
+  // the time paused.
+  private async humanPause(ms: number): Promise<number> {
+    const pause = Math.min(ms, Math.max(0, this.pauseBudgetMs()));
+    if (pause <= 0) return 0;
+    await this.waitMs(pause);
+    return pause;
+  }
+
+  // Moves the pointer to `to` along a curved, eased path from where the last
+  // humanized move on this target ended. The first move on a target starts
+  // from a random point in the viewport.
+  private async moveMouseTo(to: Point): Promise<void> {
+    await this.client.ensureAttached();
+    const targetId = this.client.targetId!;
+    const metrics = await this.client.sessionCommand<any>('Page.getLayoutMetrics');
+    const viewport = {
+      width: Math.max(1, Math.floor(metrics?.cssLayoutViewport?.clientWidth ?? to.x + 1)),
+      height: Math.max(1, Math.floor(metrics?.cssLayoutViewport?.clientHeight ?? to.y + 1)),
+    };
+    const known = this.pointers.get(targetId);
+    const from = known ?? {
+      x: Math.floor(this.random() * viewport.width),
+      y: Math.floor(this.random() * viewport.height),
+    };
+    const path = from.x === to.x && from.y === to.y ? [to] : mousePath(from, to, viewport, this.random);
+    const delays = path.map((_, index) => (index === 0 ? 0 : gaussianDelay(MOUSE_STEP_MS, 3, this.random)));
+    const scale = budgetScale(delays.reduce((sum, delay) => sum + delay, 0), this.pauseBudgetMs());
+    // Each point has a scheduled time from the start of the move. A move
+    // command can take longer than a step to be acknowledged, so points whose
+    // successor is already due are skipped: slow acknowledgements send fewer
+    // events instead of stretching the movement.
+    const due: number[] = [];
+    let elapsed = 0;
+    for (const delay of delays) {
+      elapsed += Math.floor(delay * scale);
+      due.push(elapsed);
+    }
+    const start = Date.now();
+    let last = known ?? null;
+    for (let index = 0; index < path.length; index++) {
+      const final = index === path.length - 1;
+      const wait = start + due[index] - Date.now();
+      if (wait > 0) await this.waitMs(wait);
+      else if (!final && start + due[index + 1] <= Date.now()) continue;
+      const point = path[index];
+      if (last && last.x === point.x && last.y === point.y) continue;
+      await this.client.sessionCommand('Input.dispatchMouseEvent', {
+        type: 'mouseMoved',
+        x: point.x,
+        y: point.y,
+        button: 'none',
+        buttons: 0,
+      });
+      last = point;
+      this.pointers.set(targetId, point);
+    }
+  }
+
+  // Types each code point of text as a key press at a human cadence. pressKey
+  // accepts any single code point; characters outside the US layout use CDP
+  // char events with no synthetic physical key code.
+  //
+  // Time spent waiting for key command acknowledgements counts toward the gap
+  // before the next key, so slow acknowledgements do not stretch the cadence.
+  // Before each key, the remaining pauses are scaled to fit the cell's
+  // deadline after the remaining keys' commands, estimated from the
+  // acknowledgement time measured so far.
+  // Types text into the focused element. A Windows line break is one Enter
+  // press. `instant` inserts the text with one Input.insertText command:
+  // fast, but without key events, which pages can tell apart from typing.
+  private async typeInto(text: string, instant: boolean): Promise<void> {
+    const normalized = text.replace(/\r\n/g, '\n');
+    if (instant) {
+      if (normalized.length > 0) await this.client.sessionCommand('Input.insertText', { text: normalized });
+      return;
+    }
+    await this.typeHumanized(normalized);
+  }
+
+  private async typeHumanized(text: string): Promise<void> {
+    const keys = [...text].map((char) => resolveUSKey(char, false));
+    const schedule = typingSchedule(text, this.random);
+    const remainingPauseMs: number[] = new Array(schedule.length + 1).fill(0);
+    for (let index = schedule.length - 1; index >= 0; index--) {
+      const key = schedule[index];
+      remainingPauseMs[index] = remainingPauseMs[index + 1] + key.beforeMs + key.holdMs + key.afterMs;
+    }
+    // Key commands still to send from each index on.
+    const commandCounts = keyCommandCounts(keys);
+    const remainingCommands: number[] = new Array(keys.length + 1).fill(0);
+    for (let index = keys.length - 1; index >= 0; index--) {
+      remainingCommands[index] = remainingCommands[index + 1] + commandCounts[index];
+    }
+    let ackMs = 0;
+    // Shift stays down across a run of shifted characters, as a typist
+    // holds it through a capitalized word.
+    let shiftHeld = false;
+    try {
+      for (let index = 0; index < keys.length; index++) {
+        const timing: KeyTiming = schedule[index];
+        const def = keys[index];
+        const budget = this.pauseBudgetMs();
+        const sentCommands = remainingCommands[0] - remainingCommands[index];
+        const ackPerCommandMs = sentCommands === 0 ? ASSUMED_KEY_COMMAND_ACK_MS : ackMs / sentCommands;
+        const expectedAckMs = ackPerCommandMs * remainingCommands[index];
+        const scale = budgetScale(remainingPauseMs[index], budget - expectedAckMs);
+        const before = Math.floor(timing.beforeMs * scale);
+        const hold = Math.floor(timing.holdMs * scale);
+        if (before > 0) await this.waitMs(before);
+        const pressStart = Date.now();
+        let pausedMs = 0;
+        if (def.shifted && !shiftHeld) {
+          await this.shiftDown();
+          shiftHeld = true;
+          pausedMs += await this.humanPause(this.shiftLeadMs(hold));
+        }
+        pausedMs += await this.strokeKey(def, shiftHeld ? SHIFT_MODIFIER : 0, hold);
+        if (shiftHeld && !keys[index + 1]?.shifted) {
+          pausedMs += await this.humanPause(this.shiftTrailMs(hold));
+          await this.shiftUp();
+          shiftHeld = false;
+        }
+        const keyAckMs = Math.max(0, Date.now() - pressStart - pausedMs);
+        ackMs += keyAckMs;
+        if (index === keys.length - 1) break;
+        const after = Math.floor(timing.afterMs * scale) - keyAckMs;
+        if (after > 0) await this.waitMs(after);
+      }
+    } catch (err) {
+      if (shiftHeld) await this.releaseShiftAfterError();
+      throw err;
+    }
   }
 }
 

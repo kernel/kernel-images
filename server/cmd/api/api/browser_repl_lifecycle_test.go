@@ -721,6 +721,9 @@ func (f *fakeCDPServer) takeQueuedEvents() []map[string]any {
 	return evs
 }
 
+// fakeHelperGlobalObjectID is the object ID of every helper world's global.
+const fakeHelperGlobalObjectID = "helper-global"
+
 func (f *fakeCDPServer) dispatch(method string, params json.RawMessage, sessionID string) (any, []map[string]any, error) {
 	switch method {
 	case "Target.getTargets":
@@ -803,6 +806,12 @@ func (f *fakeCDPServer) dispatch(method string, params json.RawMessage, sessionI
 		f.mu.Unlock()
 		return map[string]any{}, nil, nil
 	case "Page.enable", "DOM.enable", "Runtime.enable", "Network.enable":
+		return map[string]any{}, nil, nil
+	case "Page.createIsolatedWorld":
+		return map[string]any{"executionContextId": 1}, nil, nil
+	case "Page.addScriptToEvaluateOnNewDocument":
+		return map[string]any{"identifier": "script-1"}, nil, nil
+	case "Page.removeScriptToEvaluateOnNewDocument":
 		return map[string]any{}, nil, nil
 	case "Page.getFrameTree":
 		targetID := strings.TrimPrefix(sessionID, "session-")
@@ -932,9 +941,25 @@ func (f *fakeCDPServer) dispatch(method string, params json.RawMessage, sessionI
 		return map[string]any{}, nil, nil
 	case "Runtime.callFunctionOn":
 		var p struct {
+			ObjectID            string `json:"objectId"`
 			FunctionDeclaration string `json:"functionDeclaration"`
 		}
 		_ = json.Unmarshal(params, &p)
+		if p.ObjectID == fakeHelperGlobalObjectID {
+			// Helper-world evaluations wrap an expression as
+			// `function () { return (<expr>\n); }`.
+			if f.frozen.Load() {
+				return nil, nil, fmt.Errorf("renderer is frozen behind a modal dialog")
+			}
+			expr, ok := strings.CutPrefix(p.FunctionDeclaration, "function () { return (")
+			if !ok {
+				return map[string]any{}, nil, nil
+			}
+			expr, _ = strings.CutSuffix(expr, "\n); }")
+			return map[string]any{
+				"result": map[string]any{"type": "object", "value": f.evalExpression(expr, sessionID)},
+			}, nil, nil
+		}
 		var value any = true
 		switch {
 		case strings.Contains(p.FunctionDeclaration, "resolveBackendClickTarget"):
@@ -951,6 +976,11 @@ func (f *fakeCDPServer) dispatch(method string, params json.RawMessage, sessionI
 			Expression string `json:"expression"`
 		}
 		_ = json.Unmarshal(params, &p)
+		// The helper world's lookup returns its global only where its marker
+		// is defined; this fake has one world, so it always is.
+		if strings.HasPrefix(p.Expression, "(delete this[") {
+			return map[string]any{"result": map[string]any{"type": "object", "objectId": fakeHelperGlobalObjectID}}, nil, nil
+		}
 		return map[string]any{
 			"result": map[string]any{"type": "object", "value": f.evalExpression(p.Expression, sessionID)},
 		}, nil, nil
