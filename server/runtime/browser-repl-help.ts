@@ -70,30 +70,31 @@ export const browserReplHelpRegistry = {
     click: {
       signature: 'click(target, options?)',
       description:
-        'Click a CSS selector, accessibility node or `{backendNodeId}`, or finite viewport coordinates `{x, y}`. Element clicks wait for a visible, enabled, stable, unobscured target and scroll it into view; hidden duplicate selector matches are ignored and multiple visible matches are rejected. Coordinate clicks dispatch immediately. Options are `button: "left" | "right" | "middle"`, positive-integer `clickCount`, and element-only `timeoutSec` (default `10`). Resulting navigation or UI state is not awaited.',
+        'Click a CSS selector, accessibility node or `{backendNodeId}`, or finite viewport coordinates `{x, y}`. Element clicks wait for a visible, enabled, stable, unobscured target and scroll it into view; hidden duplicate selector matches are ignored and multiple visible matches are rejected. Coordinate clicks skip the wait. The pointer moves to the target along a curved path from its last position and each button is held briefly, so a click takes a fraction of a second. Options are `button: "left" | "right" | "middle"`, positive-integer `clickCount`, and element-only `timeoutSec` (default `10`). Resulting navigation or UI state is not awaited.',
       example: 'await click({ backendNodeId: submit.backendNodeId });',
     },
     typeText: {
-      signature: 'typeText(text)',
+      signature: 'typeText(text, options?)',
       description:
-        'Insert text into the focused element with CDP `Input.insertText`. This is text insertion, not a sequence of physical key presses.',
+        'Type text into the focused element as physical-style key presses at a human typing pace, with longer pauses between words. Each Unicode code point is one key press, as in `pressKey`, so `\\n` and `\\r\\n` press Enter once; capitals and shifted symbols are typed with Shift held. Long text takes about a tenth of a second per character; `instant: true` inserts it with one `Input.insertText` command instead, which is fast but sends no key events, so pages can tell it from typing.',
+      example: 'await typeText(longJson, { instant: true });',
     },
     fillInput: {
       signature: 'fillInput(target, text, options?)',
       description:
-        'Target a selector, accessibility node, or `{backendNodeId}`; wait until visible, enabled, and editable; scroll and focus it; optionally clear it; type with physical-style key events; then dispatch `input` and `change`. Options are `clearFirst` (default `true`) and `timeoutSec` (default `10`).',
+        'Target a selector, accessibility node, or `{backendNodeId}`; wait until visible, enabled, and editable; scroll and focus it; optionally clear it; then type at a human pace as `typeText` does. As with a person typing, `change` fires when the field loses focus, not when typing ends. Options are `clearFirst` (default `true`), `timeoutSec` (default `10`), and `instant` (default `false`; see `typeText`).',
       example: 'await fillInput("input[name=email]", "person@example.com");',
     },
     pressKey: {
       signature: 'pressKey(key, modifiers?)',
       description:
-        'Send one physical-style key-down/optional-char/key-up sequence using a US keyboard layout. Named keys are case-insensitive, aliases such as `Return`, `Esc`, and `Spacebar` are normalized, and single characters preserve case. Modifiers may be the DevTools bitfield (`1=Alt`, `2=Control`, `4=Meta`, `8=Shift`), an array such as `["Control"]`, or an object such as `{ctrl: true}`. Unknown keys and modifiers throw.',
+        'Send one physical-style key-down/optional-char/key-up sequence using a US keyboard layout. Named keys are case-insensitive, aliases such as `Return`, `Esc`, and `Spacebar` are normalized, and single characters preserve case; without modifiers, a capital or shifted symbol is pressed with Shift held. Modifiers may be the DevTools bitfield (`1=Alt`, `2=Control`, `4=Meta`, `8=Shift`), an array such as `["Control"]`, or an object such as `{ctrl: true}`. Unknown keys and modifiers throw.',
       example: 'await pressKey("Enter");',
     },
     scroll: {
       signature: 'scroll(x, y, dy?, dx?)',
       description:
-        'Dispatch one wheel event at viewport coordinates. Vertical `dy` defaults to `-300`; horizontal `dx` defaults to `0`. It never retries or substitutes another scrolling mechanism when the outcome is unknown.',
+        'Move the pointer to viewport coordinates as `click` does, then dispatch one wheel event there. Vertical `dy` defaults to `-300`; horizontal `dx` defaults to `0`. It never retries or substitutes another scrolling mechanism when the outcome is unknown.',
     },
     captureScreenshot: {
       signature: 'captureScreenshot(path?, fullPage?, maxDim?)',
@@ -158,7 +159,7 @@ export const browserReplHelpRegistry = {
     js: {
       signature: 'js(expressionOrFunction, options?)',
       description:
-        'Evaluate page code exactly once in the attached target or `options.targetId` and return its by-value result. String expressions and returned promises are awaited. Function mode supports `return`, `await`, and one explicit `options.arg` without capturing Browser REPL closures. DevTools edge values such as bigint, `NaN`, infinities, and `-0` are decoded; values without a by-value representation, such as DOM nodes, return `undefined`. Unknown options throw.',
+        'Evaluate page code exactly once in the page\'s own JavaScript world of the attached target or `options.targetId` and return its by-value result. Page scripts can observe this code, for example through DOM methods they wrap; the element helpers instead run in an isolated world the page cannot see, so prefer them for finding and inspecting elements. String expressions and returned promises are awaited. Function mode supports `return`, `await`, and one explicit `options.arg` without capturing Browser REPL closures. DevTools edge values such as bigint, `NaN`, infinities, and `-0` are decoded; values without a by-value representation, such as DOM nodes, return `undefined`. Unknown options throw.',
       example:
         'const title = await js(() => document.title);\nconst text = await js(selector => document.querySelector(selector)?.textContent, { arg: "main" });',
     },
