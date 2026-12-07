@@ -678,7 +678,7 @@
         return
       }
       if (this.desktopIme?.focusChanged(observed, this.desktopField)) this.finishDesktopIme(false)
-      if (this.focusSyncDue && state?.focus && this.requestFocusSync()) this.focusSyncDue = false
+      if (this.focusSyncDue && state?.focus) this.requestFocusSync()
     }
 
     get inputEnabled() {
@@ -726,6 +726,7 @@
 
     requestFocusSync() {
       if (this.focusKeysDown.size || this.pressedMouseButtons.size || !this.remoteFocus?.running) return false
+      this.focusSyncDue = false
       this.$client.syncFocus(this.remoteFocus.nextFocusRequest())
       return true
     }
@@ -1860,6 +1861,7 @@
       const code = e.code || `${e.keyCode}:${e.location}`
       if (e.type === 'keydown') {
         if (e.isComposing || e.keyCode === 229) {
+          this.hardwareKeysDown.delete(code)
           this.imeKeysDown.add(code)
           e.stopImmediatePropagation()
         } else {
@@ -1902,7 +1904,7 @@
 
     focusOverlay() {
       const focus = () => {
-        if (this.hosting && !this.locked) {
+        if (this.hosting && !this.locked && !this.cancellingComposition) {
           this._overlay.focus()
         }
       }

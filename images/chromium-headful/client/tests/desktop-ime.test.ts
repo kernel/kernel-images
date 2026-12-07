@@ -322,6 +322,24 @@ describe('desktop IME with composition events', () => {
     expect(d.keys).toHaveLength(1)
   })
 
+  test('an earlier shortcut with no keyup does not leak a later IME keyup on the same physical key', () => {
+    const d = desktop(false)
+    // macOS never fires keyup for a key pressed while Meta is held.
+    d.fire('keydown', { key: 'Meta', code: 'MetaLeft', keyCode: 91, metaKey: true })
+    d.fire('keydown', { key: 'n', code: 'KeyN', keyCode: 78, metaKey: true })
+    d.fire('keyup', { key: 'Meta', code: 'MetaLeft', keyCode: 91, metaKey: false })
+    const beforeIme = d.events.length
+
+    compose(d, ['に'])
+    d.fire('keydown', { key: 'Control', code: 'ControlLeft', keyCode: 17, ctrlKey: true, isComposing: true })
+    d.fire('keydown', { key: 'Process', code: 'KeyN', keyCode: 229, ctrlKey: true, isComposing: true })
+    d.fire('keyup', { key: 'n', code: 'KeyN', keyCode: 78, ctrlKey: true, isComposing: false })
+    expect(d.events.slice(beforeIme)).toEqual([])
+    expect(d.draft()).toBe('に')
+    d.compositionEnd('日')
+    expect(d.remote()).toContain('日')
+  })
+
   test('a key held before composition still sends its release during composition', () => {
     const d = desktop(false)
     const shift = { key: 'Shift', code: 'ShiftLeft', keyCode: 16 }
@@ -937,6 +955,62 @@ describe('desktop IME isolation', () => {
     } finally {
       f.stop()
     }
+  })
+
+  test('a focus sync sent after a held button release clears focusSyncDue without re-requesting on confirm', async () => {
+    const d = desktop(false)
+    const f = focusStream(d, false)
+    d.ctx.overlayFocused = true
+    try {
+      d.compositionStart()
+      d.input('insertCompositionText', '甲', '甲')
+      d.ctx.updateFocusStream()
+      d.ctx.pressedMouseButtons.add(1)
+      f.report(textarea)
+      expect(f.request).toBe(0)
+
+      d.ctx.onMouseUp({ button: 0 })
+      const firstRequest = f.request
+      expect(firstRequest).toBeGreaterThan(0)
+      await f.confirm(textarea)
+      expect(f.request).toBe(firstRequest)
+      expect(d.ctx.remoteFocus.previewField).toEqual(textarea)
+    } finally {
+      f.stop()
+    }
+  })
+
+  test('a click during composition does not synchronously refocus the retiring textarea before replacement', () => {
+    const d = desktop(false)
+    const retiring = d.el
+    let retiringFocuses = 0
+    const origFocus = retiring.focus.bind(retiring)
+    retiring.focus = () => {
+      retiringFocuses++
+      origFocus()
+    }
+    const ticks: (() => void)[] = []
+    d.ctx.$nextTick = (fn: () => void) => ticks.push(fn)
+
+    d.compositionStart()
+    d.input('insertCompositionText', 'に', 'に')
+    d.mouseDown()
+    expect(retiringFocuses).toBe(0)
+    expect(page.activeElement).toBe(page.body)
+
+    const replacement = {
+      value: '',
+      focus() {
+        page.activeElement = this
+      },
+      blur() {
+        page.activeElement = page.body
+      },
+    }
+    d.ctx._overlay = replacement
+    for (const tick of ticks) tick()
+    expect(page.activeElement).toBe(replacement)
+    expect(d.ctx.overlayFocused).toBe(true)
   })
 
   test('field changes never reveal or commit the previous draft', async () => {
