@@ -232,16 +232,16 @@ func (w *Watcher) Blur(ctx context.Context, seq int64) error {
 
 // currentFocus samples the last reported frame. If focus moved to a different
 // frame before the stream caught up, the old frame returns no field.
-func (w *Watcher) currentFocus(ctx context.Context) *Field {
+func (w *Watcher) currentFocus(ctx context.Context) (*Field, bool) {
 	w.mu.Lock()
 	c := w.conn
 	w.mu.Unlock()
 	if c == nil {
-		return nil
+		return nil, false
 	}
 	sessionID, objectID := c.focusedWatcher()
 	if objectID == "" {
-		return nil
+		return nil, false
 	}
 	ctx, cancel := context.WithTimeout(ctx, commandTimeout)
 	defer cancel()
@@ -251,17 +251,22 @@ func (w *Watcher) currentFocus(ctx context.Context) *Field {
 		"returnByValue":       true,
 	}, sessionID)
 	if err != nil {
-		return nil
+		return nil, false
 	}
 	var result struct {
 		Result struct {
-			Value *Field `json:"value"`
+			Value json.RawMessage `json:"value"`
 		} `json:"result"`
+		ExceptionDetails json.RawMessage `json:"exceptionDetails"`
 	}
-	if json.Unmarshal(raw, &result) != nil {
-		return nil
+	if json.Unmarshal(raw, &result) != nil || result.ExceptionDetails != nil {
+		return nil, false
 	}
-	return result.Result.Value
+	var field *Field
+	if json.Unmarshal(result.Result.Value, &field) != nil {
+		return nil, false
+	}
+	return field, true
 }
 
 type frameKey struct {

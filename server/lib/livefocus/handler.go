@@ -16,9 +16,14 @@ const pingInterval = 15 * time.Second
 // connect, then each change.
 func (w *Watcher) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 	if r.URL.Query().Get("snapshot") == "1" {
-		rw.Header().Set("Content-Type", "application/json")
 		rw.Header().Set("Cache-Control", "no-store")
-		_ = json.NewEncoder(rw).Encode(w.currentFocus(r.Context()))
+		field, sampled := w.currentFocus(r.Context())
+		if !sampled {
+			rw.WriteHeader(http.StatusNoContent)
+			return
+		}
+		rw.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(rw).Encode(field)
 		return
 	}
 	rc := http.NewResponseController(rw)

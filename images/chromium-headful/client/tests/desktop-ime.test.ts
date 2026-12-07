@@ -644,16 +644,25 @@ describe('desktop IME isolation', () => {
 
   test('a paste completing after compositionstart leaves the new composition alone', async () => {
     const d = desktop()
-    d.ctx.clipboard = 'clipboard text'
-    d.input('insertText', '가', '가')
-    const paste = d.ctx.onPaste({ clipboardData: { getData: () => d.ctx.clipboard } })
-    expect(d.remote()).toBe('가')
-    d.compositionStart()
-    d.input('insertCompositionText', 'に', 'に')
-    await paste
-    expect(d.draft()).toBe('に')
-    d.compositionEnd('日')
-    expect(d.remote().endsWith('日')).toBe(true)
+    const f = focusStream(d)
+    try {
+      f.report(textarea)
+      d.ctx.clipboard = 'clipboard text'
+      d.input('insertText', '가', '가')
+      const paste = d.ctx.onPaste({ clipboardData: { getData: () => d.ctx.clipboard } })
+      expect(d.remote()).toBe('가')
+      d.compositionStart()
+      d.input('insertCompositionText', 'に', 'に')
+      await paste
+      f.report({ ...textarea, rect: { x: 0, y: 10, w: 20, h: 20 } })
+      expect(d.ctx.imePreview).toBe('•••')
+      expect(d.draft()).toBe('に')
+      await f.confirm(textarea)
+      d.compositionEnd('日')
+      expect(d.remote().endsWith('日')).toBe(true)
+    } finally {
+      f.stop()
+    }
   })
 
   test('a remote Tab invalidates the cached field before the next draft', () => {
@@ -672,7 +681,7 @@ describe('desktop IME isolation', () => {
       addEventListener() {},
       close() {},
     }
-    let sample: RemoteField | null = null
+    let sample: RemoteField | null | undefined
     let lastRequest = 0
     d.ctx.$client.syncFocus = (request: number) => (lastRequest = request)
     const focus = new RemoteFocus(
@@ -697,7 +706,7 @@ describe('desktop IME isolation', () => {
       get request() {
         return lastRequest
       },
-      async confirm(field: RemoteField, request = lastRequest) {
+      async confirm(field: RemoteField | null | undefined, request = lastRequest) {
         sample = field
         await focus.confirmFocus(request)
       },
@@ -706,6 +715,43 @@ describe('desktop IME isolation', () => {
   }
 
   const textarea = { type: 'textarea', targetId: 'a', seq: 1, unmasked: true }
+
+  test('a snapshot of another field cancels the bound draft before the stream catches up', async () => {
+    const d = desktop(false)
+    const f = focusStream(d)
+    try {
+      f.report(textarea)
+      d.compositionStart()
+      d.input('insertCompositionText', 'に', 'に')
+      const oldOverlay = d.el
+      await f.confirm({ ...textarea, targetId: 'b' })
+      expect(d.draft()).toBe('')
+      d.compositionEnd('日', oldOverlay)
+      expect(d.remote()).toBe('')
+    } finally {
+      f.stop()
+    }
+  })
+
+  test('a missing sample leaves the draft masked; an observed blur cancels it', async () => {
+    const d = desktop(false)
+    const f = focusStream(d)
+    try {
+      f.report(textarea)
+      d.compositionStart()
+      d.input('insertCompositionText', 'に', 'に')
+      await f.confirm(undefined)
+      expect(d.ctx.imePreview).toBe('•••')
+      d.compositionEnd('日')
+      d.compositionStart()
+      d.input('insertCompositionText', 'ほん', 'ほん')
+      await f.confirm(null)
+      d.compositionEnd('本')
+      expect(d.remote()).toBe('日')
+    } finally {
+      f.stop()
+    }
+  })
 
   test('every native draft requires a fresh unmasked snapshot', async () => {
     const d = desktop(false)
@@ -726,9 +772,9 @@ describe('desktop IME isolation', () => {
       await f.confirm(textarea, first)
       expect(d.ctx.imePreview).toBe('•••')
       await f.confirm({ ...textarea, unmasked: false })
-      expect(d.ctx.imePreview).toBe('•••')
+      expect(d.draft()).toBe('')
       d.compositionEnd('乙')
-      expect(d.remote()).toBe('甲乙')
+      expect(d.remote()).toBe('甲')
     } finally {
       f.stop()
     }
@@ -745,9 +791,9 @@ describe('desktop IME isolation', () => {
       d.input('insertText', '나', '가나')
       expect(d.ctx.imePreview).toBe('•••')
       await f.confirm({ ...textarea, unmasked: false })
-      expect(d.ctx.imePreview).toBe('•••')
+      expect(d.draft()).toBe('')
       d.ctx.finishDesktopIme(true)
-      expect(d.remote()).toBe('가나')
+      expect(d.remote()).toBe('가')
     } finally {
       f.stop()
     }
@@ -830,7 +876,7 @@ describe('desktop IME isolation', () => {
         '/focus',
         () => source,
         () => performance.now(),
-        (s) => vm.onRemoteFocus(s),
+        (s, field) => vm.onRemoteFocus(s, field),
         async () => sample,
       )
       vm.remoteFocus.start()

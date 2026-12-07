@@ -122,6 +122,15 @@ func TestServeHTTPStreamsStates(t *testing.T) {
 	require.Equal(t, `data: {"focus":{"type":"password"},"fields":[],"viewport":null,"pageFocused":false,"screen":null}`, strings.TrimSpace(line))
 }
 
+func TestSnapshotWithoutABrowser(t *testing.T) {
+	w := New(noBrowser{}, slog.Default())
+	defer w.Close()
+	rec := httptest.NewRecorder()
+	w.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/live-view/focus?snapshot=1", nil))
+	require.Equal(t, http.StatusNoContent, rec.Code)
+	require.Empty(t, rec.Body.String())
+}
+
 func TestHandleBlurWithoutABrowser(t *testing.T) {
 	w := New(noBrowser{}, slog.Default())
 	defer w.Close()

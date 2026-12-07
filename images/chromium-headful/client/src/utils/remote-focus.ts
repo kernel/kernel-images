@@ -48,6 +48,9 @@ export interface StreamSize {
   h: number
 }
 
+// null: the sampled frame no longer has a focused field. undefined: no sample.
+type FocusSample = RemoteField | null | undefined
+
 type EventSourceLike = Pick<EventSource, 'onmessage' | 'onerror' | 'addEventListener' | 'close'>
 
 // the server pings every 15s
@@ -89,8 +92,8 @@ export class RemoteFocus {
     private url: string,
     private open: (url: string) => EventSourceLike,
     private now: () => number,
-    private onState: (state: FocusState | null) => void,
-    private readSnapshot: (url: string, signal: AbortSignal) => Promise<RemoteField | null> = readFocusSnapshot,
+    private onState: (state: FocusState | null, observed: RemoteField | null) => void,
+    private readSnapshot: (url: string, signal: AbortSignal) => Promise<FocusSample> = readFocusSnapshot,
   ) {}
 
   get running() {
@@ -146,13 +149,16 @@ export class RemoteFocus {
     const abort = new AbortController()
     this.snapshotAbort = abort
     const timer = setTimeout(() => abort.abort(), 5000)
-    const field = await this.readSnapshot(this.url, abort.signal).catch(() => null)
+    const field = await this.readSnapshot(this.url, abort.signal).catch(() => undefined)
     clearTimeout(timer)
     if (request !== this.focusRequest) return
     this.snapshotAbort = null
-    this.confirmed = field
-    this.reconcileFocus()
-    this.onState(this.state)
+    this.confirmed = field ?? null
+    if (field !== undefined) {
+      // A fresh observation can disprove the draft's binding before SSE catches up.
+      this.bindingStale = field ? !sameFocus(field, this.reportedField) : this.reportedField !== null
+      this.onState(this.state, field)
+    }
   }
 
   private get reportedField(): RemoteField | null {
@@ -211,7 +217,7 @@ export class RemoteFocus {
     // Vue needs to see each new report, not to observe every field in it.
     this.state = Object.freeze(state)
     this.reconcileFocus()
-    this.onState(state)
+    this.onState(state, this.reportedField)
   }
 
   private heard() {
@@ -229,7 +235,7 @@ export class RemoteFocus {
     this.fieldsJson = ''
     if (this.state !== null) {
       this.state = null
-      this.onState(null)
+      this.onState(null, null)
     }
   }
 
@@ -261,13 +267,13 @@ export function canPreviewField(field: RemoteField) {
   )
 }
 
-async function readFocusSnapshot(streamUrl: string, signal: AbortSignal): Promise<RemoteField | null> {
+async function readFocusSnapshot(streamUrl: string, signal: AbortSignal): Promise<FocusSample> {
   const url = new URL(streamUrl)
   url.searchParams.set('snapshot', '1')
   const response = await fetch(url, { cache: 'no-store', signal })
   if (!response.ok || !response.headers.get('content-type')?.startsWith('application/json')) {
     await response.body?.cancel()
-    return null
+    return undefined
   }
   return response.json()
 }

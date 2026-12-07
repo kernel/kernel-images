@@ -29,13 +29,13 @@ export class DesktopIme {
 
   // The first late report can bind a masked draft, but cannot prove where
   // it started. Never unmask that draft. Geometry changes don't move focus.
-  focusChanged(field: RemoteField | null) {
+  focusChanged(observed: RemoteField | null, bindable: RemoteField | null) {
     if (!this.composing && !this.pending) return false
     if (!this.target) {
-      this.target = field
+      this.target = bindable
       return false
     }
-    return !sameFocus(this.target, field)
+    return !sameFocus(this.target, observed)
   }
 
   start(field: RemoteField | null) {

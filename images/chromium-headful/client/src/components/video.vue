@@ -672,12 +672,12 @@
       return this.desktopIme?.preview(this.remoteFocus?.previewField ?? null)
     }
 
-    onRemoteFocus(state: FocusState | null) {
+    onRemoteFocus(state: FocusState | null, observed: RemoteField | null) {
       if (this.is_touch_device) {
         if (state) this.focusKeyboard.focus(state.focus, state.pageFocused)
         return
       }
-      if (this.desktopIme?.focusChanged(this.desktopField)) this.finishDesktopIme(false)
+      if (this.desktopIme?.focusChanged(observed, this.desktopField)) this.finishDesktopIme(false)
       if (this.focusSyncDue && state?.focus && this.requestFocusSync()) this.focusSyncDue = false
     }
 
