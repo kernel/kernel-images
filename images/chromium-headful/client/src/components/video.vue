@@ -374,6 +374,7 @@
 
   const XK_TAB = 0xff09
   const XK_ESCAPE = 0xff1b
+  const XK_F6 = 0xffc3
   const WHEEL_LINE_HEIGHT = 19
   const SCROLL_SENSITIVITY_BASE = 10
   const INT16_MAX = 32767
@@ -694,6 +695,9 @@
           this.focusKeysDown.clear()
           this.finishDesktopIme(false, 'blur')
         }
+        this.keyboard?.reset()
+        this.hardwareKeysDown?.clear()
+        this.imeKeysDown?.clear()
         this.pressedMouseButtons?.clear()
         this.overlayKeys?.clear()
       }
@@ -1027,7 +1031,8 @@
           // syllable would be typed with Ctrl/Alt held on the remote.
           if (key !== XK_SHIFT_L && key !== XK_SHIFT_R) this.finishDesktopIme(key !== XK_ESCAPE)
         }
-        const movesFocus = key === XK_TAB || key === XK_RETURN || key === XK_ESCAPE || ctrl || meta || alt
+        const movesFocus =
+          key === XK_TAB || key === XK_RETURN || key === XK_ESCAPE || key === XK_F6 || ctrl || meta || alt
         if (this.desktopIme && movesFocus) {
           this.remoteFocus?.invalidateFocus()
           this.focusKeysDown.add(key)

@@ -73,7 +73,7 @@ export class DesktopIme {
       if (kind === 'insertReplacementText' && !this.pending) return true
       if (kind === 'insertText') {
         if (this.pending && data && tail !== data) this.type(this.pending)
-        this.pending = data ?? tail
+        this.pending = data || tail
         this.committed = Math.max(0, value.length - this.pending.length)
       } else {
         this.pending = tail

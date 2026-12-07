@@ -612,6 +612,9 @@ describe('desktop IME isolation', () => {
   test('fallback insertText preserves a pending Safari syllable and ignores missing inputType', () => {
     const d = desktop(true)
     d.input('insertText', '아', '아')
+    // Empty data with a non-empty value keeps the pending tail intact.
+    d.input('insertText', '', '아')
+    expect(d.draft()).toBe('아')
     // Insertion at offset 0 (e.g. menu bar emoji) leaves tail !== pending + data.
     d.input('insertText', '👍', '👍아')
     expect(d.remote()).toBe('아👍')
@@ -852,7 +855,7 @@ describe('desktop IME isolation', () => {
     }
   })
 
-  test('Escape and Alt navigation invalidate focus before the next draft', async () => {
+  test('Escape, F6, and Alt navigation invalidate focus before the next draft', async () => {
     const d = desktop(false)
     const f = focusStream(d)
     try {
@@ -860,6 +863,13 @@ describe('desktop IME isolation', () => {
       d.key('Escape', 27)
       expect(d.ctx.desktopField).toBeNull()
       expect(f.request).toBeGreaterThan(0)
+      await f.confirm(textarea)
+      expect(d.ctx.desktopField).toEqual(textarea)
+
+      const beforeF6 = f.request
+      d.key('F6', 117)
+      expect(d.ctx.desktopField).toBeNull()
+      expect(f.request).toBeGreaterThan(beforeF6)
       await f.confirm(textarea)
       expect(d.ctx.desktopField).toEqual(textarea)
 
@@ -873,6 +883,24 @@ describe('desktop IME isolation', () => {
     } finally {
       f.stop()
     }
+  })
+
+  test('losing control clears tracked hardware, IME, and Guacamole key state', () => {
+    const d = desktop(false)
+    d.fire('keydown', { key: 'Shift', code: 'ShiftLeft', keyCode: 16 })
+    d.compositionStart()
+    d.fire('keydown', { key: 'Process', code: 'KeyA', keyCode: 229, isComposing: true })
+    d.input('insertCompositionText', 'あ', 'あ')
+    d.ctx.locked = true
+    d.ctx.onInputEnabledChanged(false)
+    expect(d.ctx.hardwareKeysDown.size).toBe(0)
+    expect(d.ctx.imeKeysDown.size).toBe(0)
+
+    d.ctx.locked = false
+    d.ctx.onInputEnabledChanged(true)
+    const before = d.events.length
+    d.fire('keydown', { key: 'Shift', code: 'ShiftLeft', keyCode: 16 })
+    expect(d.events.slice(before)).toEqual([{ event: 'keydown', key: 0xffe1 }])
   })
 
   test('mouse release outside the overlay or losing control does not wedge focus sync', async () => {
