@@ -174,6 +174,32 @@ describe('remote focus', () => {
     t.focus.stop()
   })
 
+  test('a null snapshot ahead of a debounced blur clears stale binding once SSE reports blur', async () => {
+    let finish: ((field: RemoteField | null | undefined) => void) | undefined
+    const t = setup(
+      () =>
+        new Promise<RemoteField | null | undefined>((resolve) => {
+          finish = resolve
+        }),
+    )
+    const plain = { type: 'textarea', targetId: 'a', seq: 1, unmasked: true }
+    const modal = { type: 'text', targetId: 'b', seq: 1, unmasked: true }
+    t.focus.start()
+    const report = (focus: RemoteField | null) => t.source().send(state({ focus }))
+    report(plain)
+    t.focus.invalidateFocus()
+    const blurClick = t.focus.nextFocusRequest()
+    const snap = t.focus.confirmFocus(blurClick)
+    finish!(null) // snapshot sees unfocused button before 100ms focusout SSE arrives
+    await snap
+    expect(t.focus.desktopField).toBeNull()
+    report(null) // debounced SSE blur arrives and reconciles with confirmed null
+    report(modal) // page opens a modal and programmatically focuses a new input
+    expect(t.focus.desktopField).toEqual(modal)
+    expect(t.focus.previewField).toBeNull()
+    t.focus.stop()
+  })
+
   test('finds the page and fields under a tap in stream pixels', () => {
     const t = setup()
     t.focus.start()

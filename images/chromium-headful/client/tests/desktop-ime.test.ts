@@ -674,6 +674,20 @@ describe('desktop IME isolation', () => {
     expect(keysAtRequest).toEqual([['keydown', 'keyup']])
   })
 
+  test('releasing Ctrl before V on a suppressed paste still requests focus sync', () => {
+    const d = desktop()
+    let syncs = 0
+    d.ctx.remoteFocus = { running: true, invalidateFocus: () => 1, nextFocusRequest: () => 1 }
+    d.ctx.$client.syncFocus = () => syncs++
+
+    d.fire('keydown', { key: 'Control', code: 'ControlLeft', keyCode: 17, ctrlKey: true })
+    d.fire('keydown', { key: 'v', code: 'KeyV', keyCode: 86, ctrlKey: true })
+    d.fire('keyup', { key: 'Control', code: 'ControlLeft', keyCode: 17, ctrlKey: false })
+    expect(syncs).toBe(0)
+    d.fire('keyup', { key: 'v', code: 'KeyV', keyCode: 86, ctrlKey: false })
+    expect(syncs).toBe(1)
+  })
+
   function focusStream(d: ReturnType<typeof desktop>, started = true) {
     const source: Pick<EventSource, 'onmessage' | 'onerror' | 'addEventListener' | 'close'> = {
       onmessage: null,

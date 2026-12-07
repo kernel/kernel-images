@@ -78,7 +78,7 @@ export function focusUrls(loc: { origin: string; pathname: string; search: strin
 export class RemoteFocus {
   state: FocusState | null = null
   private focusRequest = 0
-  private confirmed: RemoteField | null = null
+  private confirmed: FocusSample = undefined
   private bindingStale = false
   private snapshotAbort: AbortController | null = null
   private source: EventSourceLike | null = null
@@ -137,7 +137,7 @@ export class RemoteFocus {
   }
 
   nextFocusRequest() {
-    this.confirmed = null
+    this.confirmed = undefined
     this.snapshotAbort?.abort()
     this.snapshotAbort = null
     this.focusRequest = (this.focusRequest + 1) >>> 0
@@ -153,7 +153,7 @@ export class RemoteFocus {
     clearTimeout(timer)
     if (request !== this.focusRequest) return
     this.snapshotAbort = null
-    this.confirmed = field ?? null
+    this.confirmed = field
     if (field !== undefined) {
       // A fresh observation can disprove the draft's binding before SSE catches up.
       this.bindingStale = field ? !sameFocus(field, this.reportedField) : this.reportedField !== null
@@ -166,9 +166,10 @@ export class RemoteFocus {
   }
 
   private reconcileFocus() {
-    if (!this.confirmed) return
-    if (sameFocus(this.confirmed, this.reportedField)) this.bindingStale = false
-    else if (!this.bindingStale) this.confirmed = null
+    if (this.confirmed === undefined) return
+    const matches = this.confirmed ? sameFocus(this.confirmed, this.reportedField) : this.reportedField === null
+    if (matches) this.bindingStale = false
+    else if (!this.bindingStale) this.confirmed = undefined
   }
 
   get desktopField(): RemoteField | null {
@@ -177,7 +178,7 @@ export class RemoteFocus {
 
   get previewField(): RemoteField | null {
     const field = this.desktopField
-    return field?.targetId && sameFocus(field, this.confirmed) && canPreviewField(field) ? field : null
+    return field?.targetId && sameFocus(field, this.confirmed ?? null) && canPreviewField(field) ? field : null
   }
 
   inViewport(p: Point, stream: StreamSize) {

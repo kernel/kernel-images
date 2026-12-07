@@ -1058,6 +1058,7 @@
         const movesFocus = this.desktopIme && this.focusKeysDown.delete(key)
         if (key === 0x0076 && this.pastePending) {
           this.pastePending = false
+          if (movesFocus) this.requestFocusSync()
           return
         }
 
