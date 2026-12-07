@@ -820,6 +820,84 @@ describe('desktop IME isolation', () => {
     }
   })
 
+  test('Escape and Alt navigation invalidate focus before the next draft', async () => {
+    const d = desktop(false)
+    const f = focusStream(d)
+    try {
+      f.report(textarea)
+      d.key('Escape', 27)
+      expect(d.ctx.desktopField).toBeNull()
+      expect(f.request).toBeGreaterThan(0)
+      await f.confirm(textarea)
+      expect(d.ctx.desktopField).toEqual(textarea)
+
+      const beforeAlt = f.request
+      d.fire('keydown', { key: 'Alt', keyCode: 18, altKey: true })
+      d.fire('keydown', { key: 'd', keyCode: 68, altKey: true })
+      d.fire('keyup', { key: 'd', keyCode: 68, altKey: true })
+      d.fire('keyup', { key: 'Alt', keyCode: 18 })
+      expect(d.ctx.desktopField).toBeNull()
+      expect(f.request).toBeGreaterThan(beforeAlt)
+    } finally {
+      f.stop()
+    }
+  })
+
+  test('mouse release outside the overlay or losing control does not wedge focus sync', async () => {
+    const d = desktop(false)
+    const f = focusStream(d)
+    d.ctx.$accessor = { remote: { syncKeyboardModifierState: () => {} } }
+    d.ctx.syncClipboard = () => {}
+    try {
+      f.report(textarea)
+      // Drag-select past the overlay edge and release on window.
+      d.mouseDown()
+      const beforeWinUp = f.request
+      d.ctx.onWindowMouseUp({ button: 0 })
+      expect(d.ctx.pressedMouseButtons.size).toBe(0)
+      expect(f.request).toBeGreaterThan(beforeWinUp)
+      expect(d.events.at(-1)).toEqual({ event: 'mouseup', key: 1 })
+
+      // Release outside a cross-origin iframe and move back in with no buttons held.
+      d.mouseDown()
+      const beforeEnter = f.request
+      d.ctx.onMouseEnter({ buttons: 0, getModifierState: () => false })
+      expect(d.ctx.pressedMouseButtons.size).toBe(0)
+      expect(f.request).toBeGreaterThan(beforeEnter)
+
+      // Losing control while a mouse button is held clears local state cleanly.
+      d.mouseDown()
+      d.ctx.locked = true
+      d.ctx.onInputEnabledChanged(false)
+      expect(d.ctx.pressedMouseButtons.size).toBe(0)
+      d.ctx.locked = false
+      d.ctx.onInputEnabledChanged(true)
+      const beforeAfterUnlock = f.request
+      expect(d.ctx.requestFocusSync()).toBe(true)
+      expect(f.request).toBeGreaterThan(beforeAfterUnlock)
+    } finally {
+      f.stop()
+    }
+  })
+
+  test('resetKeyboard clears held focus keys without requesting a sync', () => {
+    const d = desktop(false)
+    const f = focusStream(d)
+    try {
+      f.report(textarea)
+      d.fire('keydown', { key: 'Control', keyCode: 17, ctrlKey: true })
+      expect(d.ctx.focusKeysDown.size).toBe(1)
+      const beforeReset = f.request
+      d.ctx.resetKeyboard()
+      expect(d.ctx.focusKeysDown.size).toBe(0)
+      expect(f.request).toBe(beforeReset)
+      expect(d.ctx.requestFocusSync()).toBe(true)
+      expect(f.request).toBeGreaterThan(beforeReset)
+    } finally {
+      f.stop()
+    }
+  })
+
   test('a click before the focus stream opens masks only the draft that opens it', async () => {
     const d = desktop(false)
     const f = focusStream(d, false)

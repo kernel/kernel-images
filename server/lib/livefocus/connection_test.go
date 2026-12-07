@@ -25,9 +25,11 @@ type fakeBrowser struct {
 	frameGone  bool
 	oopif      bool
 	// the first report has a focused text field
-	focused bool
-	methods map[string]int
-	worlds  map[string]int
+	focused   bool
+	snapshots map[string]*Field
+	snapErr   map[string]bool
+	methods   map[string]int
+	worlds    map[string]int
 }
 
 func (f *fakeBrowser) serve(t *testing.T) string {
@@ -118,6 +120,18 @@ func (f *fakeBrowser) serve(t *testing.T) string {
 				respond(map[string]any{"result": map[string]any{"type": "object", "objectId": "watcher"}})
 			case "Runtime.callFunctionOn":
 				switch {
+				case strings.Contains(string(data), "this.currentFocus()"):
+					f.mu.Lock()
+					shouldErr := f.snapErr[request.SessionID]
+					field := f.snapshots[request.SessionID]
+					f.mu.Unlock()
+					if shouldErr {
+						fail("execution context destroyed")
+					} else if field == nil {
+						respond(map[string]any{"result": map[string]any{"type": "object", "subtype": "null", "value": nil}})
+					} else {
+						respond(map[string]any{"result": map[string]any{"type": "object", "value": field}})
+					}
 				case strings.Contains(string(data), "this.blur("):
 					f.mu.Lock()
 					f.methods["blur"]++
@@ -148,7 +162,12 @@ func (f *fakeBrowser) serve(t *testing.T) string {
 }
 
 func newFakeBrowser() *fakeBrowser {
-	return &fakeBrowser{methods: make(map[string]int), worlds: make(map[string]int)}
+	return &fakeBrowser{
+		snapshots: make(map[string]*Field),
+		snapErr:   make(map[string]bool),
+		methods:   make(map[string]int),
+		worlds:    make(map[string]int),
+	}
 }
 
 func (f *fakeBrowser) worldsFor(session, frame string) int {
@@ -259,4 +278,68 @@ func TestAnEndedConnectionPublishesNothing(t *testing.T) {
 	latest := string(w.latest)
 	w.mu.Unlock()
 	require.NotContains(t, latest, `"focus":{`)
+}
+
+func TestSnapshotSamplesActiveWatchersBeforeStreamCatchesUp(t *testing.T) {
+	browser := newFakeBrowser()
+	browser.oopif = true
+	w := New(&staticUpstream{url: browser.serve(t)}, slog.Default())
+	defer w.Close()
+	states, unsubscribe := w.Subscribe()
+	defer unsubscribe()
+	waitFor(t, states, "the page", func(s State) bool { return s.Viewport != nil })
+	require.Eventually(t, func() bool {
+		w.mu.Lock()
+		c := w.conn
+		w.mu.Unlock()
+		if c == nil {
+			return false
+		}
+		_, others := c.activeWatchers()
+		return len(others) >= 2
+	}, 5*time.Second, 10*time.Millisecond)
+
+	getSnapshot := func() *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		w.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/live-view/focus?snapshot=1", nil))
+		return rec
+	}
+
+	// Unfocused stream state, but the main frame now has a focused field.
+	browser.mu.Lock()
+	browser.snapshots["session"] = &Field{Type: "textarea", TargetID: "main-1", Unmasked: true}
+	browser.mu.Unlock()
+	rec := getSnapshot()
+	require.Equal(t, http.StatusOK, rec.Code)
+	var got *Field
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &got))
+	require.NotNil(t, got)
+	require.Equal(t, "main-1", got.TargetID)
+
+	// Stream still thinks main has focus, but focus moved to the OOPIF.
+	browser.mu.Lock()
+	browser.snapshots["session"] = nil
+	browser.snapshots["oopif-session"] = &Field{Type: "text", TargetID: "oopif-1", Unmasked: true}
+	browser.mu.Unlock()
+	rec = getSnapshot()
+	require.Equal(t, http.StatusOK, rec.Code)
+	got = nil
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &got))
+	require.NotNil(t, got)
+	require.Equal(t, "oopif-1", got.TargetID)
+
+	// Neither frame has editable focus -> explicit JSON null.
+	browser.mu.Lock()
+	browser.snapshots["oopif-session"] = nil
+	browser.mu.Unlock()
+	rec = getSnapshot()
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Equal(t, "null", strings.TrimSpace(rec.Body.String()))
+
+	// If one watcher errors and none returned a field -> fail closed with 204.
+	browser.mu.Lock()
+	browser.snapErr["oopif-session"] = true
+	browser.mu.Unlock()
+	rec = getSnapshot()
+	require.Equal(t, http.StatusNoContent, rec.Code)
 }

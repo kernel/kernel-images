@@ -694,6 +694,7 @@
           this.focusKeysDown.clear()
           this.finishDesktopIme(false, 'blur')
         }
+        this.pressedMouseButtons?.clear()
         this.overlayKeys?.clear()
       }
       if (enabled || !this.gestures) return
@@ -980,7 +981,8 @@
         this.onWheel(e)
       }
       document.addEventListener('wheel', this._wheelHandler, { passive: false, capture: true })
-      window.addEventListener('blur', this.resetKeyboard)
+      window.addEventListener('blur', this.releaseInput)
+      window.addEventListener('mouseup', this.onWindowMouseUp)
       this.videoResume = new VideoResume(
         this._video,
         () => performance.now(),
@@ -995,7 +997,7 @@
       window.visualViewport?.addEventListener('resize', this.measureSoftKeyboard)
       window.visualViewport?.addEventListener('resize', this.updateKeyboardView)
       window.visualViewport?.addEventListener('scroll', this.updateKeyboardView)
-      window.addEventListener('pagehide', this.resetKeyboard)
+      window.addEventListener('pagehide', this.releaseInput)
       document.addEventListener('visibilitychange', this.resetKeyboardWhenHidden)
       document.addEventListener('visibilitychange', this.updateFocusStream)
 
@@ -1012,7 +1014,7 @@
           return true
         }
 
-        const { ctrl, meta } = this.keyboard.modifiers
+        const { ctrl, meta, alt } = this.keyboard.modifiers
         if (this.desktopIme) {
           // A physical Backspace removes the unsent syllable, not remote text.
           if (!ctrl && !meta && key === XK_BACKSPACE && this.desktopIme.pendingSyllable) {
@@ -1024,7 +1026,7 @@
           // syllable would be typed with Ctrl/Alt held on the remote.
           if (key !== XK_SHIFT_L && key !== XK_SHIFT_R) this.finishDesktopIme(key !== XK_ESCAPE)
         }
-        const movesFocus = key === XK_TAB || key === XK_RETURN || ctrl || meta
+        const movesFocus = key === XK_TAB || key === XK_RETURN || key === XK_ESCAPE || ctrl || meta || alt
         if (this.desktopIme && movesFocus) {
           this.remoteFocus?.invalidateFocus()
           this.focusKeysDown.add(key)
@@ -1040,7 +1042,7 @@
 
         // Text and Backspace go into the overlay, where autocorrect sees them,
         // and reach the remote through its edits.
-        const modified = ctrl || meta || this.keyboard.modifiers.alt || this.ctrlLatched
+        const modified = ctrl || meta || alt || this.ctrlLatched
         if (this.keepText && !modified && typesIntoOverlay(key)) {
           this.overlayKeys.add(key)
           return true
@@ -1079,11 +1081,12 @@
         document.removeEventListener('wheel', this._wheelHandler, { capture: true })
         this._wheelHandler = null
       }
-      window.removeEventListener('blur', this.resetKeyboard)
+      window.removeEventListener('blur', this.releaseInput)
+      window.removeEventListener('mouseup', this.onWindowMouseUp)
       window.visualViewport?.removeEventListener('resize', this.updateKeyboardView)
       window.visualViewport?.removeEventListener('resize', this.measureSoftKeyboard)
       window.visualViewport?.removeEventListener('scroll', this.updateKeyboardView)
-      window.removeEventListener('pagehide', this.resetKeyboard)
+      window.removeEventListener('pagehide', this.releaseInput)
       document.removeEventListener('visibilitychange', this.resetKeyboardWhenHidden)
       document.removeEventListener('visibilitychange', this.updateFocusStream)
       document.removeEventListener('visibilitychange', this.resumeVideoWhenVisible)
@@ -1943,6 +1946,15 @@
       if (this.desktopIme) this.requestFocusSync()
     }
 
+    onWindowMouseUp(e: MouseEvent) {
+      const button = e.button + 1
+      if (!this.pressedMouseButtons.delete(button)) return
+      if (this.hosting && !this.locked) {
+        this.$client.sendData('mouseup', { key: button })
+        if (this.desktopIme) this.requestFocusSync()
+      }
+    }
+
     onMouseMove(e: MouseEvent) {
       if (!this.hosting || this.locked) {
         return
@@ -1952,6 +1964,14 @@
     }
 
     onMouseEnter(e: MouseEvent) {
+      if (typeof e.buttons === 'number' && e.buttons === 0 && this.pressedMouseButtons?.size) {
+        for (const key of this.pressedMouseButtons) {
+          if (this.hosting && !this.locked) this.$client.sendData('mouseup', { key })
+        }
+        this.pressedMouseButtons.clear()
+        if (this.hosting && !this.locked && this.desktopIme) this.requestFocusSync()
+      }
+
       if (this.hosting && !this.locked) {
         this.$accessor.remote.syncKeyboardModifierState({
           capsLock: e.getModifierState('CapsLock'),
@@ -1982,15 +2002,16 @@
     releaseInput() {
       this.resetKeyboard()
       for (const key of this.pressedMouseButtons) {
-        this.$client.sendData('mouseup', { key })
+        if (this.hosting && !this.locked) this.$client.sendData('mouseup', { key })
       }
       this.pressedMouseButtons.clear()
     }
 
     resetKeyboard() {
+      this.focusKeysDown?.clear()
       this.keyboard.reset()
-      this.hardwareKeysDown.clear()
-      this.imeKeysDown.clear()
+      this.hardwareKeysDown?.clear()
+      this.imeKeysDown?.clear()
       this.overlayKeys?.clear()
     }
 
@@ -2004,6 +2025,7 @@
     onConnectedChanged(connected: boolean) {
       if (!connected) {
         this.finishDesktopIme(false, 'blur')
+        this.pressedMouseButtons?.clear()
         this.resetKeyboard()
         // a tap can't start a stream that is gone; the next one asks again if refused
         this.videoBlocked = false

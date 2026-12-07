@@ -122,20 +122,27 @@ func TestWatcherReportsFocusAndFields(t *testing.T) {
 	waitFor(t, states, "no focus after the blur", func(s State) bool { return s.Focus == nil && s.PageFocused })
 	require.Equal(t, "BODY", page.eval(t, ctx, "document.activeElement.tagName"))
 
-	page.click(t, ctx, 110, 235)
-	state = waitFor(t, states, "focus on the textarea", func(s State) bool { return s.Focus != nil && s.Focus.Type == "textarea" })
-	require.NotEmpty(t, state.Focus.TargetID)
-	require.NotEqual(t, emailID, state.Focus.TargetID)
-	require.True(t, state.Focus.Unmasked)
 	snapshot := func() *Field {
 		rec := httptest.NewRecorder()
 		watcher.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/live-view/focus?snapshot=1", nil))
 		require.Equal(t, "no-store", rec.Header().Get("Cache-Control"))
+		require.Equal(t, http.StatusOK, rec.Code)
 		var field *Field
 		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &field))
 		require.NotNil(t, field)
 		return field
 	}
+	page.click(t, ctx, 110, 235)
+	// Snapshot immediately after clicking from an unfocused page, without waiting
+	// for the SSE stream to publish the focus change first.
+	immediate := snapshot()
+	require.Equal(t, "textarea", immediate.Type)
+	require.True(t, immediate.Unmasked)
+	state = waitFor(t, states, "focus on the textarea", func(s State) bool { return s.Focus != nil && s.Focus.Type == "textarea" })
+	require.NotEmpty(t, state.Focus.TargetID)
+	require.Equal(t, immediate.TargetID, state.Focus.TargetID)
+	require.NotEqual(t, emailID, state.Focus.TargetID)
+	require.True(t, state.Focus.Unmasked)
 	// Read immediately, without waiting for a changed stream report. Inherited
 	// CSS masking on an ordinary text control must also suppress the preview.
 	page.eval(t, ctx, `document.body.style.webkitTextSecurity = 'disc'`)

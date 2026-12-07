@@ -230,8 +230,14 @@ func (w *Watcher) Blur(ctx context.Context, seq int64) error {
 	return c.blur(ctx, seq)
 }
 
-// currentFocus samples the last reported frame. If focus moved to a different
-// frame before the stream caught up, the old frame returns no field.
+type watcherTarget struct {
+	sessionID string
+	objectID  string
+}
+
+// currentFocus samples the focused frame's watcher, falling back to other
+// active watchers when focus entered a field from an unfocused state or moved
+// to another frame before the stream caught up.
 func (w *Watcher) currentFocus(ctx context.Context) (*Field, bool) {
 	w.mu.Lock()
 	c := w.conn
@@ -239,34 +245,62 @@ func (w *Watcher) currentFocus(ctx context.Context) (*Field, bool) {
 	if c == nil {
 		return nil, false
 	}
-	sessionID, objectID := c.focusedWatcher()
-	if objectID == "" {
+	focused, others := c.activeWatchers()
+	if focused == nil && len(others) == 0 {
 		return nil, false
 	}
 	ctx, cancel := context.WithTimeout(ctx, commandTimeout)
 	defer cancel()
-	raw, err := c.protocol.Send(ctx, "Runtime.callFunctionOn", map[string]any{
-		"objectId":            objectID,
-		"functionDeclaration": "function() { return this.currentFocus() }",
-		"returnByValue":       true,
-	}, sessionID)
-	if err != nil {
-		return nil, false
+
+	var anySampled, hadError bool
+	if focused != nil {
+		field, ok := c.sampleWatcher(ctx, *focused)
+		if ok && field != nil {
+			return field, true
+		}
+		anySampled = ok
+		hadError = !ok
 	}
-	var result struct {
-		Result struct {
-			Value json.RawMessage `json:"value"`
-		} `json:"result"`
-		ExceptionDetails json.RawMessage `json:"exceptionDetails"`
+	if len(others) > 0 {
+		type sample struct {
+			field *Field
+			ok    bool
+		}
+		results := make([]sample, len(others))
+		var wg sync.WaitGroup
+		for i, target := range others {
+			wg.Add(1)
+			go func(i int, target watcherTarget) {
+				defer wg.Done()
+				field, ok := c.sampleWatcher(ctx, target)
+				results[i] = sample{field: field, ok: ok}
+			}(i, target)
+		}
+		wg.Wait()
+		var winner *Field
+		found := 0
+		for _, r := range results {
+			if !r.ok {
+				hadError = true
+				continue
+			}
+			anySampled = true
+			if r.field != nil {
+				winner = r.field
+				found++
+			}
+		}
+		if found == 1 {
+			return winner, true
+		}
+		if found > 1 {
+			return nil, false
+		}
 	}
-	if json.Unmarshal(raw, &result) != nil || result.ExceptionDetails != nil {
-		return nil, false
+	if anySampled && !hadError {
+		return nil, true
 	}
-	var field *Field
-	if json.Unmarshal(result.Result.Value, &field) != nil {
-		return nil, false
-	}
-	return field, true
+	return nil, false
 }
 
 type frameKey struct {
@@ -580,33 +614,77 @@ func (c *connection) setWatcher(key frameKey, frame *watchedFrame, objectID stri
 	}
 }
 
-func (c *connection) focusedWatcher() (sessionID, objectID string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+func (c *connection) focusedWatcherLocked() (key frameKey, target watcherTarget, ok bool) {
 	var newest int64
 	for k, frame := range c.frames {
 		r := frame.state.report
 		if r != nil && r.Focus != nil && r.Focused && frame.objectID != "" && frame.state.seq > newest {
-			newest, sessionID, objectID = frame.state.seq, k.session, frame.objectID
+			newest = frame.state.seq
+			key = k
+			target = watcherTarget{sessionID: k.session, objectID: frame.objectID}
+			ok = true
 		}
 	}
 	return
 }
 
+func (c *connection) activeWatchers() (focused *watcherTarget, others []watcherTarget) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	focusedKey, target, hasFocused := c.focusedWatcherLocked()
+	if hasFocused {
+		focused = &target
+	}
+	for k, frame := range c.frames {
+		if frame.objectID == "" || (hasFocused && k == focusedKey) {
+			continue
+		}
+		others = append(others, watcherTarget{sessionID: k.session, objectID: frame.objectID})
+	}
+	return focused, others
+}
+
+func (c *connection) sampleWatcher(ctx context.Context, target watcherTarget) (*Field, bool) {
+	raw, err := c.protocol.Send(ctx, "Runtime.callFunctionOn", map[string]any{
+		"objectId":            target.objectID,
+		"functionDeclaration": "function() { return this.currentFocus() }",
+		"returnByValue":       true,
+	}, target.sessionID)
+	if err != nil {
+		return nil, false
+	}
+	var result struct {
+		Result struct {
+			Value json.RawMessage `json:"value"`
+		} `json:"result"`
+		ExceptionDetails json.RawMessage `json:"exceptionDetails"`
+	}
+	if json.Unmarshal(raw, &result) != nil || result.ExceptionDetails != nil {
+		return nil, false
+	}
+	var field *Field
+	if json.Unmarshal(result.Result.Value, &field) != nil {
+		return nil, false
+	}
+	return field, true
+}
+
 // blur asks the watcher of the frame holding the focused field to blur it.
 func (c *connection) blur(ctx context.Context, seq int64) error {
-	sessionID, objectID := c.focusedWatcher()
-	if objectID == "" {
+	c.mu.Lock()
+	_, target, ok := c.focusedWatcherLocked()
+	c.mu.Unlock()
+	if !ok {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, commandTimeout)
 	defer cancel()
 	_, err := c.protocol.Send(ctx, "Runtime.callFunctionOn", map[string]any{
-		"objectId":            objectID,
+		"objectId":            target.objectID,
 		"functionDeclaration": "function(seq) { return this.blur(seq) }",
 		"arguments":           []map[string]any{{"value": seq}},
 		"returnByValue":       true,
-	}, sessionID)
+	}, target.sessionID)
 	return err
 }
 
