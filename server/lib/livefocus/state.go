@@ -35,6 +35,10 @@ type Field struct {
 	// For the focused field: its frame's count of focus changes and presses,
 	// which a blur request sends back so a blur from before a later tap is dropped.
 	Seq int64 `json:"seq,omitempty"`
+	// Opaque identity of the focused element, distinct across frames and documents.
+	TargetID string `json:"targetId,omitempty"`
+	// Set only on focused form controls whose computed style shows their text.
+	Unmasked bool `json:"unmasked,omitempty"`
 }
 
 // State is what the live view receives on every change.

@@ -269,12 +269,16 @@ export class NekoClient extends BaseClient implements EventEmitter<NekoEvents> {
     })
   }
 
+  // A toast, because a dialog would take the keyboard from the remote.
   protected [EVENT.SYSTEM.ERROR]({ title, message }: SystemMessagePayload) {
     this.$vue.$swal({
+      toast: true,
+      position: 'top',
       title,
       text: message,
       icon: 'error',
-      confirmButtonText: this.$vue.$t('connection.button_confirm') as string,
+      showConfirmButton: false,
+      timer: 5000,
     })
   }
 

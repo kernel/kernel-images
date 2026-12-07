@@ -139,6 +139,24 @@ afterEach(() => {
   }
 })
 
+test('focus sync echoes the input request ID without treating cursor frames as replies', () => {
+  const client = new TestClient()
+  let sent: ArrayBuffer
+  client['_channel'] = {
+    readyState: 'open',
+    send: (b: ArrayBuffer) => {
+      sent = b
+    },
+  } as RTCDataChannel
+  const replies: number[] = []
+  client.on('focusSync', (id) => replies.push(id))
+  client.syncFocus(0x12345678)
+  expect([...new Uint8Array(sent!)]).toEqual([6, 4, 0, 0x78, 0x56, 0x34, 0x12])
+  client['onData'](new MessageEvent('message', { data: new Uint8Array([1, 0, 7, 0, 0, 0, 0]).buffer }))
+  client['onData'](new MessageEvent('message', { data: sent! }))
+  expect(replies).toEqual([0x12345678])
+})
+
 describe('live view connect failures', () => {
   test('a throw from peer construction is reported with reason peer', async () => {
     setPeerConstructor(() => {

@@ -230,6 +230,40 @@ func (w *Watcher) Blur(ctx context.Context, seq int64) error {
 	return c.blur(ctx, seq)
 }
 
+// currentFocus samples the last reported frame. If focus moved to a different
+// frame before the stream caught up, the old frame returns no field.
+func (w *Watcher) currentFocus(ctx context.Context) *Field {
+	w.mu.Lock()
+	c := w.conn
+	w.mu.Unlock()
+	if c == nil {
+		return nil
+	}
+	sessionID, objectID := c.focusedWatcher()
+	if objectID == "" {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, commandTimeout)
+	defer cancel()
+	raw, err := c.protocol.Send(ctx, "Runtime.callFunctionOn", map[string]any{
+		"objectId":            objectID,
+		"functionDeclaration": "function() { return this.currentFocus() }",
+		"returnByValue":       true,
+	}, sessionID)
+	if err != nil {
+		return nil
+	}
+	var result struct {
+		Result struct {
+			Value *Field `json:"value"`
+		} `json:"result"`
+	}
+	if json.Unmarshal(raw, &result) != nil {
+		return nil
+	}
+	return result.Result.Value
+}
+
 type frameKey struct {
 	session string
 	frame   string
@@ -541,26 +575,23 @@ func (c *connection) setWatcher(key frameKey, frame *watchedFrame, objectID stri
 	}
 }
 
-// blur asks the watcher of the frame holding the focused field to blur it.
-func (c *connection) blur(ctx context.Context, seq int64) error {
-	var target *watchedFrame
-	var key frameKey
+func (c *connection) focusedWatcher() (sessionID, objectID string) {
 	c.mu.Lock()
+	defer c.mu.Unlock()
+	var newest int64
 	for k, frame := range c.frames {
 		r := frame.state.report
-		if r == nil || r.Focus == nil || !r.Focused || frame.objectID == "" {
-			continue
-		}
-		if target == nil || frame.state.seq > target.state.seq {
-			target, key = frame, k
+		if r != nil && r.Focus != nil && r.Focused && frame.objectID != "" && frame.state.seq > newest {
+			newest, sessionID, objectID = frame.state.seq, k.session, frame.objectID
 		}
 	}
-	var objectID string
-	if target != nil {
-		objectID = target.objectID
-	}
-	c.mu.Unlock()
-	if target == nil {
+	return
+}
+
+// blur asks the watcher of the frame holding the focused field to blur it.
+func (c *connection) blur(ctx context.Context, seq int64) error {
+	sessionID, objectID := c.focusedWatcher()
+	if objectID == "" {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, commandTimeout)
@@ -570,7 +601,7 @@ func (c *connection) blur(ctx context.Context, seq int64) error {
 		"functionDeclaration": "function(seq) { return this.blur(seq) }",
 		"arguments":           []map[string]any{{"value": seq}},
 		"returnByValue":       true,
-	}, key.session)
+	}, sessionID)
 	return err
 }
 

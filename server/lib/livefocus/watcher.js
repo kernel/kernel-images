@@ -28,6 +28,14 @@
   // back the count it last saw with a blur, and a blur sent before a later tap
   // is dropped, even a tap on the field that already had focus.
   let presses = 0
+  // Local to this watcher in this document, including on non-secure origins.
+  const fieldIds = new WeakMap()
+  const fieldId = (el) => {
+    if (!fieldIds.has(el)) {
+      fieldIds.set(el, Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-'))
+    }
+    return fieldIds.get(el)
+  }
 
   const isInput = (el) => el.localName === 'input'
 
@@ -160,17 +168,27 @@
     return w > 0 && h > 0 ? { x, y, w, h } : null
   }
 
+  function focusedField() {
+    const active = deepActive(document)
+    if (!editable(active)) return null
+    const field = describe(active, frameOffset())
+    field.seq = presses
+    field.targetId = fieldId(active)
+    // A contenteditable selection can be in a differently styled descendant.
+    field.unmasked = (isInput(active) || active.localName === 'textarea') &&
+      active.type !== 'password' && getComputedStyle(active).webkitTextSecurity === 'none'
+    return field
+  }
+
   function collect() {
     const focused = document.hasFocus()
-    const active = deepActive(document)
     const state = {
       top,
       visible: document.visibilityState === 'visible',
       focused,
       frames: window.length,
-      focus: focused && editable(active) ? describe(active, frameOffset()) : null,
+      focus: focused ? focusedField() : null,
     }
-    if (state.focus) state.focus.seq = presses
     if (top) {
       state.viewport = {
         w: window.innerWidth,
@@ -289,6 +307,12 @@
       return new Promise((resolve) => {
         waiter = resolve
       })
+    },
+    // Sample now, rather than returning the last change queued for streaming.
+    currentFocus() {
+      return !stopped && document.visibilityState === 'visible' && document.hasFocus()
+        ? focusedField()
+        : null
     },
     // Blurs the focused field, as Safari's Done does, unless the page was
     // tapped or moved focus after the live view saw seq.

@@ -110,8 +110,11 @@ func TestWatcherReportsFocusAndFields(t *testing.T) {
 
 	// a blur sent before a later tap on the same field is dropped
 	seen := state.Focus.Seq
+	emailID := state.Focus.TargetID
+	require.NotEmpty(t, emailID)
 	page.click(t, ctx, 110, 65)
 	state = waitFor(t, states, "the tap's report", func(s State) bool { return s.Focus != nil && s.Focus.Seq > seen })
+	require.Equal(t, emailID, state.Focus.TargetID, "a press is not a new element")
 	require.NoError(t, watcher.Blur(ctx, seen))
 	require.Equal(t, "email", page.eval(t, ctx, "document.activeElement.id"))
 	// the keyboard's Done blurs the field from the watcher's world
@@ -121,6 +124,26 @@ func TestWatcherReportsFocusAndFields(t *testing.T) {
 
 	page.click(t, ctx, 110, 235)
 	state = waitFor(t, states, "focus on the textarea", func(s State) bool { return s.Focus != nil && s.Focus.Type == "textarea" })
+	require.NotEmpty(t, state.Focus.TargetID)
+	require.NotEqual(t, emailID, state.Focus.TargetID)
+	require.True(t, state.Focus.Unmasked)
+	snapshot := func() *Field {
+		rec := httptest.NewRecorder()
+		watcher.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/live-view/focus?snapshot=1", nil))
+		require.Equal(t, "no-store", rec.Header().Get("Cache-Control"))
+		var field *Field
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &field))
+		require.NotNil(t, field)
+		return field
+	}
+	// Read immediately, without waiting for a changed stream report. Inherited
+	// CSS masking on an ordinary text control must also suppress the preview.
+	page.eval(t, ctx, `document.body.style.webkitTextSecurity = 'disc'`)
+	masked := snapshot()
+	require.Equal(t, state.Focus.TargetID, masked.TargetID)
+	require.False(t, masked.Unmasked)
+	page.eval(t, ctx, `document.body.style.webkitTextSecurity = ''`)
+	require.True(t, snapshot().Unmasked)
 	require.Equal(t, "send", state.Focus.EnterKeyHint)
 	require.Equal(t, "sentences", *state.Focus.Autocapitalize)
 

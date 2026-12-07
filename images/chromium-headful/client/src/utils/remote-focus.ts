@@ -5,6 +5,7 @@
 // cursor-shape guess.
 
 import { Point } from './touch-gestures'
+import { fieldKind } from './field-keyboard'
 
 export interface FieldRect {
   x: number
@@ -27,6 +28,9 @@ export interface RemoteField {
   rect?: FieldRect
   // the focused field's count of focus changes and taps, sent back with a blur
   seq?: number
+  // Opaque element identity, not its HTML id. Older streams do not send it.
+  targetId?: string
+  unmasked?: boolean
 }
 
 export interface FocusState {
@@ -70,7 +74,12 @@ export function focusUrls(loc: { origin: string; pathname: string; search: strin
 
 export class RemoteFocus {
   state: FocusState | null = null
+  private focusRequest = 0
+  private confirmed: RemoteField | null = null
+  private bindingStale = false
+  private snapshotAbort: AbortController | null = null
   private source: EventSourceLike | null = null
+  private expiry: ReturnType<typeof setTimeout> | null = null
   private heardAt = -Infinity
   private fieldsAt = -Infinity
   private fieldsJson = ''
@@ -80,7 +89,8 @@ export class RemoteFocus {
     private url: string,
     private open: (url: string) => EventSourceLike,
     private now: () => number,
-    private onState: (state: FocusState) => void,
+    private onState: (state: FocusState | null) => void,
+    private readSnapshot: (url: string, signal: AbortSignal) => Promise<RemoteField | null> = readFocusSnapshot,
   ) {}
 
   get running() {
@@ -92,7 +102,7 @@ export class RemoteFocus {
     const source = this.open(this.url)
     this.source = source
     source.onmessage = (e) => this.receive(e.data)
-    source.addEventListener('ping', () => (this.heardAt = this.now()))
+    source.addEventListener('ping', () => this.heard())
     // EventSource reconnects by itself. Until it does nothing is known, which
     // is not the same as a blur, so the keyboard is left as it is.
     source.onerror = () => this.forget()
@@ -114,6 +124,54 @@ export class RemoteFocus {
   // the client sent a scroll, which moves the fields
   scrolled() {
     this.scrolledAt = this.now()
+  }
+
+  // After navigation even the binding is unknown until the stream and an
+  // ordered snapshot agree. A queued geometry report may still be for the old field.
+  invalidateFocus() {
+    this.bindingStale = true
+    this.nextFocusRequest()
+  }
+
+  nextFocusRequest() {
+    this.confirmed = null
+    this.snapshotAbort?.abort()
+    this.snapshotAbort = null
+    this.focusRequest = (this.focusRequest + 1) >>> 0
+    return this.focusRequest
+  }
+
+  async confirmFocus(request: number) {
+    if (request !== this.focusRequest || !this.running || this.snapshotAbort) return
+    const abort = new AbortController()
+    this.snapshotAbort = abort
+    const timer = setTimeout(() => abort.abort(), 5000)
+    const field = await this.readSnapshot(this.url, abort.signal).catch(() => null)
+    clearTimeout(timer)
+    if (request !== this.focusRequest) return
+    this.snapshotAbort = null
+    this.confirmed = field
+    this.reconcileFocus()
+    this.onState(this.state)
+  }
+
+  private get reportedField(): RemoteField | null {
+    return this.live && this.state?.pageFocused ? this.state.focus : null
+  }
+
+  private reconcileFocus() {
+    if (!this.confirmed) return
+    if (sameFocus(this.confirmed, this.reportedField)) this.bindingStale = false
+    else if (!this.bindingStale) this.confirmed = null
+  }
+
+  get desktopField(): RemoteField | null {
+    return this.bindingStale ? null : this.reportedField
+  }
+
+  get previewField(): RemoteField | null {
+    const field = this.desktopField
+    return field?.targetId && sameFocus(field, this.confirmed) && canPreviewField(field) ? field : null
   }
 
   inViewport(p: Point, stream: StreamSize) {
@@ -143,20 +201,36 @@ export class RemoteFocus {
     } catch (e) {
       return
     }
-    this.heardAt = this.now()
+    this.heard()
     // the focused field's rect counts too, since a covered field is not in fields
     const fieldsJson = JSON.stringify([state.fields, state.focus && state.focus.rect])
     if (fieldsJson !== this.fieldsJson) {
       this.fieldsJson = fieldsJson
       this.fieldsAt = this.heardAt
     }
-    this.state = state
+    // Vue needs to see each new report, not to observe every field in it.
+    this.state = Object.freeze(state)
+    this.reconcileFocus()
     this.onState(state)
   }
 
+  private heard() {
+    this.heardAt = this.now()
+    if (this.expiry !== null) clearTimeout(this.expiry)
+    // A cached Vue preview must also invalidate if the stream silently stalls.
+    this.expiry = setTimeout(() => this.forget(), STREAM_STALE_MS)
+  }
+
   private forget() {
-    this.state = null
+    if (this.expiry !== null) clearTimeout(this.expiry)
+    this.expiry = null
+    this.invalidateFocus()
+    this.bindingStale = false
     this.fieldsJson = ''
+    if (this.state !== null) {
+      this.state = null
+      this.onState(null)
+    }
   }
 
   private toStream(rect: FieldRect, stream: StreamSize): FieldRect {
@@ -165,6 +239,37 @@ export class RemoteFocus {
     const sy = screen && screen.h ? stream.h / screen.h : 1
     return { x: rect.x * sx, y: rect.y * sy, w: rect.w * sx, h: rect.h * sy }
   }
+}
+
+// Rects move on scroll without changing the input destination.
+export function sameFocus(a: RemoteField, b: RemoteField | null) {
+  return (
+    !!b &&
+    a.targetId === b.targetId &&
+    a.seq === b.seq &&
+    a.type === b.type &&
+    canPreviewField(a) === canPreviewField(b)
+  )
+}
+
+export function canPreviewField(field: RemoteField) {
+  return (
+    field.unmasked === true &&
+    ['text', 'search', 'textarea'].includes(field.type) &&
+    fieldKind(field) === 'text' &&
+    (!field.autocomplete || field.autocomplete === 'off')
+  )
+}
+
+async function readFocusSnapshot(streamUrl: string, signal: AbortSignal): Promise<RemoteField | null> {
+  const url = new URL(streamUrl)
+  url.searchParams.set('snapshot', '1')
+  const response = await fetch(url, { cache: 'no-store', signal })
+  if (!response.ok || !response.headers.get('content-type')?.startsWith('application/json')) {
+    await response.body?.cancel()
+    return null
+  }
+  return response.json()
 }
 
 function contains(rect: FieldRect, p: Point, slop: number) {

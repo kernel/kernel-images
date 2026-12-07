@@ -91,6 +91,7 @@ export interface BaseEvents {
   debug: (...message: any[]) => void
   error: (error: Error) => void
   cursor: (image: CursorImage) => void
+  focusSync: (request: number) => void
   // the remote clipboard changed; sent even when the text is the same
   clipboard: (text: string) => void
 }
@@ -318,6 +319,15 @@ export abstract class BaseClient extends EventEmitter<BaseEvents> {
     }
   }
 
+  public syncFocus(request: number) {
+    if (this._channel?.readyState !== 'open') return
+    const frame = new DataView(new ArrayBuffer(7))
+    frame.setUint8(0, OPCODE.FOCUS_SYNC)
+    frame.setUint16(1, 4, true)
+    frame.setUint32(3, request, true)
+    this._channel.send(frame.buffer)
+  }
+
   public sendMessage(event: WebSocketEvents, payload?: WebSocketPayloads) {
     if (!this.connected) {
       this.emit('warn', `attempting to send message while disconnected`)
@@ -540,6 +550,13 @@ export abstract class BaseClient extends EventEmitter<BaseEvents> {
   }
 
   private onData(e: MessageEvent) {
+    if (e.data instanceof ArrayBuffer && e.data.byteLength === 7) {
+      const frame = new DataView(e.data)
+      if (frame.getUint8(0) === OPCODE.FOCUS_SYNC && frame.getUint16(1, true) === 4) {
+        this.emit('focusSync', frame.getUint32(3, true))
+        return
+      }
+    }
     this[EVENT.DATA](e.data)
   }
 

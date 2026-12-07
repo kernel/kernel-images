@@ -3,4 +3,5 @@ export const OPCODE = {
   SCROLL: 0x02,
   KEY_DOWN: 0x03,
   KEY_UP: 0x04,
+  FOCUS_SYNC: 0x06,
 } as const

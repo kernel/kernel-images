@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test'
-import { FocusState, RemoteFocus, STREAM_STALE_MS, focusUrls } from '../src/utils/remote-focus'
+import Vue from 'vue'
+import { FocusState, RemoteFocus, STREAM_STALE_MS, focusUrls, type RemoteField } from '../src/utils/remote-focus'
 
 describe('focus urls', () => {
   test('sits next to the live view on the browser proxy, with its token', () => {
@@ -33,9 +34,9 @@ const state = (over: Partial<FocusState> = {}): FocusState => ({
 })
 const stream = { w: 780, h: 1688 }
 
-function setup() {
+function setup(readSnapshot?: (url: string, signal: AbortSignal) => Promise<RemoteField | null>) {
   let clock = 0
-  const states: FocusState[] = []
+  const states: (FocusState | null)[] = []
   const sources: any[] = []
   const focus = new RemoteFocus(
     'https://p/browser/kernel/live-view/focus?jwt=x',
@@ -55,6 +56,7 @@ function setup() {
     },
     () => clock,
     (s) => states.push(s),
+    readSnapshot,
   )
   return {
     focus,
@@ -85,13 +87,91 @@ describe('remote focus', () => {
     expect(t.focus.live).toBe(false)
   })
 
-  test('an error forgets the state without reporting a blur', () => {
+  test('an error reports loss of the stream, not a remote blur', () => {
     const t = setup()
     t.focus.start()
     t.source().send(state({ focus: { type: 'email' } }))
     t.source().onerror({})
     expect(t.focus.live).toBe(false)
-    expect(t.states.map((s) => s.focus)).toEqual([{ type: 'email' }])
+    expect(t.states).toEqual([state({ focus: { type: 'email' } }), null])
+  })
+
+  // The live view keeps the stream in component data, for touch and desktop.
+  test('a component follows the stream without observing each reported field', () => {
+    const t = setup()
+    const vm = new Vue({
+      data: { focus: t.focus },
+      computed: {
+        live(): boolean {
+          return this.focus.live
+        },
+      },
+    })
+    t.focus.start()
+    expect(vm.live).toBe(false)
+    t.source().send(state())
+    expect(vm.live).toBe(true)
+    expect(t.focus.state!.fields[0]).not.toHaveProperty('__ob__')
+    t.source().onerror({})
+    expect(vm.live).toBe(false)
+  })
+
+  test('only the latest acknowledged input can confirm a preview, even if focus did not change', async () => {
+    const reads: AbortSignal[] = []
+    let finish: (field: RemoteField) => void
+    const t = setup((_url, signal) => {
+      reads.push(signal)
+      return new Promise((resolve) => {
+        finish = resolve
+      })
+    })
+    const plain = { type: 'textarea', targetId: 'a', seq: 1, unmasked: true }
+    const password = { type: 'password', targetId: 'b', seq: 2 }
+    t.focus.start()
+    const report = (focus: RemoteField) => t.source().send(state({ focus }))
+    report(plain)
+    const first = t.focus.nextFocusRequest()
+    const old = t.focus.confirmFocus(first)
+    t.focus.invalidateFocus()
+    const click = t.focus.nextFocusRequest()
+    report(plain) // geometry report queued before the click
+    t.source().ping()
+    finish!(plain)
+    await old
+    await t.focus.confirmFocus(first) // late acknowledgement
+    expect(reads).toHaveLength(1)
+    expect(reads[0].aborted).toBe(true)
+    expect(t.focus.previewField).toBeNull()
+    expect(t.focus.desktopField).toBeNull() // a queued stream report cannot bind a new draft
+    const current = t.focus.confirmFocus(click)
+    finish!(password) // newly focused field, stream still shows the old one
+    await current
+    expect(t.focus.previewField).toBeNull()
+    expect(t.focus.desktopField).toBeNull()
+    report(password)
+    expect(t.focus.desktopField).toEqual(password)
+    report(plain)
+    expect(t.focus.previewField).toBeNull()
+
+    t.focus.invalidateFocus()
+    const enter = t.focus.nextFocusRequest()
+    const unchanged = t.focus.confirmFocus(enter)
+    finish!(plain) // Enter did not move focus: no SSE change will arrive
+    await unchanged
+    expect(t.focus.previewField).toEqual(plain)
+    report({ ...plain, unmasked: false })
+    expect(t.focus.previewField).toBeNull()
+    report(plain)
+    expect(t.focus.previewField).toBeNull()
+
+    const pending = t.focus.confirmFocus(t.focus.nextFocusRequest())
+    t.focus.stop()
+    t.focus.start()
+    report(plain)
+    finish!(plain)
+    await pending
+    expect(t.focus.previewField).toBeNull()
+    t.focus.stop()
   })
 
   test('finds the page and fields under a tap in stream pixels', () => {

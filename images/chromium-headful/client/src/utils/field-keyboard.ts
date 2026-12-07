@@ -6,7 +6,7 @@
 // Fields with AutoFill keep their text in the overlay too: iOS fills a field
 // by replacing its text, which can take more than one edit.
 
-import { RemoteField } from './remote-focus'
+import type { RemoteField } from './remote-focus'
 
 export type FieldKind = 'text' | 'password' | 'code' | 'email' | 'username' | 'url' | 'tel' | 'number'
 
