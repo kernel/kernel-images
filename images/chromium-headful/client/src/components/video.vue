@@ -698,6 +698,9 @@
         this.keyboard?.reset()
         this.hardwareKeysDown?.clear()
         this.imeKeysDown?.clear()
+        if (this.connected && this.hosting && !this.readOnly && !this.controlLocked) {
+          for (const key of this.pressedMouseButtons) this.$client.sendData('mouseup', { key })
+        }
         this.pressedMouseButtons?.clear()
         this.overlayKeys?.clear()
       }
