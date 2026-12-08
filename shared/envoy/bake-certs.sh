@@ -46,20 +46,6 @@ certutil -d /home/kernel/.pki/nssdb -N --empty-password 2>/dev/null || true
 certutil -d /root/.pki/nssdb -A -t "C,," -n "Kernel Envoy Proxy" -i /etc/envoy/certs/proxy.crt
 certutil -d /home/kernel/.pki/nssdb -A -t "C,," -n "Kernel Envoy Proxy" -i /etc/envoy/certs/proxy.crt
 
-# Install any pre-baked CA certs (BrightData certs are downloaded into
-# /etc/envoy/brightdata by install-proxy.sh in private images). Same
-# identity-free trust-store work as the self-signed cert above — moving it
-# here means runtime sees an already-populated trust store.
-if [ -d /etc/envoy/brightdata ]; then
-  for cert in /etc/envoy/brightdata/*.crt; do
-    [ -f "$cert" ] || continue
-    cert_name=$(basename "$cert" .crt)
-    cp "$cert" "/usr/local/share/ca-certificates/brightdata-${cert_name}.crt"
-    certutil -d /root/.pki/nssdb -A -t "C,," -n "BrightData $cert_name" -i "$cert"
-    certutil -d /home/kernel/.pki/nssdb -A -t "C,," -n "BrightData $cert_name" -i "$cert"
-  done
-fi
-
 chown -R kernel:kernel /home/kernel/.pki
 
 update-ca-certificates
