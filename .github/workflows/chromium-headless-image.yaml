@@ -4,13 +4,16 @@ on:
   workflow_call:
 
 jobs:
-  docker:
+  docker-amd64:
     # Do not run builds from forks on self-hosted runners.
     if: github.repository == 'kernel/kernel-images' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: [self-hosted, linux]
     permissions:
       contents: read
       id-token: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+      short_sha: ${{ steps.vars.outputs.short_sha }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4.4.0
@@ -58,20 +61,21 @@ jobs:
           buildkitd-config: .github/buildkitd.toml
 
       - name: Build image
+        id: build
         uses: docker/build-push-action@v6.19.2
         with:
           builder: deft-shared
           context: .
           file: images/chromium-headless/image/Dockerfile
-          push: ${{ github.ref == 'refs/heads/main' }}
-          outputs: ${{ github.ref != 'refs/heads/main' && format('type=docker,dest={0}/chromium-headless.tar', runner.temp) || '' }}
-          tags: onkernel/chromium-headless:${{ steps.vars.outputs.short_sha }}
+          platforms: linux/amd64
+          outputs: ${{ github.ref == 'refs/heads/main' && 'type=image,name=onkernel/chromium-headless,push-by-digest=true,name-canonical=true,push=true' || format('type=docker,dest={0}/chromium-headless.tar', runner.temp) }}
+          tags: ${{ github.ref != 'refs/heads/main' && format('onkernel/chromium-headless:{0}', steps.vars.outputs.short_sha) || '' }}
 
       - name: Upload test image
         if: github.ref != 'refs/heads/main'
         uses: actions/upload-artifact@v4.6.2
         with:
-          name: chromium-headless-image
+          name: chromium-headless-image-amd64
           path: ${{ runner.temp }}/chromium-headless.tar
           if-no-files-found: error
           compression-level: 1
@@ -81,3 +85,93 @@ jobs:
       - name: Remove test image archive
         if: ${{ always() && github.ref != 'refs/heads/main' }}
         run: rm -f "$RUNNER_TEMP/chromium-headless.tar"
+
+  docker-arm64:
+    if: github.repository == 'kernel/kernel-images' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4.4.0
+
+      - name: Compute short SHA
+        id: vars
+        shell: bash
+        run: echo "short_sha=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+
+      - name: Login to Docker Hub with OIDC
+        uses: docker/login-action@v4.7.0
+        with:
+          username: onkernel
+        env:
+          DOCKERHUB_OIDC_CONNECTIONID: ${{ github.ref == 'refs/heads/main' && 'cd45e363-f834-4656-aec5-958933af9848' || 'e87832ce-a4e3-4386-8b17-44a6085109f2' }}
+          DOCKERHUB_OIDC_EXPIREIN: '3600'
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3.12.0
+
+      - name: Build image
+        id: build
+        uses: docker/build-push-action@v6.19.2
+        with:
+          context: .
+          file: images/chromium-headless/image/Dockerfile
+          platforms: linux/arm64
+          cache-from: type=gha,scope=chromium-headless-arm64
+          cache-to: type=gha,mode=min,scope=chromium-headless-arm64
+          outputs: ${{ github.ref == 'refs/heads/main' && 'type=image,name=onkernel/chromium-headless,push-by-digest=true,name-canonical=true,push=true' || format('type=docker,dest={0}/chromium-headless.tar', runner.temp) }}
+          tags: ${{ github.ref != 'refs/heads/main' && format('onkernel/chromium-headless:{0}', steps.vars.outputs.short_sha) || '' }}
+
+      - name: Upload test image
+        if: github.ref != 'refs/heads/main'
+        uses: actions/upload-artifact@v4.6.2
+        with:
+          name: chromium-headless-image-arm64
+          path: ${{ runner.temp }}/chromium-headless.tar
+          if-no-files-found: error
+          compression-level: 1
+          retention-days: 3
+          overwrite: true
+
+      - name: Remove test image archive
+        if: ${{ always() && github.ref != 'refs/heads/main' }}
+        run: rm -f "$RUNNER_TEMP/chromium-headless.tar"
+
+  merge:
+    if: github.repository == 'kernel/kernel-images' && github.ref == 'refs/heads/main'
+    needs: [docker-amd64, docker-arm64]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Login to Docker Hub with OIDC
+        uses: docker/login-action@v4.7.0
+        with:
+          username: onkernel
+        env:
+          DOCKERHUB_OIDC_CONNECTIONID: cd45e363-f834-4656-aec5-958933af9848
+          DOCKERHUB_OIDC_EXPIREIN: '3600'
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3.12.0
+
+      - name: Create multi-arch manifest
+        env:
+          SHORT_SHA: ${{ needs.docker-amd64.outputs.short_sha }}
+          AMD64_DIGEST: ${{ needs.docker-amd64.outputs.digest }}
+          ARM64_DIGEST: ${{ needs.docker-arm64.outputs.digest }}
+        run: |
+          set -euo pipefail
+          test -n "$SHORT_SHA"
+          test -n "$AMD64_DIGEST"
+          test -n "$ARM64_DIGEST"
+          docker buildx imagetools create \
+            -t "onkernel/chromium-headless:${SHORT_SHA}" \
+            "onkernel/chromium-headless@${AMD64_DIGEST}" \
+            "onkernel/chromium-headless@${ARM64_DIGEST}"
+          docker buildx imagetools inspect "onkernel/chromium-headless:${SHORT_SHA}"
