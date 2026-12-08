@@ -156,7 +156,7 @@ jobs:
         if: github.ref != 'refs/heads/main'
         uses: actions/download-artifact@v4.3.0
         with:
-          pattern: chromium-*-image
+          pattern: chromium-*-image-amd64
           path: ${{ runner.temp }}/chromium-images
           merge-multiple: true
 
@@ -182,6 +182,109 @@ jobs:
         uses: actions/upload-artifact@v4.6.2
         with:
           name: replay-audio-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/replay-audio/
+          retention-days: 14
+          if-no-files-found: warn
+
+  test-server-e2e-arm64:
+    runs-on: ubuntu-24.04-arm
+    needs: [build-headful, build-headless]
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4.4.0
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4.4.0
+        with:
+          node-version: 22
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4.3.0
+        with:
+          version: 10
+
+      - name: Add pnpm to PATH
+        run: |
+          echo "$PNPM_HOME" >> "$GITHUB_PATH"
+          export PATH="$PNPM_HOME:$PATH"
+          pnpm --version
+
+      - name: Install Playwright e2e dependencies
+        run: pnpm install --frozen-lockfile
+        working-directory: server/e2e/playwright
+
+      - name: Set up Go
+        uses: actions/setup-go@v5.6.0
+        with:
+          go-version-file: "server/go.mod"
+          cache: true
+          cache-dependency-path: server/go.sum
+
+      - name: Compute short SHA for images
+        id: vars
+        shell: bash
+        run: echo "short_sha=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+
+      - name: Login to Docker Hub with OIDC
+        uses: docker/login-action@v4.7.0
+        with:
+          username: onkernel
+        env:
+          DOCKERHUB_OIDC_CONNECTIONID: e87832ce-a4e3-4386-8b17-44a6085109f2
+          DOCKERHUB_OIDC_EXPIREIN: '3600'
+
+      - name: Pull published images
+        if: github.ref == 'refs/heads/main'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          docker pull "$E2E_CHROMIUM_HEADFUL_IMAGE" &
+          headful_pid=$!
+
+          docker pull "$E2E_CHROMIUM_HEADLESS_IMAGE" &
+          headless_pid=$!
+
+          wait "$headful_pid"
+          wait "$headless_pid"
+        env:
+          E2E_CHROMIUM_HEADFUL_IMAGE: onkernel/chromium-headful:${{ steps.vars.outputs.short_sha }}
+          E2E_CHROMIUM_HEADLESS_IMAGE: onkernel/chromium-headless:${{ steps.vars.outputs.short_sha }}
+
+      - name: Download test images
+        if: github.ref != 'refs/heads/main'
+        uses: actions/download-artifact@v4.3.0
+        with:
+          pattern: chromium-*-image-arm64
+          path: ${{ runner.temp }}/chromium-images
+          merge-multiple: true
+
+      - name: Load test images
+        if: github.ref != 'refs/heads/main'
+        run: |
+          for image in chromium-headful chromium-headless; do
+            archive="$RUNNER_TEMP/chromium-images/$image.tar"
+            docker load -i "$archive"
+            rm "$archive"
+          done
+
+      - name: Run server e2e tests
+        run: make test-e2e
+        working-directory: server
+        env:
+          E2E_CHROMIUM_HEADFUL_IMAGE: onkernel/chromium-headful:${{ steps.vars.outputs.short_sha }}
+          E2E_CHROMIUM_HEADLESS_IMAGE: onkernel/chromium-headless:${{ steps.vars.outputs.short_sha }}
+          RECORDING_AUDIO_OUTPUT_PATH: ${{ runner.temp }}/replay-audio/recording.mp4
+
+      - name: Upload replay audio diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4.6.2
+        with:
+          name: replay-audio-arm64-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/replay-audio/
           retention-days: 14
           if-no-files-found: warn

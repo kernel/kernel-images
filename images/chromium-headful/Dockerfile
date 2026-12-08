@@ -312,17 +312,22 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked,id=$CACHEIDPREFIX-ap
 # Regional pack filenames preserve each locale identifier while reusing en-GB UI strings.
 ARG CHROME_VERSION=155.0.8059.84
 RUN set -eux; \
-    curl -fsSL "https://storage.googleapis.com/chrome-for-testing-public/${CHROME_VERSION}/linux64/chrome-linux64.zip" -o /tmp/chrome.zip; \
-    curl -fsSL "https://storage.googleapis.com/chrome-for-testing-public/${CHROME_VERSION}/linux64/chromedriver-linux64.zip" -o /tmp/cd.zip; \
+    case "${TARGETARCH:-amd64}" in \
+        amd64) CFT_PLATFORM="linux64" ;; \
+        arm64) CFT_PLATFORM="linux-arm64" ;; \
+        *) echo "Unsupported architecture: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSL "https://storage.googleapis.com/chrome-for-testing-public/${CHROME_VERSION}/${CFT_PLATFORM}/chrome-${CFT_PLATFORM}.zip" -o /tmp/chrome.zip; \
+    curl -fsSL "https://storage.googleapis.com/chrome-for-testing-public/${CHROME_VERSION}/${CFT_PLATFORM}/chromedriver-${CFT_PLATFORM}.zip" -o /tmp/cd.zip; \
     unzip -q /tmp/chrome.zip -d /opt; \
     unzip -q /tmp/cd.zip -d /tmp; \
-    mv /opt/chrome-linux64 /opt/chrome-for-testing; \
+    mv "/opt/chrome-${CFT_PLATFORM}" /opt/chrome-for-testing; \
     mv /opt/chrome-for-testing/chrome /opt/chrome-for-testing/chromium; \
     for locale in en-CA en-IE en-SG; do cp /opt/chrome-for-testing/locales/en-GB.pak "/opt/chrome-for-testing/locales/${locale}.pak"; done; \
     ln -sf /opt/chrome-for-testing/chromium /usr/bin/chromium; \
-    mv /tmp/chromedriver-linux64/chromedriver /usr/local/bin/chromedriver; \
+    mv "/tmp/chromedriver-${CFT_PLATFORM}/chromedriver" /usr/local/bin/chromedriver; \
     chmod +x /usr/local/bin/chromedriver /opt/chrome-for-testing/chromium; \
-    rm -rf /tmp/chrome.zip /tmp/cd.zip /tmp/chromedriver-linux64
+    rm -rf /tmp/chrome.zip /tmp/cd.zip "/tmp/chromedriver-${CFT_PLATFORM}"
 
 # Chrome for Testing reads managed policies from /etc/opt/chrome_for_testing/policies, but
 # the server writes them to /etc/chromium/policies. Symlink so writes flow to the real path.

@@ -19,6 +19,7 @@
 package sysmon
 
 import (
+	"os"
 	"regexp"
 	"sort"
 	"strconv"
@@ -28,9 +29,8 @@ import (
 
 // pageSizeKB is the kernel page size in KiB used to convert page-denominated
 // fields from the OOM dump (RSS in `Tasks state`, free/total in Mem-Info)
-// into KiB. The kernel-images target is x86_64 with the standard 4 KiB page;
-// this constant is wrong on architectures with a different page size.
-const pageSizeKB = 4
+// into KiB.
+var pageSizeKB = max(os.Getpagesize()/1024, 1)
 
 // topTasksN bounds the number of process entries from the kernel's Tasks
 // state table that we surface in the OOM event payload. Five is enough to

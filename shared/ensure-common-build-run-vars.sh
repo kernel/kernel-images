@@ -16,11 +16,15 @@ NAME="${NAME:-${IMAGE_TYPE}-test}"
 
 UKC_INDEX="${UKC_INDEX:-index.unikraft.io}"
 
-# Chrome-for-Testing only ships linux/amd64 binaries, so both images must be
-# built and run for amd64 even on arm64 hosts (Apple Silicon). Docker Desktop
-# will emulate via Rosetta. Override with DOCKER_PLATFORM=linux/arm64 only if
-# you have a compatible chromium baked into a custom Dockerfile.
-DOCKER_PLATFORM="${DOCKER_PLATFORM:-linux/amd64}"
+# Default to the host architecture for Docker builds/runs. Override with
+# DOCKER_PLATFORM=linux/amd64 if running an image built by build-unikernel.sh
+# on an arm64 host (unikernel builds still pin linux/amd64 under the same $IMAGE tag).
+if [ -z "${DOCKER_PLATFORM:-}" ]; then
+    case "$(uname -m)" in
+        arm64|aarch64) DOCKER_PLATFORM="linux/arm64" ;;
+        *) DOCKER_PLATFORM="linux/amd64" ;;
+    esac
+fi
 
 # Only require UKC_TOKEN and UKC_METRO when explicitly requested
 # Pass "require-ukc-vars" as second argument to enable this check

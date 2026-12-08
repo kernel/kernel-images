@@ -71,17 +71,15 @@ func TestOomScannerCanonicalDump(t *testing.T) {
 	assert.Equal(t, "chromium", oom.TriggerProcessName)
 	assert.Equal(t, 1234, oom.TriggerPid)
 
-	// 524288 pages * 4 KiB = 2 GiB total
-	assert.Equal(t, 524288*4, oom.MemTotalKb)
-	// 4560 pages * 4 KiB = ~17.8 MiB free
-	assert.Equal(t, 4560*4, oom.MemFreeKb)
+	assert.Equal(t, 524288*pageSizeKB, oom.MemTotalKb)
+	assert.Equal(t, 4560*pageSizeKB, oom.MemFreeKb)
 
 	// Top tasks sorted by RSS desc; the 4 tasks in the fixture all fit
 	// under the cap so the slice contains all of them in the right order.
 	require.Len(t, oom.TopTasks, 4)
 	assert.Equal(t, "chromium", oom.TopTasks[0].Name)
 	assert.Equal(t, 1234, oom.TopTasks[0].Pid)
-	assert.Equal(t, 1205975*4, oom.TopTasks[0].RssKb)
+	assert.Equal(t, 1205975*pageSizeKB, oom.TopTasks[0].RssKb)
 	assert.Equal(t, "mutter", oom.TopTasks[1].Name)
 	assert.Equal(t, "sshd", oom.TopTasks[2].Name)
 	assert.Equal(t, "systemd", oom.TopTasks[3].Name)
