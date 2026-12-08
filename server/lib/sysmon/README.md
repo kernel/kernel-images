@@ -30,8 +30,8 @@ Parsed from one kernel OOM dump in `/dev/kmsg`. Payload (see `BrowserSystemOomKi
 | `pid` | PID of the killed process | never |
 | `rss_kb` | sum of anon-rss + file-rss + shmem-rss in KiB | never |
 | `constraint` | `none` / `memcg` / `cpuset` / `memory_policy` | pre-Linux-5.0 kernels (no structured `oom-kill:` line) |
-| `mem_total_kb` | total RAM from `N pages RAM` × 4 KiB | kernel did not emit Mem-Info (e.g. memcg OOM) |
-| `mem_free_kb` | free RAM from `free:N free_pcp:N` × 4 KiB | as above |
+| `mem_total_kb` | total RAM from `N pages RAM` × host page size | kernel did not emit Mem-Info (e.g. memcg OOM) |
+| `mem_free_kb` | free RAM from `free:N free_pcp:N` × host page size | as above |
 | `top_tasks` | up to 5 processes from `Tasks state` table, sorted by RSS desc | kernel did not emit the table |
 | `trigger_process_name` | comm of the process whose allocation triggered the OOM-killer | sysrq-triggered OOMs (no opener line) |
 | `trigger_pid` | PID of the trigger | as above; pre-CPU/PID header kernels |
@@ -205,10 +205,9 @@ kernel browsers delete <session_id>
 
 1. **API self-crash is invisible to sysmon.** If `kernel-images-api` itself dies, the shim's POST fails (connection refused) and that event is lost. The host platform's process/VM-level monitoring is the layer that catches it. Closing the gap inside this binary would require persistent shim-side buffering and is out of scope.
 2. **`process_name` is truncated to 15 chars.** This is the kernel's `TASK_COMM_LEN-1` limit, not a parser bug. `kernel-images-api` shows up as `kernel-images-a`.
-3. **Page size is hard-coded to 4 KiB.** Correct on x86_64; would be wrong on ARM 16K/64K page kernels.
-4. **`mem_total_kb` / `mem_free_kb` are omitted on memcg OOMs.** The kernel does not emit the global `pages RAM` / `free:N` lines when the OOM is cgroup-scoped. This is correct behavior, documented in the openapi schema.
-5. **`trigger_*` fields are absent on sysrq-triggered OOMs.** The `X invoked oom-killer:` opener line is only emitted on allocation-driven kills. Real allocation OOMs always populate these fields; only the synthetic `sysrq f` test path doesn't.
-6. **No de-dup between kmsg and supervisord.** If a Chrome OOM both fires kmsg (`system_oom_kill`) and causes supervisord to notice the exit (`service_crashed`), both events fire. The overlap is itself a useful signal (RAM exhaustion vs. process bug).
+3. **`mem_total_kb` / `mem_free_kb` are omitted on memcg OOMs.** The kernel does not emit the global `pages RAM` / `free:N` lines when the OOM is cgroup-scoped. This is correct behavior, documented in the openapi schema.
+4. **`trigger_*` fields are absent on sysrq-triggered OOMs.** The `X invoked oom-killer:` opener line is only emitted on allocation-driven kills. Real allocation OOMs always populate these fields; only the synthetic `sysrq f` test path doesn't.
+5. **No de-dup between kmsg and supervisord.** If a Chrome OOM both fires kmsg (`system_oom_kill`) and causes supervisord to notice the exit (`service_crashed`), both events fire. The overlap is itself a useful signal (RAM exhaustion vs. process bug).
 
 ## Where to look when things break
 

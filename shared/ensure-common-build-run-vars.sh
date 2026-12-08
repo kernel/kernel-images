@@ -16,6 +16,9 @@ NAME="${NAME:-${IMAGE_TYPE}-test}"
 
 UKC_INDEX="${UKC_INDEX:-index.unikraft.io}"
 
+# Default to the host architecture for Docker builds/runs. Override with
+# DOCKER_PLATFORM=linux/amd64 if running an image built by build-unikernel.sh
+# on an arm64 host (unikernel builds still pin linux/amd64 under the same $IMAGE tag).
 if [ -z "${DOCKER_PLATFORM:-}" ]; then
     case "$(uname -m)" in
         arm64|aarch64) DOCKER_PLATFORM="linux/arm64" ;;

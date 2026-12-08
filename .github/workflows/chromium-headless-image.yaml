@@ -122,7 +122,7 @@ jobs:
           file: images/chromium-headless/image/Dockerfile
           platforms: linux/arm64
           cache-from: type=gha,scope=chromium-headless-arm64
-          cache-to: type=gha,mode=min,scope=chromium-headless-arm64
+          cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=min,scope=chromium-headless-arm64' || '' }}
           outputs: ${{ github.ref == 'refs/heads/main' && 'type=image,name=onkernel/chromium-headless,push-by-digest=true,name-canonical=true,push=true' || format('type=docker,dest={0}/chromium-headless.tar', runner.temp) }}
           tags: ${{ github.ref != 'refs/heads/main' && format('onkernel/chromium-headless:{0}', steps.vars.outputs.short_sha) || '' }}
 

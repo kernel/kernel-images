@@ -84,6 +84,9 @@ async function dockerRm(name: string): Promise<void> {
 async function startContainer(): Promise<void> {
   await dockerRm(args.containerName);
   console.log(`[start] docker run ${args.image}`);
+  const dockerPlatform =
+    process.env.DOCKER_PLATFORM ||
+    (process.arch === 'arm64' ? 'linux/arm64' : 'linux/amd64');
   // Detached run; we'll exec on it later if we need anything from inside.
   await sh([
     'docker',
@@ -93,7 +96,7 @@ async function startContainer(): Promise<void> {
     '--name',
     args.containerName,
     '--platform',
-    'linux/amd64',
+    dockerPlatform,
     '--privileged',
     '--tmpfs',
     '/dev/shm:size=2g',
