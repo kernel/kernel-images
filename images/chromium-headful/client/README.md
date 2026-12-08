@@ -35,3 +35,9 @@ viewer's input regardless.
 Read-only mode locks local input and disables implicit hosting. Unlocking restores
 the server's configured implicit-hosting setting. Mode changes persist across
 transport reconnects; a full page reload uses the URL's initial mode again.
+
+## Desktop IME input
+
+The viewer shows dots while text is being composed and sends the text on commit.
+Even matching focus reports cannot safely reveal the draft: with focus emulation,
+Chromium can report a plain page input while its address bar receives the keys.

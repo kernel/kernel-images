@@ -2,7 +2,7 @@ import { describe, expect, jest, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
-import { parseComponent } from 'vue-template-compiler'
+import { compileToFunctions, parseComponent } from 'vue-template-compiler'
 import { Component, Vue } from 'vue-property-decorator'
 import { RemoteFocus, STREAM_STALE_MS, type RemoteField } from '../src/utils/remote-focus'
 import createKeyboard from '../src/utils/guacamole-keyboard'
@@ -13,9 +13,8 @@ import { DesktopIme } from '../src/utils/desktop-ime'
 
 // Load the video class without its child components or media player.
 const page: { body: object; activeElement?: object } = { body: {} }
-const script = parseComponent(readFileSync(new URL('../src/components/video.vue', import.meta.url), 'utf8')).script!
-  .content
-const compiled = ts.transpileModule(script, {
+const component = parseComponent(readFileSync(new URL('../src/components/video.vue', import.meta.url), 'utf8'))
+const compiled = ts.transpileModule(component.script!.content, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020, experimentalDecorators: true },
 }).outputText
 
@@ -116,7 +115,7 @@ function desktop(webkitKorean = true, initial = '', maxLength = Infinity) {
     unmuteOnInteraction: () => {},
     sendMousePos: () => {},
   }
-  for (const prop of ['inputEnabled', 'desktopDraft', 'desktopField', 'imePreview']) {
+  for (const prop of ['inputEnabled', 'desktopDraft', 'desktopField']) {
     Object.defineProperty(ctx, prop, Object.getOwnPropertyDescriptor(proto, prop)!)
   }
   for (const name of Object.getOwnPropertyNames(proto)) {
@@ -676,7 +675,6 @@ describe('desktop IME isolation', () => {
       d.input('insertCompositionText', 'に', 'に')
       await paste
       f.report({ ...textarea, rect: { x: 0, y: 10, w: 20, h: 20 } })
-      expect(d.ctx.imePreview).toBe('•••')
       expect(d.draft()).toBe('に')
       await f.confirm(textarea)
       d.compositionEnd('日')
@@ -776,7 +774,6 @@ describe('desktop IME isolation', () => {
       d.compositionStart()
       d.input('insertCompositionText', 'に', 'に')
       await f.confirm(undefined)
-      expect(d.ctx.imePreview).toBe('•••')
       d.compositionEnd('日')
       d.compositionStart()
       d.input('insertCompositionText', 'ほん', 'ほん')
@@ -788,7 +785,7 @@ describe('desktop IME isolation', () => {
     }
   })
 
-  test('every native draft requires a fresh unmasked snapshot', async () => {
+  test('a stale snapshot cannot prevent cancellation when a field becomes masked', async () => {
     const d = desktop(false)
     const f = focusStream(d)
     try {
@@ -797,15 +794,13 @@ describe('desktop IME isolation', () => {
       d.input('insertCompositionText', '甲', '甲')
       const first = f.request
       await f.confirm(textarea)
-      expect(d.ctx.imePreview).toBe('甲')
       d.compositionEnd('甲')
       // The page enabled CSS masking but its stream report has not arrived.
       d.compositionStart()
       d.input('insertCompositionText', '乙', '乙')
       expect(f.request).not.toBe(first)
-      expect(d.ctx.imePreview).toBe('•••')
-      await f.confirm(textarea, first)
-      expect(d.ctx.imePreview).toBe('•••')
+      await f.confirm(null, first)
+      expect(d.draft()).toBe('乙')
       await f.confirm({ ...textarea, unmasked: false })
       expect(d.draft()).toBe('')
       d.compositionEnd('乙')
@@ -815,16 +810,16 @@ describe('desktop IME isolation', () => {
     }
   })
 
-  test('each eventless WebKit syllable requires its own preview check', async () => {
+  test('each eventless WebKit syllable checks for a change of field', async () => {
     const d = desktop(true)
     const f = focusStream(d)
     try {
       f.report(textarea)
       d.input('insertText', '가', '가')
+      const first = f.request
       await f.confirm(textarea)
-      expect(d.ctx.imePreview).toBe('가')
       d.input('insertText', '나', '가나')
-      expect(d.ctx.imePreview).toBe('•••')
+      expect(f.request).not.toBe(first)
       await f.confirm({ ...textarea, unmasked: false })
       expect(d.draft()).toBe('')
       d.ctx.finishDesktopIme(true)
@@ -847,7 +842,6 @@ describe('desktop IME isolation', () => {
       await f.confirm(next)
       f.report(next)
       expect(d.draft()).toBe('丙')
-      expect(d.ctx.imePreview).toBe('•••')
       d.compositionEnd('丙')
       expect(d.keys).toEqual([0xff09, textInput.charToKeysym('丙')])
     } finally {
@@ -958,7 +952,7 @@ describe('desktop IME isolation', () => {
     }
   })
 
-  test('a click before the focus stream opens masks only the draft that opens it', async () => {
+  test('a click before the focus stream opens does not discard either draft', async () => {
     const d = desktop(false)
     const f = focusStream(d, false)
     d.ctx.overlayFocused = true
@@ -972,12 +966,10 @@ describe('desktop IME isolation', () => {
       f.report(textarea)
       expect(f.request).not.toBe(0)
       await f.confirm(textarea)
-      expect(d.ctx.imePreview).toBe('•••')
       d.compositionEnd('甲')
       d.compositionStart()
       d.input('insertCompositionText', '乙', '乙')
       await f.confirm(textarea)
-      expect(d.ctx.imePreview).toBe('乙')
       d.compositionEnd('乙')
       expect(d.remote()).toBe('甲乙')
     } finally {
@@ -1002,7 +994,7 @@ describe('desktop IME isolation', () => {
       expect(firstRequest).toBeGreaterThan(0)
       await f.confirm(textarea)
       expect(f.request).toBe(firstRequest)
-      expect(d.ctx.remoteFocus.previewField).toEqual(textarea)
+      expect(d.ctx.remoteFocus.desktopField).toEqual(textarea)
     } finally {
       f.stop()
     }
@@ -1043,15 +1035,18 @@ describe('desktop IME isolation', () => {
 
   test('field changes never reveal or commit the previous draft', async () => {
     const { data, methods, computed } = Component(Video).options
+    const preview = component.template!.content.match(/<span\b[^>]*class="ime-preview"[^>]*>[\s\S]*?<\/span>/)![0]
+    const { render } = compileToFunctions(preview)
     let rendered = ''
     const sent: string[] = []
     const vm = new Vue({
       data,
       methods,
       computed: { ...computed, inputEnabled: () => true, is_touch_device: () => false },
-      render(h) {
-        rendered = this.desktopDraft ? this.imePreview : ''
-        return h('span', rendered)
+      render() {
+        const node = render.call(this)
+        rendered = node.children?.[0]?.text?.trim() || ''
+        return node
       },
     }).$mount()
     Object.defineProperty(vm, '_overlay', { value: { value: '', blur() {}, focus() {} } })
@@ -1122,7 +1117,7 @@ describe('desktop IME isolation', () => {
       compose('い')
       await confirm(plain)
       await report({ ...plain, rect: { x: 0, y: 50, w: 20, h: 20 } })
-      expect(rendered).toBe('い') // scrolling is not a new destination
+      expect(rendered).toBe('•••') // even matching reports can describe emulated page focus
       await report({ ...plain, targetId: 'same-looking-field-in-another-frame' })
       expect(rendered).toBe('')
       vm.onCompositionEnd({ target: vm._overlay, data: 'い' })

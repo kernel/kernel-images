@@ -12,6 +12,7 @@
           ref="overlay"
           :key="overlayGeneration"
           class="overlay"
+          :class="{ 'desktop-overlay': !is_touch_device }"
           spellcheck="false"
           autocapitalize="off"
           autocorrect="off"
@@ -48,9 +49,7 @@
           <i class="fas fa-volume-up" />
         </div>
 -->
-        <span v-if="desktopDraft && inputEnabled" class="ime-preview" aria-hidden="true">
-          {{ imePreview }}
-        </span>
+        <span v-if="desktopDraft && inputEnabled" class="ime-preview" aria-hidden="true">•••</span>
         <div ref="aspect" class="player-aspect" />
       </div>
       <ul v-if="!fullscreen && !hideControls" class="video-menu top">
@@ -310,6 +309,10 @@
           touch-action: none;
           // iOS zooms the page when focusing a field with a smaller font
           font-size: 16px;
+        }
+
+        .desktop-overlay {
+          opacity: 0;
         }
 
         .ime-preview {
@@ -667,10 +670,6 @@
 
     get desktopField() {
       return this.remoteFocus?.desktopField ?? null
-    }
-
-    get imePreview() {
-      return this.desktopIme?.preview(this.remoteFocus?.previewField ?? null)
     }
 
     onRemoteFocus(state: FocusState | null, observed: RemoteField | null) {

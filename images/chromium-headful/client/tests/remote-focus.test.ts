@@ -116,7 +116,7 @@ describe('remote focus', () => {
     expect(vm.live).toBe(false)
   })
 
-  test('only the latest acknowledged input can confirm a preview, even if focus did not change', async () => {
+  test('only the latest acknowledged input can restore the binding after navigation', async () => {
     const reads: AbortSignal[] = []
     let finish: (field: RemoteField) => void
     const t = setup((_url, signal) => {
@@ -141,36 +141,29 @@ describe('remote focus', () => {
     await t.focus.confirmFocus(first) // late acknowledgement
     expect(reads).toHaveLength(1)
     expect(reads[0].aborted).toBe(true)
-    expect(t.focus.previewField).toBeNull()
     expect(t.focus.desktopField).toBeNull() // a queued stream report cannot bind a new draft
     const current = t.focus.confirmFocus(click)
     finish!(password) // newly focused field, stream still shows the old one
     await current
-    expect(t.focus.previewField).toBeNull()
     expect(t.focus.desktopField).toBeNull()
     report(password)
     expect(t.focus.desktopField).toEqual(password)
     report(plain)
-    expect(t.focus.previewField).toBeNull()
 
     t.focus.invalidateFocus()
     const enter = t.focus.nextFocusRequest()
     const unchanged = t.focus.confirmFocus(enter)
     finish!(plain) // Enter did not move focus: no SSE change will arrive
     await unchanged
-    expect(t.focus.previewField).toEqual(plain)
-    report({ ...plain, unmasked: false })
-    expect(t.focus.previewField).toBeNull()
-    report(plain)
-    expect(t.focus.previewField).toBeNull()
+    expect(t.focus.desktopField).toEqual(plain)
 
     const pending = t.focus.confirmFocus(t.focus.nextFocusRequest())
     t.focus.stop()
     t.focus.start()
-    report(plain)
+    report(password)
     finish!(plain)
     await pending
-    expect(t.focus.previewField).toBeNull()
+    expect(t.focus.desktopField).toEqual(password)
     t.focus.stop()
   })
 
@@ -196,7 +189,6 @@ describe('remote focus', () => {
     report(null) // debounced SSE blur arrives and reconciles with confirmed null
     report(modal) // page opens a modal and programmatically focuses a new input
     expect(t.focus.desktopField).toEqual(modal)
-    expect(t.focus.previewField).toBeNull()
     t.focus.stop()
   })
 

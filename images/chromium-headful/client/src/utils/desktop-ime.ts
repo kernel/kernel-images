@@ -1,11 +1,10 @@
-import { canPreviewField, sameFocus, type RemoteField } from './remote-focus'
+import { sameFocus, type RemoteField } from './remote-focus'
 
 // Only committed text goes to the remote. A receiver can truncate, transform
 // or reject a key, so an IME revision must never undo a key with Backspace.
 export class DesktopIme {
   composing = false
   private target: RemoteField | null = null
-  private previewEligible = false
   // UTF-16 offset of the editable tail in WebKit's textarea.
   private committed = 0
   pending = ''
@@ -13,22 +12,14 @@ export class DesktopIme {
   constructor(
     private type: (text: string) => void,
     private webkitKorean: boolean,
-    private requestFocusSync: () => boolean,
+    private requestFocusSync: () => void,
   ) {}
 
   private bind(field: RemoteField | null) {
     this.target = field
-    // A previous sample cannot authorize this draft, even on the same element.
-    const requested = this.requestFocusSync()
-    this.previewEligible = requested && !!field?.targetId && canPreviewField(field)
+    this.requestFocusSync()
   }
 
-  preview(confirmed: RemoteField | null) {
-    return this.previewEligible && confirmed && sameFocus(confirmed, this.target) ? this.pending : '•••'
-  }
-
-  // The first late report can bind a masked draft, but cannot prove where
-  // it started. Never unmask that draft. Geometry changes don't move focus.
   focusChanged(observed: RemoteField | null, bindable: RemoteField | null) {
     if (!this.composing && !this.pending) return false
     if (!this.target) {
@@ -106,7 +97,6 @@ export class DesktopIme {
     const text = this.pending
     this.composing = false
     this.target = null
-    this.previewEligible = false
     this.pending = ''
     this.committed = 0
     if (!native && commit && text) this.type(text)

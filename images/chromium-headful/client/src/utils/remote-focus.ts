@@ -176,11 +176,6 @@ export class RemoteFocus {
     return this.bindingStale ? null : this.reportedField
   }
 
-  get previewField(): RemoteField | null {
-    const field = this.desktopField
-    return field?.targetId && sameFocus(field, this.confirmed ?? null) && canPreviewField(field) ? field : null
-  }
-
   inViewport(p: Point, stream: StreamSize) {
     const state = this.state
     if (!this.live || !state || !state.viewport) return false
@@ -224,7 +219,7 @@ export class RemoteFocus {
   private heard() {
     this.heardAt = this.now()
     if (this.expiry !== null) clearTimeout(this.expiry)
-    // A cached Vue preview must also invalidate if the stream silently stalls.
+    // Discard a bound draft even if the stream stalls without an error.
     this.expiry = setTimeout(() => this.forget(), STREAM_STALE_MS)
   }
 
@@ -255,11 +250,11 @@ export function sameFocus(a: RemoteField, b: RemoteField | null) {
     a.targetId === b.targetId &&
     a.seq === b.seq &&
     a.type === b.type &&
-    canPreviewField(a) === canPreviewField(b)
+    isPlainTextField(a) === isPlainTextField(b)
   )
 }
 
-export function canPreviewField(field: RemoteField) {
+function isPlainTextField(field: RemoteField) {
   return (
     field.unmasked === true &&
     ['text', 'search', 'textarea'].includes(field.type) &&
