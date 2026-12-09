@@ -283,19 +283,9 @@ func main() {
 	})
 	oapi.HandlerFromMux(strictHandler, r)
 
-	// Internal endpoints - not part of OpenAPI spec.
+	// Fork identity endpoints - not part of OpenAPI spec.
 	r.Post("/internal/fork-identity", forkIdentityHandler(slogger, onForkIdentityApplied))
 	r.Get("/internal/fork-identity/config", forkIdentityConfigHandler(slogger))
-	r.Get("/internal/stats", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		if err := json.NewEncoder(w).Encode(statsTracker.Snapshot()); err != nil {
-			slogger.Error("vmstats encode failed", "err", err)
-		}
-	})
-	r.Post("/internal/stats/reset", func(w http.ResponseWriter, r *http.Request) {
-		statsTracker.Reset()
-		w.WriteHeader(http.StatusNoContent)
-	})
 
 	// endpoints to expose the spec
 	r.Get("/spec.yaml", func(w http.ResponseWriter, r *http.Request) {
@@ -435,6 +425,18 @@ func main() {
 		metricsCollectors = append(metricsCollectors, metrics.NewRelayCollector(relayMetrics))
 	}
 	rMetrics.Method(http.MethodGet, "/metrics", metrics.Handler(slogger, metricsCollectors...))
+	// Served on the metrics listener (:10002) so control-plane stats reads do
+	// not reset host conntrack autostandby idle timers.
+	rMetrics.Get("/internal/stats", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(statsTracker.Snapshot()); err != nil {
+			slogger.Error("vmstats encode failed", "err", err)
+		}
+	})
+	rMetrics.Post("/internal/stats/reset", func(w http.ResponseWriter, r *http.Request) {
+		statsTracker.Reset()
+		w.WriteHeader(http.StatusNoContent)
+	})
 	srvMetrics := &http.Server{
 		Addr:    fmt.Sprintf("0.0.0.0:%d", config.MetricsPort),
 		Handler: rMetrics,
