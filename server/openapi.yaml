@@ -2162,6 +2162,30 @@ paths:
           description: Scale-to-zero enabled
         "500":
           $ref: "#/components/responses/InternalError"
+  /scaletozero/hold:
+    post:
+      summary: Hold scale to zero off for a short time.
+      description: >
+        Keeps the VM from scaling to zero for the requested number of seconds.
+        All callers share one hold: each call extends it to at least that many
+        seconds from now, and it lapses once no call has extended it. Callers
+        doing work that has no open connection into the VM renew it while the
+        work runs.
+      operationId: holdScaleToZero
+      x-telemetry-category: platform
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ScaleToZeroHoldRequest"
+      responses:
+        "204":
+          description: Scale-to-zero held
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+        "500":
+          $ref: "#/components/responses/InternalError"
 components:
   parameters:
     IdempotencyKey:
@@ -2181,6 +2205,15 @@ components:
         minLength: 1
         maxLength: 255
   schemas:
+    ScaleToZeroHoldRequest:
+      type: object
+      properties:
+        seconds:
+          type: integer
+          minimum: 1
+          default: 10
+          description: How long to hold scale to zero off, in seconds. Values above 30 are capped at 30.
+      additionalProperties: false
     ExtensionUploadMultipart:
       type: object
       required: [extensions]

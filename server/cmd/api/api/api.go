@@ -85,6 +85,7 @@ type ApiService struct {
 	// DevTools upstream manager (Chromium supervisord log tailer)
 	upstreamMgr *devtoolsproxy.UpstreamManager
 	stz         scaletozero.PinnedController
+	stzHold     *scaletozero.TimedHold
 
 	// chromiumConfigMu serializes configuration changes that may restart Chromium
 	// or mutate its runtime flags and policies.
@@ -241,6 +242,7 @@ func New(
 		processOutput:     outputBudget,
 		upstreamMgr:       upstreamMgr,
 		stz:               stz,
+		stzHold:           scaletozero.NewTimedHold(stz),
 		nekoAuthClient:    nekoAuthClient,
 		policy:            &policy.Policy{},
 		eventStream:       eventStream,
