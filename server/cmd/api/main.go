@@ -42,6 +42,7 @@ import (
 	"github.com/kernel/kernel-images/server/lib/scaletozero"
 	"github.com/kernel/kernel-images/server/lib/sysmon"
 	"github.com/kernel/kernel-images/server/lib/telemetry"
+	"github.com/kernel/kernel-images/server/lib/vmstats"
 	"github.com/kernel/kernel-images/server/lib/webauthnhook"
 	"github.com/kernel/kernel-images/server/lib/wsdrain"
 )
@@ -60,6 +61,9 @@ func main() {
 	// context cancellation on SIGINT/SIGTERM
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	statsTracker := vmstats.NewTracker(2 * time.Second)
+	statsTracker.Start(ctx)
 
 	// ensure ffmpeg is available
 	mustFFmpeg()
@@ -210,6 +214,7 @@ func main() {
 	// before then keeps the source's resource attributes until it is restarted.
 	onForkIdentityApplied := func(payload forkidentity.Payload) {
 		s2Streams.RecordAppliedPayload(payload)
+		statsTracker.Reset()
 	}
 
 	// What the control plane has told this VM about the session's egress
@@ -281,6 +286,8 @@ func main() {
 	// Fork identity endpoints - not part of OpenAPI spec.
 	r.Post("/internal/fork-identity", forkIdentityHandler(slogger, onForkIdentityApplied))
 	r.Get("/internal/fork-identity/config", forkIdentityConfigHandler(slogger))
+	r.Get("/internal/stats", vmstats.StatsHandler(statsTracker))
+	r.Post("/internal/stats/reset", vmstats.ResetHandler(statsTracker))
 
 	// endpoints to expose the spec
 	r.Get("/spec.yaml", func(w http.ResponseWriter, r *http.Request) {
