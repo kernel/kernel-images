@@ -42,6 +42,7 @@ import (
 	"github.com/kernel/kernel-images/server/lib/scaletozero"
 	"github.com/kernel/kernel-images/server/lib/sysmon"
 	"github.com/kernel/kernel-images/server/lib/telemetry"
+	"github.com/kernel/kernel-images/server/lib/vmstats"
 	"github.com/kernel/kernel-images/server/lib/webauthnhook"
 	"github.com/kernel/kernel-images/server/lib/wsdrain"
 )
@@ -133,6 +134,9 @@ func main() {
 		slogger.Error("sysmon: kmsg OOM monitor disabled", "err", err)
 	}
 
+	statsTracker := vmstats.NewTracker(5 * time.Second)
+	statsTracker.Start(ctx)
+
 	// Optional S2 storage sink. Constructed here but opened by the telemetry
 	// handler, with the first capture session that has storage on, so an
 	// instance whose sessions keep storage off never opens an append session.
@@ -210,6 +214,7 @@ func main() {
 	// before then keeps the source's resource attributes until it is restarted.
 	onForkIdentityApplied := func(payload forkidentity.Payload) {
 		s2Streams.RecordAppliedPayload(payload)
+		statsTracker.Reset()
 	}
 
 	// What the control plane has told this VM about the session's egress
@@ -420,6 +425,18 @@ func main() {
 		metricsCollectors = append(metricsCollectors, metrics.NewRelayCollector(relayMetrics))
 	}
 	rMetrics.Method(http.MethodGet, "/metrics", metrics.Handler(slogger, metricsCollectors...))
+	// Served on the metrics listener (:10002) so control-plane stats reads do
+	// not reset host conntrack autostandby idle timers.
+	rMetrics.Get("/internal/stats", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(statsTracker.Snapshot()); err != nil {
+			slogger.Error("vmstats encode failed", "err", err)
+		}
+	})
+	rMetrics.Post("/internal/stats/reset", func(w http.ResponseWriter, r *http.Request) {
+		statsTracker.Reset()
+		w.WriteHeader(http.StatusNoContent)
+	})
 	srvMetrics := &http.Server{
 		Addr:    fmt.Sprintf("0.0.0.0:%d", config.MetricsPort),
 		Handler: rMetrics,
