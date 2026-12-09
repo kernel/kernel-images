@@ -1,6 +1,7 @@
 package procfs
 
 import (
+	"bytes"
 	"math"
 	"os"
 	"path/filepath"
@@ -67,6 +68,50 @@ func ParseMeminfo(data string) map[string]int64 {
 		}
 	}
 	return out
+}
+
+// ParseMeminfoTotalAndAvailable extracts MemTotal and MemAvailable in bytes
+// without allocating a map, stopping once both lines are seen.
+func ParseMeminfoTotalAndAvailable(data []byte) (total, available int64, hasAvailable bool) {
+	var hasTotal bool
+	for len(data) > 0 {
+		line, rest, _ := bytes.Cut(data, []byte{'\n'})
+		data = rest
+		if !hasTotal && bytes.HasPrefix(line, []byte("MemTotal:")) {
+			if v, ok := parseMeminfoKB(line[len("MemTotal:"):]); ok {
+				total = v * 1024
+				hasTotal = true
+			}
+		} else if !hasAvailable && bytes.HasPrefix(line, []byte("MemAvailable:")) {
+			if v, ok := parseMeminfoKB(line[len("MemAvailable:"):]); ok {
+				available = v * 1024
+				hasAvailable = true
+			}
+		}
+		if hasTotal && hasAvailable {
+			break
+		}
+	}
+	return total, available, hasAvailable
+}
+
+func parseMeminfoKB(raw []byte) (int64, bool) {
+	i := 0
+	for i < len(raw) && (raw[i] == ' ' || raw[i] == '\t') {
+		i++
+	}
+	start := i
+	for i < len(raw) && raw[i] >= '0' && raw[i] <= '9' {
+		i++
+	}
+	if i == start {
+		return 0, false
+	}
+	var v int64
+	for _, c := range raw[start:i] {
+		v = v*10 + int64(c-'0')
+	}
+	return v, true
 }
 
 // ParseNetDev sums non-loopback rx and tx bytes from /proc/net/dev.

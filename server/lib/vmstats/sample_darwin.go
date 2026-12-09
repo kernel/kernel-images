@@ -7,23 +7,40 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 const darwinCommandTimeout = 2 * time.Second
 
-func sample() Snapshot {
+var (
+	darwinTotalMemoryOnce sync.Once
+	darwinTotalMemory     int64
+)
+
+func darwinMemsize() int64 {
+	darwinTotalMemoryOnce.Do(func() {
+		if v, err := unix.SysctlUint64("hw.memsize"); err == nil {
+			darwinTotalMemory = int64(v)
+		}
+	})
+	return darwinTotalMemory
+}
+
+func sampleMemory() Snapshot { return sampleDarwin() }
+func sampleFull() Snapshot   { return sampleDarwin() }
+
+func sampleDarwin() Snapshot {
+	total := darwinMemsize()
+	if total <= 0 {
+		return Snapshot{}
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), darwinCommandTimeout)
 	defer cancel()
 
-	totalOutput, err := exec.CommandContext(ctx, "sysctl", "-n", "hw.memsize").Output()
-	if err != nil {
-		return Snapshot{}
-	}
-	total, err := strconv.ParseInt(strings.TrimSpace(string(totalOutput)), 10, 64)
-	if err != nil {
-		return Snapshot{}
-	}
 	statOutput, err := exec.CommandContext(ctx, "vm_stat").Output()
 	if err != nil {
 		return Snapshot{}

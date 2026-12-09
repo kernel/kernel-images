@@ -2,4 +2,5 @@
 
 package vmstats
 
-func sample() Snapshot { return Snapshot{} }
+func sampleMemory() Snapshot { return Snapshot{} }
+func sampleFull() Snapshot   { return Snapshot{} }

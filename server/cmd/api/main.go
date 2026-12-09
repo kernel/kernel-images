@@ -134,7 +134,7 @@ func main() {
 		slogger.Error("sysmon: kmsg OOM monitor disabled", "err", err)
 	}
 
-	statsTracker := vmstats.NewTracker(2 * time.Second)
+	statsTracker := vmstats.NewTracker(5 * time.Second)
 	statsTracker.Start(ctx)
 
 	// Optional S2 storage sink. Constructed here but opened by the telemetry

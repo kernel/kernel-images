@@ -6,6 +6,8 @@ import (
 	"time"
 )
 
+const defaultSampleInterval = 5 * time.Second
+
 // Snapshot is a point-in-time view of in-guest VM resource usage.
 // Platform-optional fields are pointers so valid zero values serialize as 0
 // while unsupported platforms omit them.
@@ -21,11 +23,14 @@ type Snapshot struct {
 	NetworkTxBytes             *int64   `json:"network_tx_bytes,omitempty"`
 }
 
-// Tracker samples in-guest resource usage and retains memory high-water marks.
+// Tracker samples in-guest memory on a background interval to retain the
+// lifetime high-water mark, and collects full resource stats (CPU, network,
+// Chromium RSS) only on demand in Snapshot.
 type Tracker struct {
 	mu                 sync.Mutex
 	interval           time.Duration
-	sample             func() Snapshot
+	sampleMemory       func() Snapshot
+	sampleFull         func() Snapshot
 	resetCh            chan struct{}
 	gen                uint64
 	peakMemoryUsed     int64
@@ -33,22 +38,27 @@ type Tracker struct {
 	hasPeakChromiumRSS bool
 }
 
-// NewTracker creates a tracker. Non-positive intervals use a two-second interval.
+// NewTracker creates a tracker. Non-positive intervals use a five-second interval.
 func NewTracker(interval time.Duration) *Tracker {
 	if interval <= 0 {
-		interval = 2 * time.Second
+		interval = defaultSampleInterval
 	}
-	return newTracker(interval, sample)
+	return newTracker(interval, sampleMemory, sampleFull)
 }
 
-func newTracker(interval time.Duration, sampleFn func() Snapshot) *Tracker {
-	return &Tracker{interval: interval, sample: sampleFn, resetCh: make(chan struct{}, 1)}
+func newTracker(interval time.Duration, memoryFn, fullFn func() Snapshot) *Tracker {
+	return &Tracker{
+		interval:     interval,
+		sampleMemory: memoryFn,
+		sampleFull:   fullFn,
+		resetCh:      make(chan struct{}, 1),
+	}
 }
 
-// Start samples immediately and then at the configured interval until ctx ends.
+// Start samples memory immediately and then at the configured interval until ctx ends.
 func (t *Tracker) Start(ctx context.Context) {
 	go func() {
-		t.recordSample()
+		t.recordSample(t.sampleMemory)
 		ticker := time.NewTicker(t.interval)
 		defer ticker.Stop()
 		for {
@@ -56,20 +66,20 @@ func (t *Tracker) Start(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case <-t.resetCh:
-				t.recordSample()
+				t.recordSample(t.sampleMemory)
 			case <-ticker.C:
-				t.recordSample()
+				t.recordSample(t.sampleMemory)
 			}
 		}
 	}()
 }
 
-func (t *Tracker) recordSample() (Snapshot, bool) {
+func (t *Tracker) recordSample(fn func() Snapshot) (Snapshot, bool) {
 	t.mu.Lock()
 	gen := t.gen
 	t.mu.Unlock()
 
-	s := t.sample()
+	s := fn()
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -92,17 +102,18 @@ func (t *Tracker) recordSample() (Snapshot, bool) {
 	return s, true
 }
 
-// Snapshot returns a fresh sample and folds it into the memory high-water marks.
+// Snapshot collects a full on-demand resource sample and folds it into the
+// memory high-water marks.
 func (t *Tracker) Snapshot() Snapshot {
 	for {
-		if s, ok := t.recordSample(); ok {
+		if s, ok := t.recordSample(t.sampleFull); ok {
 			return s
 		}
 	}
 }
 
 // Reset clears the high-water marks without blocking and schedules an
-// asynchronous baseline sample if Start is running.
+// asynchronous baseline memory sample if Start is running.
 func (t *Tracker) Reset() {
 	t.mu.Lock()
 	t.gen++

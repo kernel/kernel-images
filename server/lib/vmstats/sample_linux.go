@@ -3,24 +3,43 @@
 package vmstats
 
 import (
+	"io"
 	"os"
 	"path/filepath"
 
 	"github.com/kernel/kernel-images/server/lib/procfs"
 )
 
-func sample() Snapshot { return sampleLinux("/proc") }
+// meminfoReadLimit covers /proc/meminfo in a single stack-buffered read without
+// heap allocation.
+const meminfoReadLimit = 2048
+
+func sampleMemory() Snapshot { return sampleLinuxMemory("/proc") }
+func sampleFull() Snapshot   { return sampleLinux("/proc") }
+
+func sampleLinuxMemory(root string) Snapshot {
+	f, err := os.Open(filepath.Join(root, "meminfo"))
+	if err != nil {
+		return Snapshot{}
+	}
+	defer f.Close()
+
+	var buf [meminfoReadLimit]byte
+	n, err := io.ReadFull(f, buf[:])
+	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+		return Snapshot{}
+	}
+	total, avail, hasAvail := procfs.ParseMeminfoTotalAndAvailable(buf[:n])
+	s := Snapshot{MemoryTotalBytes: total}
+	if hasAvail {
+		s.MemoryAvailableBytes = avail
+		s.MemoryUsedBytes = max(total-avail, 0)
+	}
+	return s
+}
 
 func sampleLinux(root string) Snapshot {
-	var s Snapshot
-	if b, err := os.ReadFile(filepath.Join(root, "meminfo")); err == nil {
-		values := procfs.ParseMeminfo(string(b))
-		s.MemoryTotalBytes = values["MemTotal"]
-		if avail, ok := values["MemAvailable"]; ok {
-			s.MemoryAvailableBytes = avail
-			s.MemoryUsedBytes = max(s.MemoryTotalBytes-avail, 0)
-		}
-	}
+	s := sampleLinuxMemory(root)
 	if b, err := os.ReadFile(filepath.Join(root, "stat")); err == nil {
 		if cpu, ok := procfs.ParseStatCPU(string(b)); ok {
 			s.CPUSeconds = &cpu.Busy
