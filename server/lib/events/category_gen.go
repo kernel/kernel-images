@@ -74,6 +74,7 @@ var categoryByOperationID = map[string]oapi.TelemetryEventCategory{
 	"GetNetworkEgressPolicy":     oapi.TelemetryEventCategory("platform"),
 	"GetTelemetry":               oapi.TelemetryEventCategory("platform"),
 	"GetWebMCPTools":             oapi.TelemetryEventCategory("control"),
+	"HoldScaleToZero":            oapi.TelemetryEventCategory("platform"),
 	"InvokeWebMCPTool":           oapi.TelemetryEventCategory("control"),
 	"ListCustomWebMCPTools":      oapi.TelemetryEventCategory("control"),
 	"ListFiles":                  oapi.TelemetryEventCategory("platform"),
