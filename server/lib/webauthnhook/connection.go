@@ -30,7 +30,6 @@ type connection struct {
 	surface     *browsersurface.Tracker
 	done        chan struct{} // closed once its events are consumed
 	bindingName string
-	handoffName string
 	hookSource  string
 	// pageSession resolves a session to the page containing it; the tracker's
 	// PageSession.
@@ -55,11 +54,9 @@ func (c cdpSession) Send(ctx context.Context, method string, params any) (json.R
 }
 
 type executionContext struct {
-	uniqueID      string
-	origin        string
-	frameID       string
-	replyObjectID string        // connection.mu; RemoteObject handle to hook.js's reply function
-	pickingUp     chan struct{} // connection.mu; non-nil while pickup is in flight
+	uniqueID string
+	origin   string
+	frameID  string
 }
 
 type session struct {
@@ -68,10 +65,10 @@ type session struct {
 	targetType string
 	cdp        sender
 
-	attempted     bool                      // connection.mu; first setup attempt has finished
-	contexts      map[int]*executionContext // connection.mu; main-world contexts only
-	frameContexts map[string]int            // connection.mu; frame ID -> its newest main-world context
-	calls         map[callKey]*call         // connection.mu
+	attempted     bool                     // connection.mu; first setup attempt has finished
+	contexts      map[int]executionContext // connection.mu; main-world contexts only
+	frameContexts map[string]int           // connection.mu; frame ID -> its newest main-world context
+	calls         map[callKey]*call        // connection.mu
 }
 
 // dropCalls forgets the calls match selects, cancelling any still in flight
@@ -151,13 +148,11 @@ func (h *Hook) connect(ctx context.Context, url string) (*connection, error) {
 
 func (h *Hook) newConnection(pageSession func(string) (string, string, bool)) *connection {
 	binding := randomIdent()
-	handoff := randomIdent()
 	return &connection{
 		hook:        h,
 		pageSession: pageSession,
 		bindingName: binding,
-		handoffName: handoff,
-		hookSource:  renderHookSource(binding, handoff, h.rebindName),
+		hookSource:  renderHookSource(binding, h.rebindName),
 		sessions:    make(map[string]*session),
 	}
 }
@@ -238,7 +233,7 @@ func (c *connection) handleEvent(event browsersurface.Event) {
 }
 
 func (c *connection) track(s *session) *session {
-	s.contexts = make(map[int]*executionContext)
+	s.contexts = make(map[int]executionContext)
 	s.frameContexts = make(map[string]int)
 	s.calls = make(map[callKey]*call)
 	c.mu.Lock()
@@ -309,7 +304,7 @@ func (c *connection) protocolEvent(sessionID, method string, params json.RawMess
 		}
 		c.mu.Lock()
 		if s := c.sessions[sessionID]; s != nil {
-			s.contexts[event.Context.ID] = &executionContext{
+			s.contexts[event.Context.ID] = executionContext{
 				uniqueID: event.Context.UniqueID, origin: event.Context.Origin, frameID: event.Context.AuxData.FrameID,
 			}
 			s.frameContexts[event.Context.AuxData.FrameID] = event.Context.ID
@@ -358,7 +353,7 @@ func (c *connection) protocolEvent(sessionID, method string, params json.RawMess
 func (c *connection) suspendAll() {
 	type target struct {
 		s  *session
-		ec *executionContext
+		ec executionContext
 	}
 	var targets []target
 	c.mu.Lock()

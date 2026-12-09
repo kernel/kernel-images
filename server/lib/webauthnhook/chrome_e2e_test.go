@@ -254,22 +254,15 @@ func TestChromiumPageHook(t *testing.T) {
 				reply: window.__kernelPasskeyReply === undefined,
 				noKernelNames: names.every(k => !k.startsWith('__kernel')),
 				noBinding: !names.includes(%q),
-				noHandoff: !names.includes(%q),
 				noRebind: !names.includes(%q),
 				noSymbols: symbols.length === 0,
 			};
-		})()`, conn.bindingName, conn.handoffName, env.hook.rebindName)
-		require.Eventually(t, func() bool {
-			raw, err := tab.evalRaw(check)
-			if err != nil {
-				return false
-			}
-			var got map[string]bool
-			if json.Unmarshal(raw, &got) != nil {
-				return false
-			}
-			return got["passkey"] && got["reply"] && got["noKernelNames"] && got["noBinding"] && got["noHandoff"] && got["noRebind"] && got["noSymbols"]
-		}, 5*time.Second, 20*time.Millisecond, "hook must not leave any globals or own properties on window")
+		})()`, conn.bindingName, env.hook.rebindName)
+		var got map[string]bool
+		require.NoError(t, json.Unmarshal(tab.eval(t, check), &got))
+		for k, v := range got {
+			require.True(t, v, "window stealth check failed: %s", k)
+		}
 	})
 
 	t.Run("telemetry capture on and off leaves the hook answering", func(t *testing.T) {

@@ -91,17 +91,30 @@ func testTelemetryCleanupRecovery(t *testing.T, mode string) {
 	require.Equal(t, before.Resets, after.Resets)
 	require.Equal(t, before.Completed, after.Completed, "cleanup/reconnect must not reset or increment request counters")
 	for _, frame := range []struct {
-		session, realm string
-		injected       func() bool
+		name, session, childURL string
 	}{
-		{session, "window", func() bool { return driver.interactionInjected(ctx, session) }},
-		{session, `document.querySelector('#same').contentWindow`, func() bool { return driver.interactionInjectedInChildFrame(ctx, session, "/frame") }},
-		{crossSession, "window", func() bool { return driver.interactionInjected(ctx, crossSession) }},
+		{"top", session, ""},
+		{"same-origin iframe", session, "/frame"},
+		{"cross-origin iframe", crossSession, ""},
 	} {
-		require.False(t, frame.injected(), "orphan interaction instrumentation in %s", frame.realm)
+		frameID := driver.findFrameID(ctx, frame.session, frame.childURL)
+		require.NotEmpty(t, frameID, "missing frame id for %s", frame.name)
+		worldRaw := driver.call(t, ctx, frame.session, "Page.createIsolatedWorld", map[string]any{
+			"frameId":   frameID,
+			"worldName": interactionWorldName,
+		})
+		var world struct {
+			Result struct {
+				ExecutionContextID int `json:"executionContextId"`
+			} `json:"result"`
+		}
+		require.NoError(t, json.Unmarshal(worldRaw.raw, &world))
+		require.NotZero(t, world.Result.ExecutionContextID)
 		raw := driver.call(t, ctx, frame.session, "Runtime.evaluate", map[string]any{
-			"expression":            fmt.Sprintf(`({clicks:(getEventListeners(%s.document).click||[]).length})`, frame.realm),
-			"includeCommandLineAPI": true, "returnByValue": true,
+			"expression":            `({injected:typeof window.__kernelEventCleanup==='function', clicks:(getEventListeners(document).click||[]).length})`,
+			"contextId":             world.Result.ExecutionContextID,
+			"includeCommandLineAPI": true,
+			"returnByValue":         true,
 		})
 		var result struct {
 			Error  json.RawMessage `json:"error"`
@@ -109,7 +122,8 @@ func testTelemetryCleanupRecovery(t *testing.T, mode string) {
 				ExceptionDetails json.RawMessage `json:"exceptionDetails"`
 				Result           struct {
 					Value *struct {
-						Clicks int `json:"clicks"`
+						Injected bool `json:"injected"`
+						Clicks   int  `json:"clicks"`
 					} `json:"value"`
 				} `json:"result"`
 			} `json:"result"`
@@ -118,7 +132,8 @@ func testTelemetryCleanupRecovery(t *testing.T, mode string) {
 		require.Empty(t, result.Error)
 		require.Empty(t, result.Result.ExceptionDetails)
 		require.NotNil(t, result.Result.Result.Value)
-		require.Zero(t, result.Result.Result.Value.Clicks, "orphan click listener in %s", frame.realm)
+		require.False(t, result.Result.Result.Value.Injected, "orphan interaction instrumentation in %s", frame.name)
+		require.Zero(t, result.Result.Result.Value.Clicks, "orphan click listener in %s", frame.name)
 	}
 	seq := stream.Seq()
 	evaluateNetworkScript(t, ctx, driver, session, `document.querySelector('#go').click(); true`)

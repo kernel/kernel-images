@@ -44,8 +44,8 @@ func randomIdent() string {
 	return "_" + hex.EncodeToString(buf[:])
 }
 
-func renderHookSource(binding, handoff, rebind string) string {
-	return fmt.Sprintf("%s(%q, %q, %q);", strings.TrimSpace(hookSourceTemplate), binding, handoff, rebind)
+func renderHookSource(binding, rebind string) string {
+	return fmt.Sprintf("%s(%q, %q);", strings.TrimSpace(hookSourceTemplate), binding, rebind)
 }
 
 type Config struct {

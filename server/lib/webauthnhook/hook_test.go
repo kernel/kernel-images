@@ -71,19 +71,21 @@ func (f *fakeSession) Send(_ context.Context, method string, params any) (json.R
 		}
 		return json.Marshal(map[string]any{"states": states})
 	case "Runtime.evaluate":
-		contextID := decoded["uniqueContextId"].(string)
-		return json.Marshal(map[string]any{
-			"result": map[string]any{"type": "function", "objectId": "reply-" + contextID},
-		})
-	case "Runtime.callFunctionOn":
-		contextID := strings.TrimPrefix(decoded["objectId"].(string), "reply-")
-		args := decoded["arguments"].([]any)
-		reply := args[0].(map[string]any)["value"].(map[string]any)
+		expression := decoded["expression"].(string)
+		idx := strings.Index(expression, ")(")
+		if idx < 0 {
+			return nil, fmt.Errorf("unexpected reply expression: %s", expression)
+		}
+		argument := strings.TrimSuffix(expression[idx+2:], ")")
+		var reply map[string]any
+		if err := json.Unmarshal([]byte(argument), &reply); err != nil {
+			return nil, err
+		}
 		if reply["suspend"] == true {
-			f.suspended = append(f.suspended, contextID)
+			f.suspended = append(f.suspended, decoded["uniqueContextId"].(string))
 			break
 		}
-		reply["context"] = contextID
+		reply["context"] = decoded["uniqueContextId"]
 		f.replies = append(f.replies, reply)
 	}
 	return json.RawMessage(`{}`), nil
@@ -323,7 +325,7 @@ func TestSetInstallsAndSuspends(t *testing.T) {
 	h.context("page", 2, "https://example.com", "child")
 	require.NoError(t, h.hook.Set(context.Background(), false))
 	require.ElementsMatch(t, []string{"page-https://example.com", "page-https://example.com"}, page.suspended)
-	require.ElementsMatch(t, []string{"Runtime.evaluate", "Runtime.evaluate", "Runtime.callFunctionOn", "Runtime.callFunctionOn"}, page.methods()[4:], "the closed connection removes the binding and script")
+	require.Equal(t, []string{"Runtime.evaluate", "Runtime.evaluate"}, page.methods()[4:], "the closed connection removes the binding and script")
 }
 
 func TestSetStartsAndStopsConnectionLoop(t *testing.T) {
@@ -358,6 +360,7 @@ func TestEnabledFlagSurvivesRestart(t *testing.T) {
 
 	restarted := newHarnessAt(t, path)
 	require.NotNil(t, restarted.hook.stopRun, "a restored hook connects at start")
+	require.Equal(t, first.hook.rebindName, restarted.hook.rebindName, "rebind key survives restart so already-hooked documents keep working")
 	page := restarted.attach(t, "page", "page", "")
 	require.Contains(t, page.methods(), "Page.addScriptToEvaluateOnNewDocument")
 
