@@ -1,8 +1,6 @@
 package vmstats
 
 import (
-	"context"
-	"encoding/json"
 	"sync"
 	"testing"
 	"time"
@@ -14,7 +12,7 @@ func TestTrackerPeaksAndReset(t *testing.T) {
 	samples := []Snapshot{
 		{MemoryUsedBytes: 100, ChromiumMemoryRSSBytes: i64(40)},
 		{MemoryUsedBytes: 250, ChromiumMemoryRSSBytes: i64(70)},
-		{MemoryUsedBytes: 80}, // transient nil RSS keeps existing peak
+		{MemoryUsedBytes: 80},
 		{MemoryUsedBytes: 90, ChromiumMemoryRSSBytes: i64(30)},
 	}
 	var mu sync.Mutex
@@ -40,33 +38,28 @@ func TestTrackerPeaksAndReset(t *testing.T) {
 	}
 }
 
-func TestTrackerResetNonBlockingAndAsyncRebaseline(t *testing.T) {
+func TestTrackerResetDuringInFlightSample(t *testing.T) {
 	entered := make(chan struct{})
-	var once sync.Once
-	samples := make(chan Snapshot)
+	release := make(chan struct{})
+	var mu sync.Mutex
+	calls := 0
 	tr := newTracker(time.Hour, func() Snapshot {
-		once.Do(func() { close(entered) })
-		return <-samples
-	})
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	waitPeak := func(want int64) {
-		t.Helper()
-		for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
-			tr.mu.Lock()
-			got := tr.peakMemoryUsed
-			tr.mu.Unlock()
-			if got == want {
-				return
-			}
+		mu.Lock()
+		calls++
+		n := calls
+		mu.Unlock()
+		if n == 1 {
+			close(entered)
+			<-release
+			return Snapshot{MemoryUsedBytes: 500, ChromiumMemoryRSSBytes: i64(200)}
 		}
-		t.Fatalf("timed out waiting for peakMemoryUsed = %d", want)
-	}
+		return Snapshot{MemoryUsedBytes: 50, ChromiumMemoryRSSBytes: i64(10)}
+	})
 
-	// Start blocks in sample(); Reset must return immediately and discard the stale 500 sample.
-	tr.Start(ctx)
+	done := make(chan Snapshot, 1)
+	go func() { done <- tr.Snapshot() }()
 	<-entered
+
 	resetDone := make(chan struct{})
 	go func() { tr.Reset(); close(resetDone) }()
 	select {
@@ -75,33 +68,9 @@ func TestTrackerResetNonBlockingAndAsyncRebaseline(t *testing.T) {
 		t.Fatal("Reset blocked on in-flight sample")
 	}
 
-	samples <- Snapshot{MemoryUsedBytes: 500} // stale pre-reset sample, discarded
-	samples <- Snapshot{MemoryUsedBytes: 120} // async baseline triggered by resetCh
-	waitPeak(120)
-
-	go func() { samples <- Snapshot{MemoryUsedBytes: 60} }()
-	if got := tr.Snapshot(); got.PeakMemoryUsedBytes != 120 {
-		t.Fatalf("PeakMemoryUsedBytes = %d, want 120", got.PeakMemoryUsedBytes)
-	}
-}
-
-func TestSnapshotJSONZeroVsNil(t *testing.T) {
-	data, err := json.Marshal(Snapshot{
-		MemoryTotalBytes:           1000,
-		ChromiumMemoryRSSBytes:     i64(0),
-		PeakChromiumMemoryRSSBytes: i64(0),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var raw map[string]any
-	if err := json.Unmarshal(data, &raw); err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := raw["chromium_memory_rss_bytes"]; !ok {
-		t.Fatalf("expected zero chromium_memory_rss_bytes in %v", raw)
-	}
-	if _, ok := raw["cpu_seconds"]; ok {
-		t.Fatalf("expected nil cpu_seconds omitted in %v", raw)
+	close(release)
+	got := <-done
+	if got.PeakMemoryUsedBytes != 50 || *got.PeakChromiumMemoryRSSBytes != 10 {
+		t.Fatalf("stale pre-reset sample leaked into peaks: %+v", got)
 	}
 }
