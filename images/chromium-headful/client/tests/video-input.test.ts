@@ -215,6 +215,42 @@ describe('video touch input', () => {
     ])
   })
 
+  test('locking during a drag releases the held button once, without moving the pointer', () => {
+    const methods = videoMethods(async () => '')
+    const sent: string[] = []
+    const point = { x: 10, y: 20 }
+    const ctx = {
+      ...touchContext(sent),
+      connected: true,
+      hosting: true,
+      pressedMouseButtons: new Set<number>(),
+      gestures: { cancel: () => methods.onGestureDragEnd.call(ctx, point) },
+    }
+    methods.onGestureDragStart.call(ctx, point)
+    methods.onInputEnabledChanged.call(ctx, false)
+    methods.onGestureDragEnd.call(ctx, point)
+    expect(sent).toEqual([
+      'mousemove {"x":10,"y":20}',
+      'mousedown {"key":1}',
+      'mouseup {"key":1}',
+      'keyboard cancel',
+      'focus keyboard cancel',
+    ])
+    expect(ctx.pressedMouseButtons.size).toBe(0)
+  })
+
+  test.each([{ readOnly: true }, { hosting: false }, { controlLocked: true }, { connected: false }])(
+    'clears held buttons without sending a release after access is lost: %o',
+    (state) => {
+      const methods = videoMethods(async () => '')
+      const sent: string[] = []
+      const ctx = { ...touchContext(sent), connected: true, hosting: true, pressedMouseButtons: new Set([1]), ...state }
+      methods.onInputEnabledChanged.call(ctx, false)
+      expect(sent).not.toContain('mouseup {"key":1}')
+      expect(ctx.pressedMouseButtons.size).toBe(0)
+    },
+  )
+
   test('losing input ends the touch gesture and the keyboard wait', () => {
     const methods = videoMethods(async () => '')
     const sent: string[] = []

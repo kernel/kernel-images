@@ -28,6 +28,15 @@
   // back the count it last saw with a blur, and a blur sent before a later tap
   // is dropped, even a tap on the field that already had focus.
   let presses = 0
+  let mouseDowns = 0
+  // Local to this watcher in this document, including on non-secure origins.
+  const fieldIds = new WeakMap()
+  const fieldId = (el) => {
+    if (!fieldIds.has(el)) {
+      fieldIds.set(el, Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-'))
+    }
+    return fieldIds.get(el)
+  }
 
   const isInput = (el) => el.localName === 'input'
 
@@ -168,9 +177,13 @@
       visible: document.visibilityState === 'visible',
       focused,
       frames: window.length,
+      mouseDowns,
       focus: focused && editable(active) ? describe(active, frameOffset()) : null,
     }
-    if (state.focus) state.focus.seq = presses
+    if (state.focus) {
+      state.focus.seq = presses
+      state.focus.targetId = fieldId(active)
+    }
     if (top) {
       state.viewport = {
         w: window.innerWidth,
@@ -224,7 +237,8 @@
   // or refocused right away does not report a blur in between. Scrolling
   // reports fields sooner than other page changes, which can be constant.
   const onFocusIn = () => schedule(0)
-  const onPress = () => {
+  const onPress = (event) => {
+    if (event.type === 'mousedown' && event.isTrusted) mouseDowns++
     presses++
     schedule(0)
   }

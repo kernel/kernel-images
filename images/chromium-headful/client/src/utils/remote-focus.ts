@@ -27,9 +27,12 @@ export interface RemoteField {
   rect?: FieldRect
   // the focused field's count of focus changes and taps, sent back with a blur
   seq?: number
+  // Opaque element identity, not its HTML id. Older streams do not send it.
+  targetId?: string
 }
 
 export interface FocusState {
+  mouseDowns?: number
   focus: RemoteField | null
   fields: RemoteField[]
   // the shown tab's page area; outside it is browser UI such as the address bar
@@ -54,6 +57,11 @@ const FIELD_SLOP = 4
 // fields is reported well within this; after it, rects that did not change
 // are still right.
 const SCROLL_SETTLE_MS = 1000
+// A click or navigation key that moved focus reports well within this; after
+// it, unchanged focus (such as Enter in a textarea) is still current.
+export const FOCUS_SETTLE_MS = 500
+// A page may hide a mousedown from the watcher.
+export const PRESS_SETTLE_MS = 5000
 
 // The stream's URL, and the one that blurs the remote's focused field, next
 // to the live view's own: the browser proxy serves the live view at
@@ -70,7 +78,12 @@ export function focusUrls(loc: { origin: string; pathname: string; search: strin
 
 export class RemoteFocus {
   state: FocusState | null = null
+  // Presses sent but not yet observed in a focus snapshot.
+  private pressesAwaited = 0
+  private pressSettlesAt = -Infinity
+  private keySettlesAt = -Infinity
   private source: EventSourceLike | null = null
+  private expiry: ReturnType<typeof setTimeout> | null = null
   private heardAt = -Infinity
   private fieldsAt = -Infinity
   private fieldsJson = ''
@@ -80,7 +93,7 @@ export class RemoteFocus {
     private url: string,
     private open: (url: string) => EventSourceLike,
     private now: () => number,
-    private onState: (state: FocusState) => void,
+    private onState: (state: FocusState | null, observed: RemoteField | null, settled: RemoteField | null) => void,
   ) {}
 
   get running() {
@@ -92,7 +105,7 @@ export class RemoteFocus {
     const source = this.open(this.url)
     this.source = source
     source.onmessage = (e) => this.receive(e.data)
-    source.addEventListener('ping', () => (this.heardAt = this.now()))
+    source.addEventListener('ping', () => this.heard())
     // EventSource reconnects by itself. Until it does nothing is known, which
     // is not the same as a blur, so the keyboard is left as it is.
     source.onerror = () => this.forget()
@@ -114,6 +127,38 @@ export class RemoteFocus {
   // the client sent a scroll, which moves the fields
   scrolled() {
     this.scrolledAt = this.now()
+  }
+
+  // After a navigation key or typed text, a queued report may still describe
+  // the old field. Hold off binding a new draft until focus changes or settles.
+  invalidateFocus() {
+    this.keySettlesAt = this.now() + FOCUS_SETTLE_MS
+  }
+
+  // After a click, hold off until that click's own report.
+  pressSent() {
+    // This press determines the destination after any preceding navigation.
+    this.keySettlesAt = -Infinity
+    // A stream that has yet to report answers every earlier press at once.
+    if (this.state === null || this.now() > this.pressSettlesAt) this.pressesAwaited = 0
+    this.pressesAwaited++
+    this.pressSettlesAt = this.now() + PRESS_SETTLE_MS
+  }
+
+  private get focusStale() {
+    const now = this.now()
+    return (this.pressesAwaited > 0 && now <= this.pressSettlesAt) || now <= this.keySettlesAt
+  }
+
+  private get reportedField(): RemoteField | null {
+    return this.live && this.state?.pageFocused ? this.state.focus : null
+  }
+
+  desktopField(): RemoteField | null {
+    const field = this.reportedField
+    if (!field) return null
+    if (this.focusStale) return null
+    return field
   }
 
   inViewport(p: Point, stream: StreamSize) {
@@ -143,20 +188,52 @@ export class RemoteFocus {
     } catch (e) {
       return
     }
-    this.heardAt = this.now()
+    const previousClicks = this.live ? this.state?.mouseDowns : undefined
+    const previous = this.reportedField
+    // Where focus had settled before this report. A draft begun while focus
+    // was held off, with no report since, was typed there.
+    const settled = this.focusStale ? null : previous
+    this.heard()
     // the focused field's rect counts too, since a covered field is not in fields
     const fieldsJson = JSON.stringify([state.fields, state.focus && state.focus.rect])
     if (fieldsJson !== this.fieldsJson) {
       this.fieldsJson = fieldsJson
       this.fieldsAt = this.heardAt
     }
-    this.state = state
-    this.onState(state)
+    // Vue needs to see each new report, not to observe every field in it.
+    this.state = Object.freeze(state)
+    const current = this.reportedField
+    const changed = current ? !sameFocus(current, previous) : previous !== null
+    if (this.pressesAwaited > 0 && this.now() <= this.pressSettlesAt) {
+      // Without a live baseline (or on an older image), fall back to the field change.
+      const presses =
+        previousClicks !== undefined && state.mouseDowns !== undefined
+          ? Math.max(0, state.mouseDowns - previousClicks)
+          : Number(changed)
+      this.pressesAwaited = Math.max(0, this.pressesAwaited - presses)
+    } else if (changed) {
+      this.keySettlesAt = -Infinity
+    }
+    this.onState(state, current, settled)
+  }
+
+  private heard() {
+    this.heardAt = this.now()
+    if (this.expiry !== null) clearTimeout(this.expiry)
+    // A stream that stalls without an error is forgotten like one that errors.
+    this.expiry = setTimeout(() => this.forget(), STREAM_STALE_MS)
   }
 
   private forget() {
-    this.state = null
+    if (this.expiry !== null) clearTimeout(this.expiry)
+    this.expiry = null
+    this.pressesAwaited = 0
+    this.keySettlesAt = -Infinity
     this.fieldsJson = ''
+    if (this.state !== null) {
+      this.state = null
+      this.onState(null, null, null)
+    }
   }
 
   private toStream(rect: FieldRect, stream: StreamSize): FieldRect {
@@ -165,6 +242,11 @@ export class RemoteFocus {
     const sy = screen && screen.h ? stream.h / screen.h : 1
     return { x: rect.x * sx, y: rect.y * sy, w: rect.w * sx, h: rect.h * sy }
   }
+}
+
+// Rects move on scroll without changing the input destination.
+export function sameFocus(a: RemoteField, b: RemoteField | null) {
+  return !!b && a.targetId === b.targetId && a.seq === b.seq && a.type === b.type
 }
 
 function contains(rect: FieldRect, p: Point, slop: number) {

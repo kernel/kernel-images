@@ -167,6 +167,26 @@ describe('soft keyboard text', () => {
     expect(remote.keys).toEqual([XK_SHIFT_L, -XK_SHIFT_L, XK_CONTROL_L, 0xff09, -0xff09, -XK_CONTROL_L])
   })
 
+  test('keys held when access is lost do not count as held afterwards', () => {
+    const { input, remote } = setup()
+    const latches: boolean[] = []
+    input.onCtrlLatch = (latched) => latches.push(latched)
+    input.keyDown(XK_SHIFT_L)
+    input.latchCtrl(true)
+    input.keyDown(0x63)
+    remote.keys.length = 0
+    input.releaseHeld(false)
+    expect(remote.keys).toEqual([])
+    expect(latches).toEqual([true, false])
+
+    input.key(0x41)
+    expect(remote.keys).toEqual([XK_SHIFT_L, 0x41, -0x41, -XK_SHIFT_L])
+    remote.keys.length = 0
+    input.latchCtrl(true)
+    input.key(0xff09)
+    expect(remote.keys).toEqual([XK_CONTROL_L, 0xff09, -0xff09, -XK_CONTROL_L])
+  })
+
   test('an unlatched Ctrl sends nothing', () => {
     const { input, remote } = setup()
     input.latchCtrl(true)

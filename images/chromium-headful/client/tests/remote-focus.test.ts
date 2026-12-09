@@ -1,5 +1,14 @@
-import { describe, expect, test } from 'bun:test'
-import { FocusState, RemoteFocus, STREAM_STALE_MS, focusUrls } from '../src/utils/remote-focus'
+import { afterEach, describe, expect, test } from 'bun:test'
+import Vue from 'vue'
+import {
+  FOCUS_SETTLE_MS,
+  FocusState,
+  PRESS_SETTLE_MS,
+  RemoteFocus,
+  STREAM_STALE_MS,
+  focusUrls,
+  type RemoteField,
+} from '../src/utils/remote-focus'
 
 describe('focus urls', () => {
   test('sits next to the live view on the browser proxy, with its token', () => {
@@ -33,9 +42,14 @@ const state = (over: Partial<FocusState> = {}): FocusState => ({
 })
 const stream = { w: 780, h: 1688 }
 
+const active: RemoteFocus[] = []
+afterEach(() => {
+  while (active.length) active.pop()!.stop()
+})
+
 function setup() {
   let clock = 0
-  const states: FocusState[] = []
+  const states: (FocusState | null)[] = []
   const sources: any[] = []
   const focus = new RemoteFocus(
     'https://p/browser/kernel/live-view/focus?jwt=x',
@@ -56,6 +70,7 @@ function setup() {
     () => clock,
     (s) => states.push(s),
   )
+  active.push(focus)
   return {
     focus,
     states,
@@ -85,13 +100,130 @@ describe('remote focus', () => {
     expect(t.focus.live).toBe(false)
   })
 
-  test('an error forgets the state without reporting a blur', () => {
+  test('an error reports loss of the stream, not a remote blur', () => {
     const t = setup()
     t.focus.start()
     t.source().send(state({ focus: { type: 'email' } }))
     t.source().onerror({})
     expect(t.focus.live).toBe(false)
-    expect(t.states.map((s) => s.focus)).toEqual([{ type: 'email' }])
+    expect(t.states).toEqual([state({ focus: { type: 'email' } }), null])
+  })
+
+  // The live view keeps the stream in component data, for touch and desktop.
+  test('a component follows the stream without observing each reported field', () => {
+    const t = setup()
+    const vm = new Vue({
+      data: { focus: t.focus },
+      computed: {
+        live(): boolean {
+          return this.focus.live
+        },
+      },
+    })
+    t.focus.start()
+    expect(vm.live).toBe(false)
+    t.source().send(state())
+    expect(vm.live).toBe(true)
+    expect(t.focus.state!.fields[0]).not.toHaveProperty('__ob__')
+    t.source().onerror({})
+    expect(vm.live).toBe(false)
+  })
+
+  test('ignores stale focus after navigation until focus changes or settles', () => {
+    const t = setup()
+    const plain = { type: 'textarea', targetId: 'a', seq: 1 }
+    const next = { type: 'password', targetId: 'b', seq: 2 }
+    const report = (focus: RemoteField | null) => t.source().send(state({ focus }))
+    t.focus.start()
+    report(plain)
+    expect(t.focus.desktopField()).toEqual(plain)
+
+    t.focus.invalidateFocus()
+    report({ ...plain, rect: { x: 0, y: 20, w: 100, h: 30 } }) // queued geometry report for old field
+    expect(t.focus.desktopField()).toBeNull()
+
+    report(next) // focus changed: clears staleness immediately
+    expect(t.focus.desktopField()).toEqual(next)
+
+    t.focus.invalidateFocus()
+    expect(t.focus.desktopField()).toBeNull()
+    t.advance(FOCUS_SETTLE_MS + 1) // unchanged focus (e.g. Enter in a textarea) settles
+    expect(t.focus.desktopField()).toEqual(next)
+
+    t.focus.invalidateFocus()
+    report(null) // debounced blur clears staleness too
+    report(plain)
+    expect(t.focus.desktopField()).toEqual(plain)
+  })
+
+  test('waits for the report of a press past the navigation settle time', () => {
+    const t = setup()
+    const plain = { type: 'textarea', targetId: 'a', seq: 1 }
+    const report = (focus: RemoteField | null) => t.source().send(state({ focus }))
+    t.focus.start()
+    report(plain)
+
+    t.focus.pressSent()
+    t.advance(FOCUS_SETTLE_MS + 1)
+    t.focus.invalidateFocus() // a key after the press does not shorten the wait
+    t.advance(FOCUS_SETTLE_MS + 1)
+    expect(t.focus.desktopField()).toBeNull()
+    const pressed = { ...plain, seq: 2 }
+    report(pressed)
+    expect(t.focus.desktopField()).toEqual(pressed)
+
+    t.focus.pressSent()
+    t.advance(PRESS_SETTLE_MS + 1) // a press the page hid from the watcher
+    expect(t.focus.desktopField()).toEqual(pressed)
+  })
+
+  test('waits for one report per press', () => {
+    const t = setup()
+    const a = { type: 'textarea', targetId: 'a', seq: 1 }
+    const b = { type: 'text', targetId: 'b', seq: 1 }
+    const report = (focus: RemoteField | null) => t.source().send(state({ focus }))
+    t.focus.start()
+    report(a)
+
+    // two clicks, on one field and then another
+    t.focus.pressSent()
+    t.focus.pressSent()
+    report(b)
+    expect(t.focus.desktopField()).toBeNull()
+    report(a)
+    expect(t.focus.desktopField()).toEqual(a)
+
+    // a double click reports the same field twice, with a new count each time
+    t.focus.pressSent()
+    t.focus.pressSent()
+    report({ ...a, seq: 2 })
+    expect(t.focus.desktopField()).toBeNull()
+    report({ ...a, seq: 3 })
+    expect(t.focus.desktopField()).toEqual({ ...a, seq: 3 })
+
+    // a press whose report never came is not counted against the next one
+    t.focus.pressSent()
+    t.advance(PRESS_SETTLE_MS + 1)
+    t.focus.pressSent()
+    report(b)
+    expect(t.focus.desktopField()).toEqual(b)
+
+    // clicks before the stream's first report are all answered by it
+    t.focus.stop()
+    t.focus.pressSent()
+    t.focus.pressSent()
+    t.focus.start()
+    t.focus.pressSent()
+    report(a)
+    expect(t.focus.desktopField()).toEqual(a)
+
+    // a Tab right after a click: the click's report does not answer the key
+    t.focus.pressSent()
+    t.focus.invalidateFocus()
+    report(b)
+    expect(t.focus.desktopField()).toBeNull()
+    report(a)
+    expect(t.focus.desktopField()).toEqual(a)
   })
 
   test('finds the page and fields under a tap in stream pixels', () => {

@@ -110,8 +110,13 @@ func TestWatcherReportsFocusAndFields(t *testing.T) {
 
 	// a blur sent before a later tap on the same field is dropped
 	seen := state.Focus.Seq
+	require.EqualValues(t, 1, state.MouseDowns)
+	emailID := state.Focus.TargetID
+	require.NotEmpty(t, emailID)
 	page.click(t, ctx, 110, 65)
 	state = waitFor(t, states, "the tap's report", func(s State) bool { return s.Focus != nil && s.Focus.Seq > seen })
+	require.EqualValues(t, 2, state.MouseDowns)
+	require.Equal(t, emailID, state.Focus.TargetID, "a press is not a new element")
 	require.NoError(t, watcher.Blur(ctx, seen))
 	require.Equal(t, "email", page.eval(t, ctx, "document.activeElement.id"))
 	// the keyboard's Done blurs the field from the watcher's world
@@ -121,11 +126,14 @@ func TestWatcherReportsFocusAndFields(t *testing.T) {
 
 	page.click(t, ctx, 110, 235)
 	state = waitFor(t, states, "focus on the textarea", func(s State) bool { return s.Focus != nil && s.Focus.Type == "textarea" })
+	require.NotEmpty(t, state.Focus.TargetID)
+	require.NotEqual(t, emailID, state.Focus.TargetID)
 	require.Equal(t, "send", state.Focus.EnterKeyHint)
 	require.Equal(t, "sentences", *state.Focus.Autocapitalize)
 
 	page.click(t, ctx, 340, 220)
 	state = waitFor(t, states, "focus in the same-origin iframe", func(s State) bool { return s.Focus != nil && s.Focus.Type == "text" })
+	require.EqualValues(t, 4, state.MouseDowns, "counts presses across frames")
 	require.Equal(t, at(310, 210, 100, 20), *state.Focus.Rect)
 
 	page.click(t, ctx, 110, 335)
