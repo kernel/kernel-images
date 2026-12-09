@@ -62,9 +62,6 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	statsTracker := vmstats.NewTracker(2 * time.Second)
-	statsTracker.Start(ctx)
-
 	// ensure ffmpeg is available
 	mustFFmpeg()
 
@@ -136,6 +133,9 @@ func main() {
 	if err := sysmon.New(telemetrySession.Publish, slogger).Start(ctx); err != nil {
 		slogger.Error("sysmon: kmsg OOM monitor disabled", "err", err)
 	}
+
+	statsTracker := vmstats.NewTracker(2 * time.Second)
+	statsTracker.Start(ctx)
 
 	// Optional S2 storage sink. Constructed here but opened by the telemetry
 	// handler, with the first capture session that has storage on, so an
@@ -286,8 +286,16 @@ func main() {
 	// Internal endpoints - not part of OpenAPI spec.
 	r.Post("/internal/fork-identity", forkIdentityHandler(slogger, onForkIdentityApplied))
 	r.Get("/internal/fork-identity/config", forkIdentityConfigHandler(slogger))
-	r.Get("/internal/stats", statsHandler(statsTracker))
-	r.Post("/internal/stats/reset", resetStatsHandler(statsTracker))
+	r.Get("/internal/stats", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(statsTracker.Snapshot()); err != nil {
+			slogger.Error("vmstats encode failed", "err", err)
+		}
+	})
+	r.Post("/internal/stats/reset", func(w http.ResponseWriter, r *http.Request) {
+		statsTracker.Reset()
+		w.WriteHeader(http.StatusNoContent)
+	})
 
 	// endpoints to expose the spec
 	r.Get("/spec.yaml", func(w http.ResponseWriter, r *http.Request) {

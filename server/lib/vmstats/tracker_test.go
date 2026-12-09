@@ -1,101 +1,107 @@
 package vmstats
 
 import (
+	"context"
+	"encoding/json"
 	"sync"
 	"testing"
 	"time"
 )
 
-func int64Ptr(v int64) *int64 { return &v }
-
-func TestParseVMStatAvailable(t *testing.T) {
-	data := "Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free: 2.\nPages inactive: 3.\nPages speculative: 4.\nPages purgeable: 5.\nPages wired down: 100.\n"
-	got, ok := parseVMStatAvailable(data)
-	if !ok || got != int64(14*16384) {
-		t.Fatalf("parseVMStatAvailable() = (%d, %v), want (%d, true)", got, ok, 14*16384)
-	}
-
-	zeroData := "Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free: 0.\nPages inactive: 0.\n"
-	if got, ok := parseVMStatAvailable(zeroData); !ok || got != 0 {
-		t.Fatalf("zero pages = (%d, %v), want (0, true)", got, ok)
-	}
-
-	if _, ok := parseVMStatAvailable("garbage"); ok {
-		t.Fatalf("expected parse failure for malformed output")
-	}
-}
+func i64(v int64) *int64 { return &v }
 
 func TestTrackerPeaksAndReset(t *testing.T) {
-	var mu sync.Mutex
 	samples := []Snapshot{
-		{MemoryUsedBytes: 100, ChromiumMemoryRSSBytes: int64Ptr(40)},
-		{MemoryUsedBytes: 250, ChromiumMemoryRSSBytes: int64Ptr(70)},
-		{MemoryUsedBytes: 80, ChromiumMemoryRSSBytes: int64Ptr(20)},
-		{MemoryUsedBytes: 90, ChromiumMemoryRSSBytes: int64Ptr(30)},
+		{MemoryUsedBytes: 100, ChromiumMemoryRSSBytes: i64(40)},
+		{MemoryUsedBytes: 250, ChromiumMemoryRSSBytes: i64(70)},
+		{MemoryUsedBytes: 80}, // transient nil RSS keeps existing peak
+		{MemoryUsedBytes: 90, ChromiumMemoryRSSBytes: i64(30)},
 	}
-	index := 0
-	sampleFn := func() Snapshot {
+	var mu sync.Mutex
+	idx := 0
+	tr := newTracker(time.Hour, func() Snapshot {
 		mu.Lock()
 		defer mu.Unlock()
-		if index >= len(samples) {
-			return samples[len(samples)-1]
-		}
-		s := samples[index]
-		index++
+		s := samples[min(idx, len(samples)-1)]
+		idx++
 		return s
+	})
+
+	_ = tr.Snapshot()
+	if got := tr.Snapshot(); got.PeakMemoryUsedBytes != 250 || *got.PeakChromiumMemoryRSSBytes != 70 {
+		t.Fatalf("peaks = (%d, %v), want (250, 70)", got.PeakMemoryUsedBytes, got.PeakChromiumMemoryRSSBytes)
 	}
-	tracker := newTracker(time.Hour, sampleFn)
-	_ = tracker.Snapshot()
-	if got := tracker.Snapshot(); got.PeakMemoryUsedBytes != 250 || got.PeakChromiumMemoryRSSBytes == nil || *got.PeakChromiumMemoryRSSBytes != 70 {
-		t.Fatalf("higher sample peaks = (%d, %v), want (250, 70)", got.PeakMemoryUsedBytes, got.PeakChromiumMemoryRSSBytes)
+	if got := tr.Snapshot(); got.PeakMemoryUsedBytes != 250 || *got.PeakChromiumMemoryRSSBytes != 70 {
+		t.Fatalf("lower/nil sample changed peaks: %+v", got)
 	}
-	if got := tracker.Snapshot(); got.PeakMemoryUsedBytes != 250 || got.PeakChromiumMemoryRSSBytes == nil || *got.PeakChromiumMemoryRSSBytes != 70 {
-		t.Fatalf("lower sample reduced peaks: %+v", got)
-	}
-	tracker.Reset()
-	if got := tracker.Snapshot(); got.PeakMemoryUsedBytes != 90 || got.PeakChromiumMemoryRSSBytes == nil || *got.PeakChromiumMemoryRSSBytes != 30 {
-		t.Fatalf("peaks after reset = (%d, %v), want current baseline (90, 30)", got.PeakMemoryUsedBytes, got.PeakChromiumMemoryRSSBytes)
+	tr.Reset()
+	if got := tr.Snapshot(); got.PeakMemoryUsedBytes != 90 || *got.PeakChromiumMemoryRSSBytes != 30 {
+		t.Fatalf("post-reset peaks = (%d, %v), want (90, 30)", got.PeakMemoryUsedBytes, got.PeakChromiumMemoryRSSBytes)
 	}
 }
 
-func TestTrackerResetDoesNotBlockOnInFlightSample(t *testing.T) {
-	sampling := make(chan struct{})
-	release := make(chan struct{})
-	var mu sync.Mutex
-	call := 0
-	tracker := newTracker(time.Hour, func() Snapshot {
-		mu.Lock()
-		call++
-		n := call
-		mu.Unlock()
-		if n == 1 {
-			close(sampling)
-			<-release
-			return Snapshot{MemoryUsedBytes: 500, ChromiumMemoryRSSBytes: int64Ptr(200)}
-		}
-		return Snapshot{MemoryUsedBytes: 50, ChromiumMemoryRSSBytes: int64Ptr(10)}
+func TestTrackerResetNonBlockingAndAsyncRebaseline(t *testing.T) {
+	entered := make(chan struct{})
+	var once sync.Once
+	samples := make(chan Snapshot)
+	tr := newTracker(time.Hour, func() Snapshot {
+		once.Do(func() { close(entered) })
+		return <-samples
 	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 
-	done := make(chan Snapshot, 1)
-	go func() {
-		done <- tracker.Snapshot()
-	}()
-	<-sampling
+	waitPeak := func(want int64) {
+		t.Helper()
+		for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+			tr.mu.Lock()
+			got := tr.peakMemoryUsed
+			tr.mu.Unlock()
+			if got == want {
+				return
+			}
+		}
+		t.Fatalf("timed out waiting for peakMemoryUsed = %d", want)
+	}
 
+	// Start blocks in sample(); Reset must return immediately and discard the stale 500 sample.
+	tr.Start(ctx)
+	<-entered
 	resetDone := make(chan struct{})
-	go func() {
-		tracker.Reset()
-		close(resetDone)
-	}()
+	go func() { tr.Reset(); close(resetDone) }()
 	select {
 	case <-resetDone:
 	case <-time.After(time.Second):
 		t.Fatal("Reset blocked on in-flight sample")
 	}
 
-	close(release)
-	got := <-done
-	if got.PeakMemoryUsedBytes != 50 || got.PeakChromiumMemoryRSSBytes == nil || *got.PeakChromiumMemoryRSSBytes != 10 {
-		t.Fatalf("stale pre-reset sample leaked into peaks: %+v", got)
+	samples <- Snapshot{MemoryUsedBytes: 500} // stale pre-reset sample, discarded
+	samples <- Snapshot{MemoryUsedBytes: 120} // async baseline triggered by resetCh
+	waitPeak(120)
+
+	go func() { samples <- Snapshot{MemoryUsedBytes: 60} }()
+	if got := tr.Snapshot(); got.PeakMemoryUsedBytes != 120 {
+		t.Fatalf("PeakMemoryUsedBytes = %d, want 120", got.PeakMemoryUsedBytes)
+	}
+}
+
+func TestSnapshotJSONZeroVsNil(t *testing.T) {
+	data, err := json.Marshal(Snapshot{
+		MemoryTotalBytes:           1000,
+		ChromiumMemoryRSSBytes:     i64(0),
+		PeakChromiumMemoryRSSBytes: i64(0),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(data, &raw); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := raw["chromium_memory_rss_bytes"]; !ok {
+		t.Fatalf("expected zero chromium_memory_rss_bytes in %v", raw)
+	}
+	if _, ok := raw["cpu_seconds"]; ok {
+		t.Fatalf("expected nil cpu_seconds omitted in %v", raw)
 	}
 }
