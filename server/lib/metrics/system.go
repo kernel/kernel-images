@@ -37,14 +37,14 @@ func (c *SystemCollector) Collect(ctx context.Context, w *Writer) error {
 	}
 
 	if data, err := os.ReadFile(filepath.Join(c.procDir, "meminfo")); err == nil {
-		mem := procfs.ParseMeminfo(string(data))
-		if v, ok := mem["MemTotal"]; ok {
+		total, avail, hasTotal, hasAvail := procfs.ParseMeminfo(data)
+		if hasTotal {
 			w.Metric("kernel_vm_memory_total_bytes", "Total VM memory.", "gauge")
-			w.Sample("kernel_vm_memory_total_bytes", nil, float64(v))
+			w.Sample("kernel_vm_memory_total_bytes", nil, float64(total))
 		}
-		if v, ok := mem["MemAvailable"]; ok {
+		if hasAvail {
 			w.Metric("kernel_vm_memory_available_bytes", "Estimated memory available for new workloads.", "gauge")
-			w.Sample("kernel_vm_memory_available_bytes", nil, float64(v))
+			w.Sample("kernel_vm_memory_available_bytes", nil, float64(avail))
 		}
 	}
 

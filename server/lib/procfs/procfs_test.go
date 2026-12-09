@@ -22,9 +22,11 @@ func TestParseStatCPU(t *testing.T) {
 }
 
 func TestParseMeminfo(t *testing.T) {
-	mem := ParseMeminfo("MemTotal:        4014828 kB\nMemAvailable:    2534512 kB\nHugePages_Total:       0\n")
-	assert.Equal(t, int64(4014828)*1024, mem["MemTotal"])
-	assert.Equal(t, int64(2534512)*1024, mem["MemAvailable"])
+	total, avail, hasTotal, hasAvail := ParseMeminfo([]byte("MemTotal:        4014828 kB\nMemAvailable:    2534512 kB\nHugePages_Total:       0\n"))
+	assert.True(t, hasTotal)
+	assert.True(t, hasAvail)
+	assert.Equal(t, int64(4014828)*1024, total)
+	assert.Equal(t, int64(2534512)*1024, avail)
 }
 
 func TestParseNetDev(t *testing.T) {

@@ -10,8 +10,6 @@ import (
 	"github.com/kernel/kernel-images/server/lib/procfs"
 )
 
-// meminfoReadLimit covers /proc/meminfo in a single stack-buffered read without
-// heap allocation.
 const meminfoReadLimit = 2048
 
 func sampleMemory() Snapshot { return sampleLinuxMemory("/proc") }
@@ -29,7 +27,7 @@ func sampleLinuxMemory(root string) Snapshot {
 	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
 		return Snapshot{}
 	}
-	total, avail, hasAvail := procfs.ParseMeminfoTotalAndAvailable(buf[:n])
+	total, avail, _, hasAvail := procfs.ParseMeminfo(buf[:n])
 	s := Snapshot{MemoryTotalBytes: total}
 	if hasAvail {
 		s.MemoryAvailableBytes = avail
@@ -47,8 +45,7 @@ func sampleLinux(root string) Snapshot {
 	}
 	if b, err := os.ReadFile(filepath.Join(root, "net", "dev")); err == nil {
 		rx, tx := procfs.ParseNetDev(string(b))
-		s.NetworkRxBytes = &rx
-		s.NetworkTxBytes = &tx
+		s.NetworkRxBytes, s.NetworkTxBytes = &rx, &tx
 	}
 	if _, rss, err := procfs.ChromiumProcesses(root); err == nil {
 		s.ChromiumMemoryRSSBytes = &rss
