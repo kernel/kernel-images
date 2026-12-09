@@ -2,6 +2,7 @@ package scaletozero
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"sync"
@@ -498,4 +499,76 @@ func TestDebouncedControllerUnpinRetryableAfterEnableFailure(t *testing.T) {
 	mock.enableErr = nil
 	require.NoError(t, c.Unpin(t.Context()))
 	assert.Equal(t, 2, mock.enableCalls)
+}
+
+func TestDebouncedControllerShutdownReleasesHold(t *testing.T) {
+	t.Parallel()
+	mock := &mockScaleToZeroer{}
+	c := NewDebouncedController(mock)
+
+	require.NoError(t, c.Disable(t.Context()))
+	require.NoError(t, c.Disable(t.Context()))
+	require.NoError(t, c.Shutdown(t.Context()))
+	assert.Equal(t, 1, mock.disableCalls)
+	assert.Equal(t, 1, mock.enableCalls, "requests still in flight do not keep the hold past shutdown")
+
+	require.NoError(t, c.Shutdown(t.Context()))
+	assert.Equal(t, 1, mock.enableCalls, "shutdown releases once")
+}
+
+func TestDebouncedControllerShutdownReleasesPin(t *testing.T) {
+	t.Parallel()
+	mock := &mockScaleToZeroer{}
+	c := NewDebouncedController(mock)
+
+	require.NoError(t, c.Pin(t.Context()))
+	require.NoError(t, c.Shutdown(t.Context()))
+	assert.Equal(t, 1, mock.enableCalls)
+}
+
+func TestDebouncedControllerShutdownWithoutHoldWritesNothing(t *testing.T) {
+	t.Parallel()
+	mock := &mockScaleToZeroer{}
+	c := NewDebouncedController(mock)
+
+	require.NoError(t, c.Shutdown(t.Context()))
+	assert.Zero(t, mock.disableCalls)
+	assert.Zero(t, mock.enableCalls)
+}
+
+func TestDebouncedControllerIgnoresCallsAfterShutdown(t *testing.T) {
+	t.Parallel()
+	mock := &mockScaleToZeroer{}
+	c := NewDebouncedController(mock)
+	require.NoError(t, c.Shutdown(t.Context()))
+
+	require.NoError(t, c.Disable(t.Context()))
+	require.NoError(t, c.Pin(t.Context()))
+	require.NoError(t, c.Unpin(t.Context()))
+	require.NoError(t, c.Enable(t.Context()))
+	assert.Zero(t, mock.disableCalls, "a request that starts during shutdown takes no hold")
+	assert.Zero(t, mock.enableCalls)
+}
+
+func TestDebouncedControllerShutdownCancelsCooldown(t *testing.T) {
+	t.Parallel()
+	mock := &mockScaleToZeroer{}
+	c := NewDebouncedControllerWithCooldown(mock, 50*time.Millisecond)
+
+	require.NoError(t, c.Disable(t.Context()))
+	require.NoError(t, c.Enable(t.Context()))
+	require.NoError(t, c.Shutdown(t.Context()))
+	assert.Equal(t, 1, mock.enableCalls, "shutdown releases without waiting out the cooldown")
+
+	time.Sleep(150 * time.Millisecond)
+	assert.Equal(t, 1, mock.enableCalls, "the cancelled cooldown does not release again")
+}
+
+func TestDebouncedControllerShutdownReportsFailedRelease(t *testing.T) {
+	t.Parallel()
+	mock := &mockScaleToZeroer{enableErr: errors.New("write failed")}
+	c := NewDebouncedController(mock)
+
+	require.NoError(t, c.Disable(t.Context()))
+	require.Error(t, c.Shutdown(t.Context()))
 }
