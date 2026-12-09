@@ -155,6 +155,7 @@ type DebouncedController struct {
 	disabled      bool
 	activeCount   int
 	pinned        bool
+	closed        bool
 	reenableTimer *time.Timer
 }
 
@@ -174,6 +175,10 @@ func NewDebouncedControllerWithCooldown(ctrl Controller, cooldown time.Duration)
 func (c *DebouncedController) Disable(ctx context.Context) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+
+	if c.closed {
+		return nil
+	}
 
 	if c.reenableTimer != nil {
 		c.reenableTimer.Stop()
@@ -198,6 +203,10 @@ func (c *DebouncedController) Enable(ctx context.Context) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	if c.closed {
+		return nil
+	}
+
 	if c.activeCount > 0 {
 		c.activeCount--
 	}
@@ -211,6 +220,10 @@ func (c *DebouncedController) Enable(ctx context.Context) error {
 func (c *DebouncedController) Pin(ctx context.Context) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+
+	if c.closed {
+		return nil
+	}
 
 	if c.reenableTimer != nil {
 		c.reenableTimer.Stop()
@@ -238,6 +251,10 @@ func (c *DebouncedController) Pin(ctx context.Context) error {
 func (c *DebouncedController) Unpin(ctx context.Context) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+
+	if c.closed {
+		return nil
+	}
 
 	if !c.pinned {
 		return nil
@@ -275,7 +292,7 @@ func (c *DebouncedController) maybeReenableLocked(ctx context.Context) error {
 		c.mu.Lock()
 		defer c.mu.Unlock()
 
-		if c.activeCount > 0 || c.pinned || !c.disabled {
+		if c.closed || c.activeCount > 0 || c.pinned || !c.disabled {
 			return
 		}
 
@@ -284,5 +301,31 @@ func (c *DebouncedController) maybeReenableLocked(ctx context.Context) error {
 		}
 	})
 
+	return nil
+}
+
+// Shutdown releases scale-to-zero if this process still holds it disabled, for
+// any reason, and turns every later call into a no-op. A hold left behind by a
+// process that exits would otherwise outlive it, since the process that
+// replaces it starts out holding nothing.
+func (c *DebouncedController) Shutdown(ctx context.Context) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.closed {
+		return nil
+	}
+	c.closed = true
+	if c.reenableTimer != nil {
+		c.reenableTimer.Stop()
+		c.reenableTimer = nil
+	}
+	if !c.disabled {
+		return nil
+	}
+	if err := c.ctrl.Enable(ctx); err != nil {
+		return err
+	}
+	c.disabled = false
 	return nil
 }

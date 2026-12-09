@@ -486,6 +486,15 @@ func main() {
 		slogger.Error("server failed to shutdown", "err", err)
 	}
 
+	// Release scale-to-zero once the servers have drained, so a hold this
+	// process still has (a pin, a timed hold, a request cut off by the
+	// timeout) does not outlive it.
+	stzCtx, stzCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer stzCancel()
+	if err := stz.Shutdown(stzCtx); err != nil {
+		slogger.Error("failed to release scale-to-zero on shutdown", "err", err)
+	}
+
 	// S2 storage shuts down after the servers above, since they might produce
 	// events we want to capture into the stream; we must let them finish before
 	// closing the writer. A no-op when no session ever opened it.
