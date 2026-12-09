@@ -13,6 +13,10 @@ import (
 // https://unikraft.cloud/docs/api/v1/instances/#scaletozero_app
 const unikraftScaleToZeroFile = "/uk/libukp/scale_to_zero_disable"
 
+// Hypeman guest hold file. It is append-only: Hypeman keeps the VM out of
+// auto-standby while the "+" bytes appended to it outnumber the "-" bytes.
+const hypemanHoldFile = "/opt/hypeman/stz/hold"
+
 type Controller interface {
 	// Disable turns scale-to-zero off.
 	Disable(ctx context.Context) error
@@ -38,12 +42,17 @@ type PinnedController interface {
 	Unpin(ctx context.Context) error
 }
 
+// unikraftCloudController writes "+" on Disable and "-" on Enable to the
+// Unikraft control file, which keeps only the latest byte. Without it, it
+// appends them to Hypeman's hold file instead. With neither, it does nothing.
 type unikraftCloudController struct {
-	path string
+	path     string
+	holdPath string
+	openFile func(name string, flag int, perm os.FileMode) (*os.File, error)
 }
 
 func NewUnikraftCloudController() Controller {
-	return &unikraftCloudController{path: unikraftScaleToZeroFile}
+	return &unikraftCloudController{path: unikraftScaleToZeroFile, holdPath: hypemanHoldFile}
 }
 
 func (c *unikraftCloudController) Disable(ctx context.Context) error {
@@ -55,27 +64,46 @@ func (c *unikraftCloudController) Enable(ctx context.Context) error {
 }
 
 func (c *unikraftCloudController) write(ctx context.Context, char string) error {
-	if _, err := os.Stat(c.path); err != nil {
-		if os.IsNotExist(err) {
-			logger.FromContext(ctx).Info("scale-to-zero control file not found, skipping write", "path", c.path, "value", char)
-			return nil
-		}
-		logger.FromContext(ctx).Error("failed to stat scale-to-zero control file", "path", c.path, "err", err)
+	log := logger.FromContext(ctx)
+	path, flag := c.path, os.O_WRONLY|os.O_TRUNC
+	found, err := fileExists(path)
+	if err == nil && !found {
+		path, flag = c.holdPath, os.O_WRONLY|os.O_APPEND
+		found, err = fileExists(path)
+	}
+	if err != nil {
+		log.Error("failed to stat scale-to-zero control file", "path", path, "err", err)
 		return err
 	}
+	if !found {
+		log.Info("scale-to-zero control file not found, skipping write", "value", char)
+		return nil
+	}
 
-	f, err := os.OpenFile(c.path, os.O_WRONLY|os.O_TRUNC, 0)
+	open := c.openFile
+	if open == nil {
+		open = os.OpenFile
+	}
+	f, err := open(path, flag, 0)
 	if err != nil {
-		logger.FromContext(ctx).Error("failed to open scale-to-zero control file", "path", c.path, "err", err)
+		log.Error("failed to open scale-to-zero control file", "path", path, "err", err)
 		return err
 	}
 	defer f.Close()
 	if _, err := f.Write([]byte(char)); err != nil {
-		logger.FromContext(ctx).Error("failed to write scale-to-zero control file", "path", c.path, "err", err)
+		log.Error("failed to write scale-to-zero control file", "path", path, "err", err)
 		return err
 	}
-	logger.FromContext(ctx).Info("scale-to-zero control file written", "path", c.path, "value", char)
+	log.Info("scale-to-zero control file written", "path", path, "value", char)
 	return nil
+}
+
+func fileExists(path string) (bool, error) {
+	_, err := os.Stat(path)
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 type NoopController struct{}
