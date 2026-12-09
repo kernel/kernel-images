@@ -51,7 +51,7 @@ func TestRejectedInjectionDoesNotReconnectChrome(t *testing.T) {
 		require.NoError(t, m.SetTelemetry(true))
 		require.Eventually(t, func() bool { return rejections.Load() > prior && !m.telemetryChanging.Load() }, time.Second, time.Millisecond)
 		m.captureWg.Wait()
-		injected := driver.evalBool(ctx, session, `window.__kernelEventInjected === true`)
+		injected := driver.interactionInjected(ctx, session)
 		t.Logf("injected after rejected registration: %t", injected)
 		m.lifeMu.Lock()
 		original := m.conn
@@ -96,6 +96,6 @@ func TestRejectedInjectionDoesNotReconnectChrome(t *testing.T) {
 		require.Eventually(t, func() bool {
 			return driver.evalBool(ctx, session, fmt.Sprintf(`location.pathname === '/next-%d' && document.readyState === 'complete'`, cycle))
 		}, time.Second, time.Millisecond)
-		require.False(t, driver.evalBool(ctx, session, `window.__kernelEventInjected === true`))
+		require.False(t, driver.interactionInjected(ctx, session))
 	}
 }

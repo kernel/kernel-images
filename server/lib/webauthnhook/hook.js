@@ -4,58 +4,80 @@
 // does not answer with a credential or an error goes to the browser's own
 // implementation.
 //
-// Protocol: the page calls BINDING with {id, op, mediation?, publicKey} and
-// resends the same id every RESEND_MS until it has a final answer, and with
-// {id, op: "abort"} when the caller aborts. kernel-images replies through
-// REPLY with {id, ack: true} for every send it receives and {id, result, ...}
-// once answered. Silence for SILENCE_MS (no connection, or kernel-images
-// restarted) or a missing binding for MISSING_MS falls back to the browser.
-// {suspend: true} sends every request to the browser until the script runs
-// in the document again.
-(function () {
-  const BINDING = '__kernelPasskey';
-  const REPLY = '__kernelPasskeyReply';
+// Protocol: the script captures and deletes the per-connection CDP binding from
+// globalThis before page scripts run, hands its reply callback to kernel-images
+// once via a temporary non-enumerable property that kernel-images deletes into
+// a RemoteObject handle, and rebinds through a non-enumerable property on
+// CredentialsContainer.prototype.get across reconnects. The page sends
+// {id, op, mediation?, publicKey} every RESEND_MS until it has a final answer,
+// and {id, op: "abort"} when the caller aborts. kernel-images replies with
+// {id, ack: true} for every send it receives and {id, result, ...} once
+// answered. Silence for SILENCE_MS (no connection, or kernel-images restarted)
+// or a missing binding for MISSING_MS falls back to the browser. {suspend: true}
+// sends every request to the browser until the script runs in the document again.
+(function (BINDING, HANDOFF, REBIND) {
   const RESEND_MS = 1000;
   const SILENCE_MS = 10000;
   const MISSING_MS = 3000;
 
-  if (Object.prototype.hasOwnProperty.call(globalThis, REPLY)) {
-    globalThis[REPLY]({ resume: true });
-    return;
-  }
+  const bound = typeof globalThis[BINDING] === 'function' ? globalThis[BINDING] : null;
+  delete globalThis[BINDING];
+
   if (typeof CredentialsContainer !== 'function' || typeof PublicKeyCredential !== 'function') return;
 
   const container = CredentialsContainer.prototype;
+  const stringify = JSON.stringify;
+
+  if (typeof container.get === 'function' && Object.prototype.hasOwnProperty.call(container.get, REBIND)) {
+    container.get[REBIND](bound, HANDOFF);
+    return;
+  }
+
   const nativeGet = container.get;
   const nativeCreate = container.create;
   const nativeCapabilities = PublicKeyCredential.getClientCapabilities;
   const setTimer = globalThis.setTimeout.bind(globalThis);
   const clearTimer = globalThis.clearTimeout.bind(globalThis);
   const now = Date.now.bind(Date);
-  const stringify = JSON.stringify;
   const pending = new Map();
+  let send = bound;
   let suspended = false;
+  let lastHandoff = null;
 
-  Object.defineProperty(globalThis, REPLY, {
-    value: function (message) {
-      if (message && message.suspend) {
-        suspended = true;
-        for (const request of [...pending.values()]) request.finish(null);
-        return;
+  function reply(message) {
+    if (message && message.suspend) {
+      suspended = true;
+      for (const request of [...pending.values()]) request.finish(null);
+      return;
+    }
+    if (message && message.resume) {
+      suspended = false;
+      return;
+    }
+    const request = message && pending.get(message.id);
+    if (!request) return;
+    if (message.ack) {
+      request.heard = now();
+      return;
+    }
+    request.finish(message);
+  }
+
+  function publishReply(handoffKey) {
+    if (lastHandoff) delete globalThis[lastHandoff];
+    lastHandoff = handoffKey;
+    Object.defineProperty(globalThis, handoffKey, {
+      value: reply,
+      configurable: true,
+    });
+    if (typeof send === 'function') {
+      try {
+        send(stringify({ op: 'ready' }));
+      } catch {
+        // The server will still pick up the reply handle on the first call.
       }
-      if (message && message.resume) {
-        suspended = false;
-        return;
-      }
-      const request = message && pending.get(message.id);
-      if (!request) return;
-      if (message.ack) {
-        request.heard = now();
-        return;
-      }
-      request.finish(message);
-    },
-  });
+    }
+  }
 
   function isBuffer(value) {
     return value instanceof ArrayBuffer || ArrayBuffer.isView(value);
@@ -142,8 +164,9 @@
   }
 
   function callBinding(payload) {
+    if (typeof send !== 'function') return false;
     try {
-      globalThis[BINDING](payload);
+      send(payload);
       return true;
     } catch {
       return false;
@@ -205,10 +228,18 @@
     return options !== null && typeof options === 'object' && options.publicKey !== undefined;
   }
 
-  container.get = function get(options) {
+  function get(options) {
     if (!handles(options)) return nativeGet.apply(this, arguments);
     return intercept('get', nativeGet, this, options);
-  };
+  }
+  Object.defineProperty(get, REBIND, {
+    value: function (nextSend, nextHandoff) {
+      send = nextSend;
+      suspended = false;
+      publishReply(nextHandoff);
+    },
+  });
+  container.get = get;
   container.create = function create(options) {
     if (!handles(options)) return nativeCreate.apply(this, arguments);
     return intercept('create', nativeCreate, this, options);
@@ -236,4 +267,6 @@
       });
     };
   }
-})();
+
+  publishReply(HANDOFF);
+})

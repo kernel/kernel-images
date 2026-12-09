@@ -4,12 +4,10 @@
   if (window.__kernelEventOwner === send) return;
   if (window.__kernelEventCleanup) window.__kernelEventCleanup();
   window.__kernelEventOwner = send;
-  window.__kernelEventInjected = true;
   var controller = new AbortController();
   window.__kernelEventCleanup = function() {
     controller.abort();
     if (scrollTimer) clearTimeout(scrollTimer);
-    delete window.__kernelEventInjected;
     delete window.__kernelEventOwner;
     delete window.__kernelEventCleanup;
   };

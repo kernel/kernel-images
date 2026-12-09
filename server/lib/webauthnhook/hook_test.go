@@ -71,17 +71,19 @@ func (f *fakeSession) Send(_ context.Context, method string, params any) (json.R
 		}
 		return json.Marshal(map[string]any{"states": states})
 	case "Runtime.evaluate":
-		expression := decoded["expression"].(string)
-		argument := strings.TrimSuffix(strings.TrimPrefix(expression, replyFunction+"("), ")")
-		var reply map[string]any
-		if err := json.Unmarshal([]byte(argument), &reply); err != nil {
-			return nil, err
-		}
+		contextID := decoded["uniqueContextId"].(string)
+		return json.Marshal(map[string]any{
+			"result": map[string]any{"type": "function", "objectId": "reply-" + contextID},
+		})
+	case "Runtime.callFunctionOn":
+		contextID := strings.TrimPrefix(decoded["objectId"].(string), "reply-")
+		args := decoded["arguments"].([]any)
+		reply := args[0].(map[string]any)["value"].(map[string]any)
 		if reply["suspend"] == true {
-			f.suspended = append(f.suspended, decoded["uniqueContextId"].(string))
+			f.suspended = append(f.suspended, contextID)
 			break
 		}
-		reply["context"] = decoded["uniqueContextId"]
+		reply["context"] = contextID
 		f.replies = append(f.replies, reply)
 	}
 	return json.RawMessage(`{}`), nil
@@ -291,7 +293,7 @@ func (h *harness) context(sessionID string, id int, origin, frameID string) {
 
 func (h *harness) call(sessionID string, contextID int, payload map[string]any) {
 	data, _ := json.Marshal(payload)
-	params, _ := json.Marshal(map[string]any{"name": bindingName, "payload": string(data), "executionContextId": contextID})
+	params, _ := json.Marshal(map[string]any{"name": h.conn.bindingName, "payload": string(data), "executionContextId": contextID})
 	h.conn.protocolEvent(sessionID, "Runtime.bindingCalled", params)
 }
 
@@ -311,15 +313,17 @@ func TestSetInstallsAndSuspends(t *testing.T) {
 	require.NoError(t, h.hook.Set(context.Background(), true))
 	page = h.attach(t, "page", "page", "")
 	require.Equal(t, []string{"Runtime.enable", "Page.enable", "Runtime.addBinding", "Page.addScriptToEvaluateOnNewDocument"}, page.methods())
-	require.Equal(t, bindingName, page.commands[2].params["name"])
+	require.Equal(t, h.conn.bindingName, page.commands[2].params["name"])
+	require.NotContains(t, h.conn.bindingName, "__kernel")
 	require.Equal(t, true, page.commands[3].params["runImmediately"])
-	require.Equal(t, hookSource, page.commands[3].params["source"])
+	require.Equal(t, h.conn.hookSource, page.commands[3].params["source"])
+	require.NotContains(t, h.conn.hookSource, "__kernelPasskey")
 
 	h.context("page", 1, "https://example.com", "page")
 	h.context("page", 2, "https://example.com", "child")
 	require.NoError(t, h.hook.Set(context.Background(), false))
 	require.ElementsMatch(t, []string{"page-https://example.com", "page-https://example.com"}, page.suspended)
-	require.Equal(t, []string{"Runtime.evaluate", "Runtime.evaluate"}, page.methods()[4:], "the closed connection removes the binding and script")
+	require.ElementsMatch(t, []string{"Runtime.evaluate", "Runtime.evaluate", "Runtime.callFunctionOn", "Runtime.callFunctionOn"}, page.methods()[4:], "the closed connection removes the binding and script")
 }
 
 func TestSetStartsAndStopsConnectionLoop(t *testing.T) {

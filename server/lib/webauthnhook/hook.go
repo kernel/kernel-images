@@ -13,17 +13,15 @@ package webauthnhook
 
 import (
 	"context"
+	"crypto/rand"
 	_ "embed"
+	"encoding/hex"
 	"errors"
+	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"sync/atomic"
-)
-
-// bindingName must match BINDING and replyFunction must match REPLY in hook.js.
-const (
-	bindingName   = "__kernelPasskey"
-	replyFunction = "__kernelPasskeyReply"
 )
 
 var (
@@ -36,7 +34,19 @@ var (
 )
 
 //go:embed hook.js
-var hookSource string
+var hookSourceTemplate string
+
+func randomIdent() string {
+	var buf [12]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		panic(err)
+	}
+	return "_" + hex.EncodeToString(buf[:])
+}
+
+func renderHookSource(binding, handoff, rebind string) string {
+	return fmt.Sprintf("%s(%q, %q, %q);", strings.TrimSpace(hookSourceTemplate), binding, handoff, rebind)
+}
 
 type Config struct {
 	// StatePath keeps the enabled flag across restarts of this process.
@@ -53,11 +63,12 @@ type Upstream interface {
 }
 
 type Hook struct {
-	cfg       Config
-	upstream  Upstream
-	log       *slog.Logger
-	lifecycle context.Context
-	enabled   atomic.Bool
+	cfg        Config
+	upstream   Upstream
+	log        *slog.Logger
+	lifecycle  context.Context
+	rebindName string
+	enabled    atomic.Bool
 
 	setMu   sync.Mutex         // serializes Stop and Set
 	stopRun context.CancelFunc // setMu; non-nil while the connection loop runs
@@ -71,8 +82,13 @@ type Hook struct {
 // Chromium if it is on. Connections live until ctx ends, Stop, or the hook is
 // turned off.
 func New(ctx context.Context, cfg Config, upstream Upstream) *Hook {
-	h := &Hook{cfg: cfg, upstream: upstream, log: cfg.Logger, lifecycle: ctx}
-	if loadEnabled(cfg.StatePath, cfg.Logger) {
+	state := loadState(cfg.StatePath, cfg.Logger)
+	rebind := state.Rebind
+	if rebind == "" {
+		rebind = randomIdent()
+	}
+	h := &Hook{cfg: cfg, upstream: upstream, log: cfg.Logger, lifecycle: ctx, rebindName: rebind}
+	if state.Enabled {
 		h.enabled.Store(true)
 		h.startLocked()
 	}
@@ -98,7 +114,7 @@ func (h *Hook) Set(ctx context.Context, enabled bool) error {
 	if enabled && !h.cfg.Signer.Configured() {
 		return ErrNotConfigured
 	}
-	if err := saveEnabled(h.cfg.StatePath, enabled); err != nil {
+	if err := saveState(h.cfg.StatePath, persisted{Enabled: enabled, Rebind: h.rebindName}); err != nil {
 		return err
 	}
 	h.enabled.Store(enabled)

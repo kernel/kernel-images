@@ -3,6 +3,7 @@ package webauthnhook
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/url"
 	"strings"
 	"time"
@@ -53,7 +54,23 @@ type pageMessage struct {
 
 func (c *connection) handleCall(sessionID string, contextID int, payload string) {
 	var pc pageCall
-	if json.Unmarshal([]byte(payload), &pc) != nil || pc.ID == "" || len(pc.ID) > maxRequestIDLen ||
+	if json.Unmarshal([]byte(payload), &pc) != nil {
+		return
+	}
+	if pc.Op == "ready" {
+		c.mu.Lock()
+		s := c.sessions[sessionID]
+		var ec *executionContext
+		if s != nil {
+			ec = s.contexts[contextID]
+		}
+		c.mu.Unlock()
+		if s != nil && ec != nil {
+			go c.pickupReply(s, ec)
+		}
+		return
+	}
+	if pc.ID == "" || len(pc.ID) > maxRequestIDLen ||
 		(pc.Op != "get" && pc.Op != "create" && pc.Op != "abort") {
 		return
 	}
@@ -101,7 +118,7 @@ func (c *connection) handleCall(sessionID string, contextID int, payload string)
 
 // dispatch acknowledges a new request, asks the signer when the request is
 // eligible, and delivers the answer unless the request was dropped meanwhile.
-func (c *connection) dispatch(ctx context.Context, s *session, ec executionContext, pc pageCall, pending *call) {
+func (c *connection) dispatch(ctx context.Context, s *session, ec *executionContext, pc pageCall, pending *call) {
 	defer pending.cancel()
 	c.deliver(s, ec, pageMessage{ID: pc.ID, Ack: true})
 	topOrigin := c.topOrigin(ctx, s.id)
@@ -153,12 +170,19 @@ func (c *connection) lookupTopOrigin(sessionID string) (string, bool) {
 		return "", false
 	}
 	id, ok := page.frameContexts[mainFrameID]
-	return page.contexts[id].origin, ok
+	if !ok {
+		return "", false
+	}
+	ec := page.contexts[id]
+	if ec == nil {
+		return "", false
+	}
+	return ec.origin, true
 }
 
 // eligible builds the signer request when the hook is on, both origins are
 // ones WebAuthn serves, and the document's permissions policy allows the call.
-func (c *connection) eligible(s *session, ec executionContext, pc pageCall, topOrigin string) (Request, bool) {
+func (c *connection) eligible(s *session, ec *executionContext, pc pageCall, topOrigin string) (Request, bool) {
 	origin, secure := secureOrigin(ec.origin)
 	top, topSecure := secureOrigin(topOrigin)
 	if !c.hook.enabled.Load() || !secure || !topSecure || !c.permitted(s, ec.frameID, pc.Op) {
@@ -235,16 +259,83 @@ func secureOrigin(origin string) (string, bool) {
 	return "", false
 }
 
-// deliver calls REPLY in one execution context. Documents without the hook
-// throw, which is harmless.
-func (c *connection) deliver(s *session, ec executionContext, msg pageMessage) {
-	data, _ := json.Marshal(msg)
+func (c *connection) pickupReply(s *session, ec *executionContext) {
 	ctx, cancel := context.WithTimeout(context.Background(), deliverTimeout)
 	defer cancel()
-	if _, err := s.cdp.Send(ctx, "Runtime.evaluate", map[string]any{
-		"expression":      replyFunction + "(" + string(data) + ")",
-		"uniqueContextId": ec.uniqueID,
-		"silent":          true,
+	c.ensureReplyHandle(ctx, s, ec)
+}
+
+// ensureReplyHandle returns the RemoteObject ID for hook.js's reply callback
+// in ec, picking it up from the temporary globalThis handoff property and
+// deleting that property on first use. Concurrent callers for the same context
+// share one pickup so the property is never deleted out from under a peer.
+func (c *connection) ensureReplyHandle(ctx context.Context, s *session, ec *executionContext) string {
+	for {
+		c.mu.Lock()
+		if ec.replyObjectID != "" {
+			id := ec.replyObjectID
+			c.mu.Unlock()
+			return id
+		}
+		if ec.pickingUp != nil {
+			wait := ec.pickingUp
+			c.mu.Unlock()
+			select {
+			case <-wait:
+				continue
+			case <-ctx.Done():
+				return ""
+			}
+		}
+		done := make(chan struct{})
+		ec.pickingUp = done
+		c.mu.Unlock()
+
+		expr := fmt.Sprintf("(() => { const f = globalThis[%q]; delete globalThis[%q]; return f; })()", c.handoffName, c.handoffName)
+		raw, err := s.cdp.Send(ctx, "Runtime.evaluate", map[string]any{
+			"expression":      expr,
+			"uniqueContextId": ec.uniqueID,
+			"silent":          true,
+		})
+		var objectID string
+		if err == nil {
+			var resp struct {
+				Result struct {
+					Type     string `json:"type"`
+					ObjectID string `json:"objectId"`
+				} `json:"result"`
+			}
+			if json.Unmarshal(raw, &resp) == nil && resp.Result.Type == "function" {
+				objectID = resp.Result.ObjectID
+			}
+		}
+
+		c.mu.Lock()
+		if objectID != "" {
+			ec.replyObjectID = objectID
+		}
+		ec.pickingUp = nil
+		close(done)
+		c.mu.Unlock()
+		return objectID
+	}
+}
+
+// deliver calls hook.js's reply callback in one execution context via its
+// RemoteObject handle. Documents without the hook return no handle, which is
+// harmless.
+func (c *connection) deliver(s *session, ec *executionContext, msg pageMessage) {
+	ctx, cancel := context.WithTimeout(context.Background(), deliverTimeout)
+	defer cancel()
+	objectID := c.ensureReplyHandle(ctx, s, ec)
+	if objectID == "" {
+		return
+	}
+	if _, err := s.cdp.Send(ctx, "Runtime.callFunctionOn", map[string]any{
+		"objectId":            objectID,
+		"functionDeclaration": "function(message) { this(message); }",
+		"arguments":           []map[string]any{{"value": msg}},
+		"silent":              true,
 	}); err != nil {
 		c.hook.log.Debug("webauthn: failed to deliver reply", "session", s.id, "err", err)
 	}

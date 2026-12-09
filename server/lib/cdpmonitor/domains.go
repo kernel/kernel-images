@@ -9,9 +9,12 @@ import (
 	"github.com/kernel/kernel-images/server/lib/cdpclient"
 )
 
-// bindingName is the JS function exposed via Runtime.addBinding.
-// Page JS calls this to fire Runtime.bindingCalled CDP events.
-const bindingName = "__kernelEvent"
+// bindingName is the JS function exposed via Runtime.addBinding inside
+// interactionWorldName so page scripts in the main world cannot observe it.
+const (
+	bindingName          = "__kernelEvent"
+	interactionWorldName = "kernel-telemetry"
+)
 
 // isPageLikeTarget reports whether the target type supports page-level CDP
 // domains (Page.*, PerformanceTimeline.*, Page.addScriptToEvaluateOnNewDocument).
@@ -43,7 +46,8 @@ func (m *Monitor) enableDomains(ctx context.Context, sessionID string, targetTyp
 	}
 
 	if _, err := m.send(ctx, "Runtime.addBinding", map[string]any{
-		"name": bindingName,
+		"name":                 bindingName,
+		"executionContextName": interactionWorldName,
 	}, sessionID); err != nil && ctx.Err() == nil {
 		m.log.Warn("cdpmonitor: failed to register JS binding", "session", sessionID, "err", err)
 	}
@@ -82,7 +86,9 @@ func (m *Monitor) injectScript(ctx context.Context, sessionID string) error {
 	}
 	m.sessionsMu.Unlock()
 	raw, err := m.send(ctx, "Page.addScriptToEvaluateOnNewDocument", map[string]any{
-		"source": injectedJS,
+		"source":         injectedJS,
+		"worldName":      interactionWorldName,
+		"runImmediately": true,
 	}, sessionID)
 	var rejection *cdpclient.Error
 	rejected := errors.As(err, &rejection)
@@ -115,13 +121,6 @@ func (m *Monitor) injectScript(ctx context.Context, sessionID string) error {
 		m.optionalSessions[sessionID] = result.Identifier
 	}
 	m.sessionsMu.Unlock()
-	// Some documents have no evaluable main-world context (e.g. chrome:// pages);
-	// the registration above still applies to the next load. Surface anything else.
-	if _, evalErr := m.send(ctx, "Runtime.evaluate", map[string]any{
-		"expression": injectedJS,
-	}, sessionID); evalErr != nil && ctx.Err() == nil {
-		m.log.Warn("cdpmonitor: failed to inject interaction script into current document", "session", sessionID, "err", evalErr)
-	}
 	return nil
 }
 

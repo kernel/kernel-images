@@ -38,10 +38,12 @@ func (m *Monitor) cleanupAttachedTarget(ctx context.Context, sessionID string, i
 }
 
 func (m *Monitor) cleanupInteraction(ctx context.Context, sessionID string) error {
-	// runImmediately covers every existing frame's main world, including
+	// runImmediately covers every existing frame's isolated world, including
 	// cross-origin frames in the same renderer, without enabling Runtime/Page.
 	raw, err := m.send(ctx, "Page.addScriptToEvaluateOnNewDocument", map[string]any{
-		"source": cleanupInteractionJS, "runImmediately": true,
+		"source":         cleanupInteractionJS,
+		"worldName":      interactionWorldName,
+		"runImmediately": true,
 	}, sessionID)
 	if err != nil {
 		return err

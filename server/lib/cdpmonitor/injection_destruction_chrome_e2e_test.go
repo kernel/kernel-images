@@ -41,7 +41,7 @@ func TestLateInjectionAfterTargetDestructionChrome(t *testing.T) {
 			defer m.Stop()
 			defer release()
 			require.Eventually(t, func() bool {
-				return m.NetworkSnapshot().Up && driver.evalBool(ctx, session, `window.__kernelEventInjected === true`)
+				return m.NetworkSnapshot().Up && driver.interactionInjected(ctx, session)
 			}, 5*time.Second, time.Millisecond)
 			m.captureWg.Wait()
 			completed := m.NetworkSnapshot().Completed

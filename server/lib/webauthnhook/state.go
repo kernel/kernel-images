@@ -20,15 +20,16 @@ import (
 const DefaultStatePath = "/run/kernel/webauthn-hook.json"
 
 type persisted struct {
-	Enabled bool `json:"enabled"`
+	Enabled bool   `json:"enabled"`
+	Rebind  string `json:"rebind,omitempty"`
 }
 
-// loadEnabled reads the flag a previous run left. Anything unreadable leaves
+// loadState reads the state a previous run left. Anything unreadable leaves
 // the hook off, which is the browser's own behavior.
-func loadEnabled(path string, log *slog.Logger) bool {
+func loadState(path string, log *slog.Logger) persisted {
 	data, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
-		return false
+		return persisted{}
 	}
 	var p persisted
 	if err == nil {
@@ -36,13 +37,13 @@ func loadEnabled(path string, log *slog.Logger) bool {
 	}
 	if err != nil {
 		log.Error("webauthn: could not read the hook state; leaving the hook off", "path", path, "err", err)
-		return false
+		return persisted{}
 	}
-	return p.Enabled
+	return p
 }
 
-func saveEnabled(path string, enabled bool) error {
-	if err := statefile.WriteJSON(path, persisted{Enabled: enabled}); err != nil {
+func saveState(path string, p persisted) error {
+	if err := statefile.WriteJSON(path, p); err != nil {
 		return fmt.Errorf("persist webauthn hook state: %w", err)
 	}
 	return nil

@@ -57,7 +57,7 @@ func TestMetricsOnlyDomainsAndTelemetryTransitions(t *testing.T) {
 	require.Eventually(t, func() bool {
 		mu.Lock()
 		defer mu.Unlock()
-		return slices.Contains(methods, "Runtime.evaluate")
+		return slices.Contains(methods, "Page.addScriptToEvaluateOnNewDocument")
 	}, time.Second, time.Millisecond)
 	require.NoError(t, m.SetTelemetry(false))
 	waitForTelemetryReconcile(t, m, false)

@@ -64,10 +64,18 @@ func TestInteractionCaptureOnAlreadyLoadedPage(t *testing.T) {
 	require.NoError(t, m.Start(ctx))
 	defer m.Stop()
 
-	// Wait for interaction.js to be injected into the already-loaded document.
+	// Wait for interaction.js to be injected into the already-loaded document's
+	// isolated world, and verify the main world exposes none of its globals.
 	require.Eventually(t, func() bool {
-		return cdp.evalBool(ctx, sessionID, "window.__kernelEventInjected === true")
+		return cdp.interactionInjected(ctx, sessionID)
 	}, 15*time.Second, 100*time.Millisecond, "interaction.js was not injected into the already-loaded document")
+	require.True(t, cdp.evalBool(ctx, sessionID, `
+		window.__kernelEvent === undefined &&
+		window.__kernelEventInjected === undefined &&
+		window.__kernelEventOwner === undefined &&
+		window.__kernelEventCleanup === undefined &&
+		Object.getOwnPropertyNames(window).every(k => !k.startsWith('__kernel'))
+	`), "main world must not expose interaction telemetry globals")
 
 	// Focus the input and drive a click plus rapid typing WITHOUT navigating.
 	rect := cdp.evalRect(t, ctx, sessionID, "#go")
@@ -293,6 +301,103 @@ func (r cdpResult) sessionID(t *testing.T) string {
 	require.NoError(t, json.Unmarshal(r.raw, &resp))
 	require.NotEmpty(t, resp.Result.SessionID)
 	return resp.Result.SessionID
+}
+
+// interactionInjected reports whether interaction.js is active in the top
+// frame's isolated world for sessionID.
+func (c *cdpConn) interactionInjected(ctx context.Context, sessionID string) bool {
+	return c.interactionInjectedInFrame(ctx, sessionID, "")
+}
+
+// interactionInjectedInChildFrame reports whether interaction.js is active in
+// the child frame whose URL contains urlSubstr.
+func (c *cdpConn) interactionInjectedInChildFrame(ctx context.Context, sessionID, urlSubstr string) bool {
+	frameID := c.findFrameID(ctx, sessionID, urlSubstr)
+	if frameID == "" {
+		return false
+	}
+	return c.interactionInjectedInFrame(ctx, sessionID, frameID)
+}
+
+func (c *cdpConn) findFrameID(ctx context.Context, sessionID, urlSubstr string) string {
+	raw, err := c.roundtrip(ctx, sessionID, "Page.getFrameTree", nil)
+	if err != nil {
+		return ""
+	}
+	type frameTree struct {
+		Frame struct {
+			ID  string `json:"id"`
+			URL string `json:"url"`
+		} `json:"frame"`
+		ChildFrames []frameTree `json:"childFrames"`
+	}
+	var resp struct {
+		Result struct {
+			FrameTree frameTree `json:"frameTree"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return ""
+	}
+	if urlSubstr == "" {
+		return resp.Result.FrameTree.Frame.ID
+	}
+	var walk func(ft frameTree) string
+	walk = func(ft frameTree) string {
+		for _, child := range ft.ChildFrames {
+			if strings.Contains(child.Frame.URL, urlSubstr) {
+				return child.Frame.ID
+			}
+			if id := walk(child); id != "" {
+				return id
+			}
+		}
+		return ""
+	}
+	return walk(resp.Result.FrameTree)
+}
+
+func (c *cdpConn) interactionInjectedInFrame(ctx context.Context, sessionID, frameID string) bool {
+	if frameID == "" {
+		frameID = c.findFrameID(ctx, sessionID, "")
+		if frameID == "" {
+			return false
+		}
+	}
+	worldRaw, err := c.roundtrip(ctx, sessionID, "Page.createIsolatedWorld", map[string]any{
+		"frameId":   frameID,
+		"worldName": interactionWorldName,
+	})
+	if err != nil {
+		return false
+	}
+	var world struct {
+		Result struct {
+			ExecutionContextID int `json:"executionContextId"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(worldRaw, &world); err != nil || world.Result.ExecutionContextID == 0 {
+		return false
+	}
+	raw, err := c.roundtrip(ctx, sessionID, "Runtime.evaluate", map[string]any{
+		"expression":    `typeof window.__kernelEventCleanup === 'function'`,
+		"contextId":     world.Result.ExecutionContextID,
+		"returnByValue": true,
+	})
+	if err != nil {
+		return false
+	}
+	var resp struct {
+		Result struct {
+			Result struct {
+				Value bool `json:"value"`
+			} `json:"result"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return false
+	}
+	return resp.Result.Result.Value
 }
 
 // evalBool is a readiness poll: any transport or parse error reads as "not ready

@@ -112,7 +112,7 @@ func TestNetworkCaptureAcrossFrames(t *testing.T) {
 					require.NoError(t, m.Start(ctx))
 				}
 				require.Eventually(t, func() bool {
-					return cdp.evalBool(ctx, sessionID, "window.__kernelEventInjected === true")
+					return cdp.interactionInjected(ctx, sessionID)
 				}, 10*time.Second, 50*time.Millisecond, "monitor did not initialize the top-level page")
 				// Exercise settled documents, not requests racing initial attachment.
 				time.Sleep(500 * time.Millisecond)

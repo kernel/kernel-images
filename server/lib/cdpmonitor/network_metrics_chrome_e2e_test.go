@@ -88,7 +88,7 @@ func TestAlwaysOnNetworkMetricsChrome(t *testing.T) {
 	require.NoError(t, m.Start(ctx))
 	defer m.Stop()
 	require.Eventually(t, func() bool { return m.NetworkSnapshot().Up }, 10*time.Second, 20*time.Millisecond)
-	require.False(t, driver.evalBool(ctx, session, `window.__kernelEventInjected === true`))
+	require.False(t, driver.interactionInjected(ctx, session))
 
 	// An independent user connection confirms the browser's actual error text.
 	observer, err := cdpclient.DialWithEvents(ctx, browserWS)
@@ -210,10 +210,10 @@ func TestAlwaysOnNetworkMetricsChrome(t *testing.T) {
 	m.lifeMu.Unlock()
 	ts.Start("fixture", telemetry.TelemetryConfig{Categories: []oapi.TelemetryEventCategory{events.Interaction}})
 	require.NoError(t, m.SetTelemetry(true))
-	require.Eventually(t, func() bool { return driver.evalBool(ctx, session, `window.__kernelEventInjected === true`) }, 5*time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool { return driver.interactionInjected(ctx, session) }, 5*time.Second, 10*time.Millisecond)
 	evaluateNetworkScript(t, ctx, driver, session, `document.querySelector('#same').src = '/frame?telemetry=on'; true`)
 	require.Eventually(t, func() bool {
-		return driver.evalBool(ctx, session, `document.querySelector('#same').contentWindow.__kernelEventInjected === true`)
+		return driver.interactionInjectedInChildFrame(ctx, session, "/frame?telemetry=on")
 	}, 5*time.Second, 10*time.Millisecond)
 	require.Zero(t, es.Seq(), "page/network categories must remain gated while interaction capture is enabled")
 	evaluateNetworkScript(t, ctx, driver, session, `document.querySelector('#go').click(); true`)
@@ -222,9 +222,9 @@ func TestAlwaysOnNetworkMetricsChrome(t *testing.T) {
 	require.NoError(t, m.SetTelemetry(false))
 	waitForTelemetryReconcile(t, m, false)
 	seq := es.Seq()
-	require.False(t, driver.evalBool(ctx, session, `window.__kernelEventInjected === true`))
-	require.False(t, driver.evalBool(ctx, session, `document.querySelector('#same').contentWindow.__kernelEventInjected === true`))
-	require.False(t, driver.evalBool(ctx, crossSession, `window.__kernelEventInjected === true`))
+	require.False(t, driver.interactionInjected(ctx, session))
+	require.False(t, driver.interactionInjectedInChildFrame(ctx, session, "/frame?telemetry=on"))
+	require.False(t, driver.interactionInjected(ctx, crossSession))
 	m.lifeMu.Lock()
 	current := m.conn
 	m.lifeMu.Unlock()

@@ -242,13 +242,82 @@ func TestChromiumPageHook(t *testing.T) {
 		require.Equal(t, before, env.metro.count())
 	})
 
+	t.Run("leaves no hook globals or own properties on window", func(t *testing.T) {
+		tab := env.open(t, login+"/page")
+		conn := env.hook.current()
+		require.NotNil(t, conn)
+		check := fmt.Sprintf(`(() => {
+			const names = Object.getOwnPropertyNames(window);
+			const symbols = Object.getOwnPropertySymbols(window);
+			return {
+				passkey: window.__kernelPasskey === undefined,
+				reply: window.__kernelPasskeyReply === undefined,
+				noKernelNames: names.every(k => !k.startsWith('__kernel')),
+				noBinding: !names.includes(%q),
+				noHandoff: !names.includes(%q),
+				noRebind: !names.includes(%q),
+				noSymbols: symbols.length === 0,
+			};
+		})()`, conn.bindingName, conn.handoffName, env.hook.rebindName)
+		require.Eventually(t, func() bool {
+			raw, err := tab.evalRaw(check)
+			if err != nil {
+				return false
+			}
+			var got map[string]bool
+			if json.Unmarshal(raw, &got) != nil {
+				return false
+			}
+			return got["passkey"] && got["reply"] && got["noKernelNames"] && got["noBinding"] && got["noHandoff"] && got["noRebind"] && got["noSymbols"]
+		}, 5*time.Second, 20*time.Millisecond, "hook must not leave any globals or own properties on window")
+	})
+
 	t.Run("telemetry capture on and off leaves the hook answering", func(t *testing.T) {
 		tab := env.open(t, login+"/page")
-		interaction := func(want string) {
+		interaction := func(want bool) {
 			require.Eventually(t, func() bool {
-				value, err := tab.evalRaw(`window.__kernelEventInjected === true`)
-				return err == nil && string(value) == want
-			}, 15*time.Second, 50*time.Millisecond, "telemetry interaction capture did not reach %s", want)
+				treeRaw, err := env.driver.client.Send(ctx, "Page.getFrameTree", nil, tab.sessionID)
+				if err != nil {
+					return false
+				}
+				var tree struct {
+					FrameTree struct {
+						Frame struct {
+							ID string `json:"id"`
+						} `json:"frame"`
+					} `json:"frameTree"`
+				}
+				if json.Unmarshal(treeRaw, &tree) != nil || tree.FrameTree.Frame.ID == "" {
+					return false
+				}
+				worldRaw, err := env.driver.client.Send(ctx, "Page.createIsolatedWorld", map[string]any{
+					"frameId":   tree.FrameTree.Frame.ID,
+					"worldName": "kernel-telemetry",
+				}, tab.sessionID)
+				if err != nil {
+					return false
+				}
+				var world struct {
+					ExecutionContextID int `json:"executionContextId"`
+				}
+				if json.Unmarshal(worldRaw, &world) != nil || world.ExecutionContextID == 0 {
+					return false
+				}
+				raw, err := env.driver.client.Send(ctx, "Runtime.evaluate", map[string]any{
+					"expression":    `typeof window.__kernelEventCleanup === 'function'`,
+					"contextId":     world.ExecutionContextID,
+					"returnByValue": true,
+				}, tab.sessionID)
+				if err != nil {
+					return false
+				}
+				var evalResp struct {
+					Result struct {
+						Value bool `json:"value"`
+					} `json:"result"`
+				}
+				return json.Unmarshal(raw, &evalResp) == nil && evalResp.Result.Value == want
+			}, 15*time.Second, 50*time.Millisecond, "telemetry interaction capture did not reach %v", want)
 		}
 		answers := func() {
 			result := tab.settle(t, pageGet(registered.ID))
@@ -257,12 +326,13 @@ func TestChromiumPageHook(t *testing.T) {
 		}
 
 		require.NoError(t, env.monitor.SetTelemetry(true))
-		interaction("true")
+		interaction(true)
+		require.JSONEq(t, `true`, string(tab.eval(t, `window.__kernelEventInjected === undefined && window.__kernelEvent === undefined`)))
 		answers()
 
 		// Telemetry cleanup disables Runtime and Page on its own sessions.
 		require.NoError(t, env.monitor.SetTelemetry(false))
-		interaction("false")
+		interaction(false)
 		answers()
 		tab.navigate(t, login+"/page?after-telemetry")
 		tab.waitHooked(t)
@@ -271,8 +341,21 @@ func TestChromiumPageHook(t *testing.T) {
 
 	t.Run("a missing binding falls back after three seconds", func(t *testing.T) {
 		tab := env.open(t, login+"/page")
+		conn := env.hook.current()
+		var sessionID string
+		conn.mu.Lock()
+		for id, s := range conn.sessions {
+			if s.targetID == tab.targetID && s.targetType == "page" {
+				sessionID = id
+			}
+		}
+		conn.mu.Unlock()
+		require.NotEmpty(t, sessionID)
+		_, err := conn.protocol.Send(ctx, "Runtime.removeBinding", map[string]any{"name": conn.bindingName}, sessionID)
+		require.NoError(t, err)
+		tab.navigate(t, login+"/page?missing-binding")
+		tab.waitHooked(t)
 		tab.addVirtualAuthenticator(t)
-		tab.eval(t, `delete window.__kernelPasskey`)
 		started := time.Now()
 		result := tab.settle(t, createCall)
 		require.Empty(t, result.Error)
@@ -369,12 +452,9 @@ func TestChromiumPageHook(t *testing.T) {
 			defer conn.mu.Unlock()
 			return conn.sessions[sessionID] == nil
 		}, 5*time.Second, 20*time.Millisecond)
-		// The binding outlives the detach and drops calls without throwing, so
-		// the page waits out its 10-second silence window, not the 3-second
+		// The captured binding outlives the detach and drops calls without throwing,
+		// so the page waits out its 10-second silence window, not the 3-second
 		// missing-binding one; the 5-second refresh attaches it well within that.
-		require.JSONEq(t, `"dropped"`, string(tab.eval(t,
-			`(() => { try { __kernelPasskey('{}'); return 'dropped'; } catch { return 'threw'; } })()`)))
-
 		result := tab.settle(t, pageGet(registered.ID))
 		require.Empty(t, result.Error)
 		requireHookCredential(t, result.Credential, "assertion")
@@ -406,7 +486,7 @@ var (
 	userID    = []byte{1, 2, 3, 4}
 )
 
-const hookedExpression = `Object.prototype.hasOwnProperty.call(window, '__kernelPasskeyReply')`
+const hookedExpression = `!CredentialsContainer.prototype.get.toString().includes('[native code]')`
 
 var createCall = fmt.Sprintf(`navigator.credentials.create({publicKey: {
 	challenge: unb64(%q),
