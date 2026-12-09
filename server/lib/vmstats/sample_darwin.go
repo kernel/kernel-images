@@ -3,13 +3,20 @@
 package vmstats
 
 import (
+	"context"
 	"os/exec"
 	"strconv"
 	"strings"
+	"time"
 )
 
+const darwinCommandTimeout = 2 * time.Second
+
 func sample() Snapshot {
-	totalOutput, err := exec.Command("sysctl", "-n", "hw.memsize").Output()
+	ctx, cancel := context.WithTimeout(context.Background(), darwinCommandTimeout)
+	defer cancel()
+
+	totalOutput, err := exec.CommandContext(ctx, "sysctl", "-n", "hw.memsize").Output()
 	if err != nil {
 		return Snapshot{}
 	}
@@ -17,12 +24,12 @@ func sample() Snapshot {
 	if err != nil {
 		return Snapshot{}
 	}
-	statOutput, err := exec.Command("vm_stat").Output()
+	statOutput, err := exec.CommandContext(ctx, "vm_stat").Output()
 	if err != nil {
 		return Snapshot{}
 	}
-	available := parseVMStatAvailable(string(statOutput))
-	if available == 0 {
+	available, ok := parseVMStatAvailable(string(statOutput))
+	if !ok {
 		return Snapshot{}
 	}
 	return Snapshot{

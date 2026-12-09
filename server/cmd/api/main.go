@@ -283,11 +283,11 @@ func main() {
 	})
 	oapi.HandlerFromMux(strictHandler, r)
 
-	// Fork identity endpoints - not part of OpenAPI spec.
+	// Internal endpoints - not part of OpenAPI spec.
 	r.Post("/internal/fork-identity", forkIdentityHandler(slogger, onForkIdentityApplied))
 	r.Get("/internal/fork-identity/config", forkIdentityConfigHandler(slogger))
-	r.Get("/internal/stats", vmstats.StatsHandler(statsTracker))
-	r.Post("/internal/stats/reset", vmstats.ResetHandler(statsTracker))
+	r.Get("/internal/stats", statsHandler(statsTracker))
+	r.Post("/internal/stats/reset", resetStatsHandler(statsTracker))
 
 	// endpoints to expose the spec
 	r.Get("/spec.yaml", func(w http.ResponseWriter, r *http.Request) {

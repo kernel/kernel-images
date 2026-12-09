@@ -28,23 +28,29 @@ const userHZ = 100
 
 func (c *SystemCollector) Collect(ctx context.Context, w *Writer) error {
 	if data, err := os.ReadFile(filepath.Join(c.procDir, "stat")); err == nil {
-		if modes := parseProcStatCPU(string(data)); modes != nil {
+		if cpu, ok := ParseProcStatCPU(string(data)); ok {
 			w.Metric("kernel_vm_cpu_seconds_total", "Cumulative CPU time by mode across all cores.", "counter")
-			for _, m := range modes {
+			for _, m := range []cpuMode{
+				{"user", cpu.User},
+				{"system", cpu.System},
+				{"idle", cpu.Idle},
+				{"iowait", cpu.IOWait},
+				{"steal", cpu.Steal},
+			} {
 				w.Sample("kernel_vm_cpu_seconds_total", []Label{{"mode", m.mode}}, m.seconds)
 			}
 		}
 	}
 
 	if data, err := os.ReadFile(filepath.Join(c.procDir, "meminfo")); err == nil {
-		mem := parseMeminfo(string(data))
+		mem := ParseMeminfo(string(data))
 		if v, ok := mem["MemTotal"]; ok {
 			w.Metric("kernel_vm_memory_total_bytes", "Total VM memory.", "gauge")
-			w.Sample("kernel_vm_memory_total_bytes", nil, v)
+			w.Sample("kernel_vm_memory_total_bytes", nil, float64(v))
 		}
 		if v, ok := mem["MemAvailable"]; ok {
 			w.Metric("kernel_vm_memory_available_bytes", "Estimated memory available for new workloads.", "gauge")
-			w.Sample("kernel_vm_memory_available_bytes", nil, v)
+			w.Sample("kernel_vm_memory_available_bytes", nil, float64(v))
 		}
 	}
 
@@ -88,11 +94,11 @@ func (c *SystemCollector) Collect(ctx context.Context, w *Writer) error {
 	}
 
 	if data, err := os.ReadFile(filepath.Join(c.procDir, "net", "dev")); err == nil {
-		rx, tx := parseNetDev(string(data))
+		rx, tx := ParseNetDev(string(data))
 		w.Metric("kernel_vm_network_receive_bytes_total", "Bytes received on non-loopback interfaces.", "counter")
-		w.Sample("kernel_vm_network_receive_bytes_total", nil, rx)
+		w.Sample("kernel_vm_network_receive_bytes_total", nil, float64(rx))
 		w.Metric("kernel_vm_network_transmit_bytes_total", "Bytes transmitted on non-loopback interfaces.", "counter")
-		w.Sample("kernel_vm_network_transmit_bytes_total", nil, tx)
+		w.Sample("kernel_vm_network_transmit_bytes_total", nil, float64(tx))
 	}
 
 	var fs syscall.Statfs_t
@@ -104,11 +110,11 @@ func (c *SystemCollector) Collect(ctx context.Context, w *Writer) error {
 		w.Sample("kernel_vm_disk_free_bytes", []Label{{"mount", c.rootPath}}, float64(fs.Bavail)*bsize)
 	}
 
-	procs, rssBytes := c.chromiumProcesses()
+	procs, rssBytes := ChromiumProcesses(c.procDir)
 	w.Metric("kernel_chromium_processes", "Number of running Chromium processes (browser, renderers, utilities).", "gauge")
 	w.Sample("kernel_chromium_processes", nil, float64(procs))
 	w.Metric("kernel_chromium_memory_rss_bytes", "Total resident memory of all Chromium processes.", "gauge")
-	w.Sample("kernel_chromium_memory_rss_bytes", nil, rssBytes)
+	w.Sample("kernel_chromium_memory_rss_bytes", nil, float64(rssBytes))
 
 	return nil
 }
@@ -118,46 +124,59 @@ type cpuMode struct {
 	seconds float64
 }
 
-// parseProcStatCPU reads the aggregate "cpu" line of /proc/stat. Fields:
+// ProcCPU holds cumulative CPU time in seconds parsed from /proc/stat.
+type ProcCPU struct {
+	User   float64
+	System float64
+	Idle   float64
+	IOWait float64
+	Steal  float64
+	Busy   float64
+}
+
+// ParseProcStatCPU reads the aggregate "cpu" line of /proc/stat. Fields:
 // user nice system idle iowait irq softirq steal. nice folds into user;
 // irq and softirq fold into system.
-func parseProcStatCPU(data string) []cpuMode {
+func ParseProcStatCPU(data string) (ProcCPU, bool) {
 	for _, line := range strings.Split(data, "\n") {
 		if !strings.HasPrefix(line, "cpu ") {
 			continue
 		}
 		fields := strings.Fields(line)[1:]
 		if len(fields) < 8 {
-			return nil
+			return ProcCPU{}, false
 		}
-		ticks := make([]float64, 8)
+		var ticks [8]int64
 		for i := range ticks {
-			v, err := strconv.ParseFloat(fields[i], 64)
+			v, err := strconv.ParseInt(fields[i], 10, 64)
 			if err != nil {
-				return nil
+				return ProcCPU{}, false
 			}
 			ticks[i] = v
 		}
-		return []cpuMode{
-			{"user", (ticks[0] + ticks[1]) / userHZ},
-			{"system", (ticks[2] + ticks[5] + ticks[6]) / userHZ},
-			{"idle", ticks[3] / userHZ},
-			{"iowait", ticks[4] / userHZ},
-			{"steal", ticks[7] / userHZ},
-		}
+		userTicks := ticks[0] + ticks[1]
+		systemTicks := ticks[2] + ticks[5] + ticks[6]
+		return ProcCPU{
+			User:   float64(userTicks) / userHZ,
+			System: float64(systemTicks) / userHZ,
+			Idle:   float64(ticks[3]) / userHZ,
+			IOWait: float64(ticks[4]) / userHZ,
+			Steal:  float64(ticks[7]) / userHZ,
+			Busy:   float64(userTicks+systemTicks+ticks[7]) / userHZ,
+		}, true
 	}
-	return nil
+	return ProcCPU{}, false
 }
 
-// parseMeminfo returns /proc/meminfo values in bytes.
-func parseMeminfo(data string) map[string]float64 {
-	out := make(map[string]float64)
+// ParseMeminfo returns /proc/meminfo values in bytes.
+func ParseMeminfo(data string) map[string]int64 {
+	out := make(map[string]int64)
 	for _, line := range strings.Split(data, "\n") {
 		fields := strings.Fields(line)
 		if len(fields) < 2 {
 			continue
 		}
-		v, err := strconv.ParseFloat(fields[1], 64)
+		v, err := strconv.ParseInt(fields[1], 10, 64)
 		if err != nil {
 			continue
 		}
@@ -166,9 +185,9 @@ func parseMeminfo(data string) map[string]float64 {
 	return out
 }
 
-// parseNetDev sums received and transmitted bytes across all non-loopback
+// ParseNetDev sums received and transmitted bytes across all non-loopback
 // interfaces in /proc/net/dev.
-func parseNetDev(data string) (rx, tx float64) {
+func ParseNetDev(data string) (rx, tx int64) {
 	for _, line := range strings.Split(data, "\n") {
 		name, stats, ok := strings.Cut(line, ":")
 		if !ok || strings.TrimSpace(name) == "lo" {
@@ -178,10 +197,10 @@ func parseNetDev(data string) (rx, tx float64) {
 		if len(fields) < 9 {
 			continue
 		}
-		if v, err := strconv.ParseFloat(fields[0], 64); err == nil {
+		if v, err := strconv.ParseInt(fields[0], 10, 64); err == nil {
 			rx += v
 		}
-		if v, err := strconv.ParseFloat(fields[8], 64); err == nil {
+		if v, err := strconv.ParseInt(fields[8], 10, 64); err == nil {
 			tx += v
 		}
 	}
@@ -206,16 +225,16 @@ func parsePressureSomeAvg10(data string) (float64, bool) {
 	return 0, false
 }
 
-// chromiumProcesses counts processes whose comm is "chromium" and sums
+// ChromiumProcesses counts processes whose comm is "chromium" and sums
 // their resident memory. Summing per-process RSS double-counts shared
 // pages, so treat the total as an upper bound useful for trends rather
 // than absolute usage.
-func (c *SystemCollector) chromiumProcesses() (count int, rssBytes float64) {
-	entries, err := os.ReadDir(c.procDir)
+func ChromiumProcesses(procDir string) (count int, rssBytes int64) {
+	entries, err := os.ReadDir(procDir)
 	if err != nil {
 		return 0, 0
 	}
-	pageSize := float64(os.Getpagesize())
+	pageSize := int64(os.Getpagesize())
 	for _, e := range entries {
 		if !e.IsDir() {
 			continue
@@ -223,12 +242,12 @@ func (c *SystemCollector) chromiumProcesses() (count int, rssBytes float64) {
 		if _, err := strconv.Atoi(e.Name()); err != nil {
 			continue
 		}
-		comm, err := os.ReadFile(filepath.Join(c.procDir, e.Name(), "comm"))
+		comm, err := os.ReadFile(filepath.Join(procDir, e.Name(), "comm"))
 		if err != nil || strings.TrimSpace(string(comm)) != "chromium" {
 			continue
 		}
 		count++
-		statm, err := os.ReadFile(filepath.Join(c.procDir, e.Name(), "statm"))
+		statm, err := os.ReadFile(filepath.Join(procDir, e.Name(), "statm"))
 		if err != nil {
 			continue
 		}
@@ -236,7 +255,7 @@ func (c *SystemCollector) chromiumProcesses() (count int, rssBytes float64) {
 		if len(fields) < 2 {
 			continue
 		}
-		if pages, err := strconv.ParseFloat(fields[1], 64); err == nil {
+		if pages, err := strconv.ParseInt(fields[1], 10, 64); err == nil {
 			rssBytes += pages * pageSize
 		}
 	}
