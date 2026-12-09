@@ -65,21 +65,33 @@ func (c *unikraftCloudController) Enable(ctx context.Context) error {
 
 func (c *unikraftCloudController) write(ctx context.Context, char string) error {
 	log := logger.FromContext(ctx)
-	path, flag := c.path, os.O_WRONLY|os.O_TRUNC
-	found, err := fileExists(path)
-	if err == nil && !found {
-		path, flag = c.holdPath, os.O_WRONLY|os.O_APPEND
-		found, err = fileExists(path)
-	}
+	found, err := fileExists(c.path)
 	if err != nil {
-		log.Error("failed to stat scale-to-zero control file", "path", path, "err", err)
+		log.Error("failed to stat scale-to-zero control file", "path", c.path, "err", err)
 		return err
 	}
-	if !found {
-		log.Info("scale-to-zero control file not found, skipping write", "value", char)
-		return nil
+	if found {
+		return c.writeFile(ctx, c.path, os.O_WRONLY|os.O_TRUNC, char)
 	}
 
+	// The hold file is optional. Failing on it would abort every request the
+	// middleware wraps, so a hold file that cannot be used is skipped instead.
+	if found, err = fileExists(c.holdPath); err != nil {
+		log.Warn("failed to stat scale-to-zero hold file, skipping write", "path", c.holdPath, "value", char, "err", err)
+		return nil
+	}
+	if !found {
+		log.Info("scale-to-zero control file not found, skipping write", "path", c.path, "value", char)
+		return nil
+	}
+	if err := c.writeFile(ctx, c.holdPath, os.O_WRONLY|os.O_APPEND, char); err != nil {
+		log.Warn("skipping scale-to-zero hold file write", "path", c.holdPath, "value", char, "err", err)
+	}
+	return nil
+}
+
+func (c *unikraftCloudController) writeFile(ctx context.Context, path string, flag int, char string) error {
+	log := logger.FromContext(ctx)
 	open := c.openFile
 	if open == nil {
 		open = os.OpenFile
