@@ -13,8 +13,8 @@ import (
 // https://unikraft.cloud/docs/api/v1/instances/#scaletozero_app
 const unikraftScaleToZeroFile = "/uk/libukp/scale_to_zero_disable"
 
-// Hypeman guest hold file. It is append-only: Hypeman keeps the VM out of
-// auto-standby while the "+" bytes appended to it outnumber the "-" bytes.
+// Hypeman guest standby hold file
+// https://github.com/kernel/hypeman/blob/main/lib/autostandby/README.md#guest-hold
 const hypemanHoldFile = "/opt/hypeman/stz/hold"
 
 type Controller interface {
@@ -43,8 +43,8 @@ type PinnedController interface {
 }
 
 // unikraftCloudController writes "+" on Disable and "-" on Enable to the
-// Unikraft control file, which keeps only the latest byte. Without it, it
-// appends them to Hypeman's hold file instead. With neither, it does nothing.
+// Unikraft control file, or to Hypeman's hold file when there is no Unikraft
+// control file. With neither, it does nothing.
 type unikraftCloudController struct {
 	path     string
 	holdPath string
