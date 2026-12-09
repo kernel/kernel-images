@@ -61,7 +61,7 @@ func parseVMStatAvailable(data string) (int64, bool) {
 			continue
 		}
 		switch strings.TrimSpace(name) {
-		case "Pages free", "Pages inactive", "Pages speculative":
+		case "Pages free", "Pages inactive":
 			if n, err := strconv.ParseInt(strings.TrimSuffix(strings.TrimSpace(value), "."), 10, 64); err == nil {
 				pages += n
 				found = true

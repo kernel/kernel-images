@@ -6,8 +6,8 @@ import "testing"
 
 func TestParseVMStatAvailable(t *testing.T) {
 	data := "Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free: 2.\nPages inactive: 3.\nPages speculative: 4.\nPages purgeable: 5.\nPages wired down: 100.\n"
-	if got, ok := parseVMStatAvailable(data); !ok || got != int64(9*16384) {
-		t.Fatalf("parseVMStatAvailable() = (%d, %v), want (%d, true)", got, ok, 9*16384)
+	if got, ok := parseVMStatAvailable(data); !ok || got != int64(5*16384) {
+		t.Fatalf("parseVMStatAvailable() = (%d, %v), want (%d, true)", got, ok, 5*16384)
 	}
 
 	zeroData := "Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free: 0.\nPages inactive: 0.\n"
