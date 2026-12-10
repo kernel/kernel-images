@@ -262,12 +262,13 @@ type connection struct {
 	publish  func(State)
 
 	// keeps states published in the order they were taken
-	emitMu   sync.Mutex
-	mu       sync.Mutex
-	sessions map[string]*watchedSession
-	frames   map[frameKey]*watchedFrame
-	bounds   map[string]windowBounds
-	seq      int64
+	emitMu     sync.Mutex
+	mu         sync.Mutex
+	sessions   map[string]*watchedSession
+	frames     map[frameKey]*watchedFrame
+	bounds     map[string]windowBounds
+	seq        int64
+	mouseDowns int64
 }
 
 func newConnection(ctx context.Context, protocol *cdpclient.Client, publish func(State)) *connection {
@@ -649,7 +650,13 @@ func (c *connection) update(key frameKey, frame *watchedFrame, report *frameRepo
 		c.mu.Unlock()
 		return
 	}
-	if previous := frame.state.report; report == nil && frame.top && previous != nil {
+	previous := frame.state.report
+	// Each document counts its presses from zero. Only growth is added, so
+	// the total never goes down, whatever order a frame's documents report in.
+	if pressed := report.mouseDowns() - previous.mouseDowns(); pressed > 0 {
+		c.mouseDowns += pressed
+	}
+	if report == nil && frame.top && previous != nil {
 		report = &frameReport{Top: true, Visible: previous.Visible, Viewport: previous.Viewport}
 	}
 	c.seq++
@@ -700,8 +707,11 @@ func (c *connection) emit() {
 	for tab, b := range c.bounds {
 		bounds[tab] = b
 	}
+	mouseDowns := c.mouseDowns
 	c.mu.Unlock()
-	c.publish(merge(frames, bounds))
+	state := merge(frames, bounds)
+	state.MouseDowns = mouseDowns
+	c.publish(state)
 }
 
 func sleep(ctx context.Context, d time.Duration) bool {

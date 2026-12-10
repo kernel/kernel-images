@@ -7,7 +7,10 @@ export const XK_SHIFT_R = 0xffe2
 export const XK_CAPS_LOCK = 0xffe5
 export const XK_CONTROL_L = 0xffe3
 export const XK_BACKSPACE = 0xff08
+export const XK_TAB = 0xff09
 export const XK_RETURN = 0xff0d
+export const XK_ESCAPE = 0xff1b
+export const XK_F6 = 0xffc3
 
 export function charToKeysym(ch: string): number {
   if (ch === '\n' || ch === '\r') return XK_RETURN
@@ -74,6 +77,8 @@ export class TextInput {
   // a Ctrl tapped on the extra keys row holds for the next key only
   private ctrlLatched = false
   private ctrlWrapped: number | null = null
+  // keys down on the remote, with the keysym each was sent as
+  private held = new Map<number, number>()
   onCtrlLatch: (latched: boolean) => void = () => {}
 
   constructor(private send: KeySink, private touch: () => boolean) {}
@@ -121,6 +126,23 @@ export class TextInput {
       case 'deleteContentBackward':
         this.press(XK_BACKSPACE)
         break
+    }
+  }
+
+  // Input was locked with keys down, and their own keyups are no longer sent.
+  // send: false when the remote no longer takes this client's keys.
+  releaseHeld(send: boolean) {
+    const held = Array.from(this.held)
+    this.held.clear()
+    if (send) {
+      for (const [keysym, sent] of held) this.up(keysym, sent)
+      return
+    }
+    this.shiftDown.clear()
+    this.shiftWrapped.clear()
+    if (this.ctrlWrapped !== null) {
+      this.ctrlWrapped = null
+      this.latchCtrl(false)
     }
   }
 
@@ -181,12 +203,14 @@ export class TextInput {
       this.send('keydown', XK_SHIFT_L)
     }
     this.send('keydown', sent)
+    this.held.set(keysym, sent)
     if (keysym === XK_SHIFT_L || keysym === XK_SHIFT_R) this.shiftDown.add(keysym)
   }
 
   private up(keysym: number, sent: number) {
     if (this.touch() && keysym === XK_CAPS_LOCK) return
     this.send('keyup', sent)
+    this.held.delete(keysym)
     this.shiftDown.delete(keysym)
     if (this.shiftWrapped.delete(keysym)) this.send('keyup', XK_SHIFT_L)
     if (this.ctrlWrapped === keysym) {

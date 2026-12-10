@@ -127,7 +127,7 @@ describe('first load autoplay', () => {
     await start()
     expect(component.videoBlocked).toBe(true)
 
-    component.resetKeyboard = () => {}
+    component.releaseInput = () => {}
     component.onConnectedChanged(false)
     expect(component.videoBlocked).toBe(false)
 

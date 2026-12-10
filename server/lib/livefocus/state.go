@@ -35,10 +35,14 @@ type Field struct {
 	// For the focused field: its frame's count of focus changes and presses,
 	// which a blur request sends back so a blur from before a later tap is dropped.
 	Seq int64 `json:"seq,omitempty"`
+	// Opaque identity of the focused element, distinct across frames and documents.
+	TargetID string `json:"targetId,omitempty"`
 }
 
 // State is what the live view receives on every change.
 type State struct {
+	// Cumulative mousedowns observed across frames, even when snapshots coalesce.
+	MouseDowns int64 `json:"mouseDowns"`
 	// the focused editable element, or nil when keyboard input goes nowhere
 	// that takes text
 	Focus *Field `json:"focus"`
@@ -71,15 +75,24 @@ type viewport struct {
 
 // frameReport is what watcher.js reports for one frame.
 type frameReport struct {
-	Stopped  bool      `json:"stopped"`
-	V        int64     `json:"v"`
-	Top      bool      `json:"top"`
-	Visible  bool      `json:"visible"`
-	Focused  bool      `json:"focused"`
-	Frames   int       `json:"frames"`
-	Focus    *Field    `json:"focus"`
-	Viewport *viewport `json:"viewport"`
-	Fields   []Field   `json:"fields"`
+	MouseDowns int64     `json:"mouseDowns"`
+	Stopped    bool      `json:"stopped"`
+	V          int64     `json:"v"`
+	Top        bool      `json:"top"`
+	Visible    bool      `json:"visible"`
+	Focused    bool      `json:"focused"`
+	Frames     int       `json:"frames"`
+	Focus      *Field    `json:"focus"`
+	Viewport   *viewport `json:"viewport"`
+	Fields     []Field   `json:"fields"`
+}
+
+// mouseDowns is zero for a frame that has no report.
+func (r *frameReport) mouseDowns() int64 {
+	if r == nil {
+		return 0
+	}
+	return r.MouseDowns
 }
 
 // frameState is a watched frame's latest report. Tab is the page target the

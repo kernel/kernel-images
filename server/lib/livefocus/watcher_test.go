@@ -110,7 +110,7 @@ func TestServeHTTPStreamsStates(t *testing.T) {
 	lines := bufio.NewReader(resp.Body)
 	line, err := lines.ReadString('\n')
 	require.NoError(t, err)
-	require.Equal(t, `data: {"focus":null,"fields":[],"viewport":null,"pageFocused":false,"screen":null}`, strings.TrimSpace(line))
+	require.Equal(t, `data: {"mouseDowns":0,"focus":null,"fields":[],"viewport":null,"pageFocused":false,"screen":null}`, strings.TrimSpace(line))
 
 	ctx, ok := running(w)
 	require.True(t, ok)
@@ -119,7 +119,7 @@ func TestServeHTTPStreamsStates(t *testing.T) {
 	require.NoError(t, err)
 	line, err = lines.ReadString('\n')
 	require.NoError(t, err)
-	require.Equal(t, `data: {"focus":{"type":"password"},"fields":[],"viewport":null,"pageFocused":false,"screen":null}`, strings.TrimSpace(line))
+	require.Equal(t, `data: {"mouseDowns":0,"focus":{"type":"password"},"fields":[],"viewport":null,"pageFocused":false,"screen":null}`, strings.TrimSpace(line))
 }
 
 func TestHandleBlurWithoutABrowser(t *testing.T) {

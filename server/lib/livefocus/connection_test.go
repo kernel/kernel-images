@@ -260,3 +260,32 @@ func TestAnEndedConnectionPublishesNothing(t *testing.T) {
 	w.mu.Unlock()
 	require.NotContains(t, latest, `"focus":{`)
 }
+
+func TestMouseDownsAreCountedAcrossFramesAndDocuments(t *testing.T) {
+	var total int64
+	c := newConnection(context.Background(), nil, func(s State) { total = s.MouseDowns })
+	watch := func(name string) (frameKey, *watchedFrame) {
+		key, frame := frameKey{session: "session", frame: name}, &watchedFrame{}
+		c.frames[key] = frame
+		return key, frame
+	}
+	mainKey, main := watch("main")
+	childKey, child := watch("child")
+
+	c.update(mainKey, main, &frameReport{MouseDowns: 2})
+	c.update(childKey, child, &frameReport{MouseDowns: 1})
+	c.update(mainKey, main, &frameReport{MouseDowns: 3})
+	require.EqualValues(t, 4, total)
+
+	// the frame's next document counts from zero again
+	c.update(mainKey, main, nil)
+	c.update(mainKey, main, &frameReport{})
+	c.update(mainKey, main, &frameReport{MouseDowns: 1})
+	require.EqualValues(t, 5, total)
+
+	// a new document that reports before the old one is cleared
+	c.update(childKey, child, &frameReport{})
+	require.EqualValues(t, 5, total)
+	c.update(childKey, child, &frameReport{MouseDowns: 1})
+	require.EqualValues(t, 6, total)
+}
