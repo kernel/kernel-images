@@ -135,3 +135,49 @@ func TestRelayBaseURL(t *testing.T) {
 	cfg.OTLPInsecure = true
 	require.Equal(t, "http://169.254.0.1:8443", relayBaseURL("", cfg))
 }
+
+func TestReleaseScaleToZeroAfterDrainWaitsForDrain(t *testing.T) {
+	t.Parallel()
+	drainCtx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+
+	var drainedBeforeRelease bool
+	drained := false
+	err := releaseScaleToZeroAfterDrain(drainCtx, slog.New(slog.NewTextHandler(io.Discard, nil)),
+		func() error { drained = true; return io.EOF },
+		func(context.Context) error { drainedBeforeRelease = drained; return nil },
+	)
+	require.ErrorIs(t, err, io.EOF, "the drain error is returned")
+	require.True(t, drainedBeforeRelease, "a quick drain finishes before the release")
+}
+
+func TestReleaseScaleToZeroAfterDrainDoesNotWaitOutSlowShutdown(t *testing.T) {
+	t.Parallel()
+	drainCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+
+	finish := make(chan struct{})
+	released := make(chan time.Time, 1)
+	start := time.Now()
+	result := make(chan error, 1)
+	go func() {
+		result <- releaseScaleToZeroAfterDrain(drainCtx, slog.New(slog.NewTextHandler(io.Discard, nil)),
+			func() error { <-finish; return nil },
+			func(context.Context) error { released <- time.Now(); return nil },
+		)
+	}()
+
+	select {
+	case at := <-released:
+		require.Less(t, at.Sub(start), 5*time.Second, "the release happens at the drain deadline")
+	case <-time.After(5 * time.Second):
+		t.Fatal("release waited for the slow shutdown")
+	}
+	select {
+	case <-result:
+		t.Fatal("returned before the slow shutdown finished")
+	default:
+	}
+	close(finish)
+	require.NoError(t, <-result)
+}
