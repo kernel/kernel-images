@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -169,6 +170,115 @@ func TestUnikraftCloudControllerTruncatesExistingContent(t *testing.T) {
 	b, err := os.ReadFile(p)
 	require.NoError(t, err)
 	assert.Equal(t, []byte("+"), b)
+}
+
+func TestUnikraftCloudControllerAppendsToHypemanHold(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	hold := filepath.Join(dir, "hold")
+	require.NoError(t, os.WriteFile(hold, []byte("+-"), 0o600))
+	c := &unikraftCloudController{path: filepath.Join(dir, "scale_to_zero_disable"), holdPath: hold}
+
+	require.NoError(t, c.Disable(t.Context()))
+	require.NoError(t, c.Enable(t.Context()))
+	require.NoError(t, c.Disable(t.Context()))
+
+	b, err := os.ReadFile(hold)
+	require.NoError(t, err)
+	assert.Equal(t, "+-+-+", string(b))
+}
+
+func TestUnikraftCloudControllerPrefersUnikraftFile(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	p := filepath.Join(dir, "scale_to_zero_disable")
+	hold := filepath.Join(dir, "hold")
+	require.NoError(t, os.WriteFile(p, nil, 0o600))
+	require.NoError(t, os.WriteFile(hold, nil, 0o600))
+	c := &unikraftCloudController{path: p, holdPath: hold}
+
+	require.NoError(t, c.Disable(t.Context()))
+
+	b, err := os.ReadFile(p)
+	require.NoError(t, err)
+	assert.Equal(t, "+", string(b))
+	b, err = os.ReadFile(hold)
+	require.NoError(t, err)
+	assert.Empty(t, b)
+}
+
+func TestUnikraftCloudControllerNoHoldFileNoError(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	hold := filepath.Join(dir, "hold")
+	c := &unikraftCloudController{path: filepath.Join(dir, "scale_to_zero_disable"), holdPath: hold}
+
+	require.NoError(t, c.Disable(t.Context()))
+
+	_, err := os.Stat(hold)
+	assert.True(t, os.IsNotExist(err), "should not create the hold file")
+}
+
+func TestUnikraftCloudControllerUnusableHoldFileSkips(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	hold := filepath.Join(dir, "hold")
+	require.NoError(t, os.WriteFile(hold, nil, 0o600))
+	c := &unikraftCloudController{
+		path:     filepath.Join(dir, "scale_to_zero_disable"),
+		holdPath: hold,
+		openFile: func(name string, _ int, _ os.FileMode) (*os.File, error) {
+			return nil, &os.PathError{Op: "open", Path: name, Err: syscall.EROFS}
+		},
+	}
+
+	require.NoError(t, c.Disable(t.Context()))
+	require.NoError(t, c.Enable(t.Context()))
+
+	// A path under a regular file fails to stat with ENOTDIR.
+	c = &unikraftCloudController{path: filepath.Join(dir, "scale_to_zero_disable"), holdPath: filepath.Join(hold, "hold")}
+	require.NoError(t, c.Disable(t.Context()))
+}
+
+func TestUnikraftCloudControllerUnikraftFileErrorsStillFail(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	p := filepath.Join(dir, "scale_to_zero_disable")
+	require.NoError(t, os.WriteFile(p, nil, 0o600))
+	c := &unikraftCloudController{
+		path: p,
+		openFile: func(name string, _ int, _ os.FileMode) (*os.File, error) {
+			return nil, &os.PathError{Op: "open", Path: name, Err: syscall.EROFS}
+		},
+	}
+
+	require.Error(t, c.Disable(t.Context()))
+}
+
+// The guest's hold file carries FS_APPEND_FL, so opening it with O_TRUNC fails
+// with EPERM. Setting that flag needs root, so the open stands in for it.
+func TestUnikraftCloudControllerHypemanHoldNeverTruncates(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	hold := filepath.Join(dir, "hold")
+	require.NoError(t, os.WriteFile(hold, nil, 0o600))
+	c := &unikraftCloudController{
+		path:     filepath.Join(dir, "scale_to_zero_disable"),
+		holdPath: hold,
+		openFile: func(name string, flag int, perm os.FileMode) (*os.File, error) {
+			if flag&os.O_TRUNC != 0 || flag&os.O_APPEND == 0 {
+				return nil, &os.PathError{Op: "open", Path: name, Err: syscall.EPERM}
+			}
+			return os.OpenFile(name, flag, perm)
+		},
+	}
+
+	require.NoError(t, c.Disable(t.Context()))
+	require.NoError(t, c.Enable(t.Context()))
+
+	b, err := os.ReadFile(hold)
+	require.NoError(t, err)
+	assert.Equal(t, "+-", string(b))
 }
 
 func TestDebouncedControllerCooldownDelaysEnable(t *testing.T) {
