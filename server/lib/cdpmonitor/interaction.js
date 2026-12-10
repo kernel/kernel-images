@@ -4,12 +4,10 @@
   if (window.__kernelEventOwner === send) return;
   if (window.__kernelEventCleanup) window.__kernelEventCleanup();
   window.__kernelEventOwner = send;
-  window.__kernelEventInjected = true;
   var controller = new AbortController();
   window.__kernelEventCleanup = function() {
     controller.abort();
     if (scrollTimer) clearTimeout(scrollTimer);
-    delete window.__kernelEventInjected;
     delete window.__kernelEventOwner;
     delete window.__kernelEventCleanup;
   };
@@ -39,7 +37,7 @@
       || el.isContentEditable
       || (el.getAttribute && el.getAttribute('role') === 'textbox');
     if (!isEditable) return false;
-    if (el.type === 'password') return true;
+    if (el.type === 'password' || (el.getAttribute && (el.getAttribute('type') || '').toLowerCase() === 'password')) return true;
     // autocomplete attribute check.
     var ac = (el.getAttribute && el.getAttribute('autocomplete')) || '';
     var acTokens = ac.toLowerCase().trim().split(/\s+/);
@@ -47,7 +45,7 @@
       if (SENSITIVE_AUTOCOMPLETE[acTokens[i]]) return true;
     }
     // name/id/aria-label heuristic as fallback, covers custom controls that use ARIA.
-    var name = (el.name || el.id || (el.getAttribute && el.getAttribute('aria-label')) || '');
+    var name = (el.name || (el.getAttribute && el.getAttribute('name')) || el.id || (el.getAttribute && el.getAttribute('aria-label')) || '');
     return SENSITIVE_NAME_RE.test(name);
   }
 

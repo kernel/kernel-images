@@ -56,15 +56,15 @@ func testTelemetryCleanupRecovery(t *testing.T, mode string) {
 	defer mon.Stop()
 	ts.Start("fixture", telemetry.TelemetryConfig{Categories: []oapi.TelemetryEventCategory{events.Interaction}})
 	require.NoError(t, mon.SetTelemetry(true))
-	require.Eventually(t, func() bool { return driver.evalBool(ctx, session, `window.__kernelEventInjected === true`) }, 5*time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool { return driver.interactionInjected(ctx, session) }, 5*time.Second, 10*time.Millisecond)
 	cross := strings.Replace(stub.URL, "127.0.0.1", "localhost", 1) + "/frame"
 	evaluateNetworkScript(t, ctx, driver, session, fmt.Sprintf(`document.body.insertAdjacentHTML('beforeend', '<iframe id="same" src="/frame"></iframe><iframe src="%s"></iframe>'); true`, cross))
 	require.Eventually(t, func() bool {
-		return driver.evalBool(ctx, session, `document.querySelector('#same').contentWindow.__kernelEventInjected === true`)
+		return driver.interactionInjectedInChildFrame(ctx, session, "/frame")
 	}, 5*time.Second, 10*time.Millisecond)
 	crossTarget := findNetworkFrameTarget(t, ctx, driver, cross)
 	crossSession := driver.call(t, ctx, "", "Target.attachToTarget", map[string]any{"targetId": crossTarget, "flatten": true}).sessionID(t)
-	require.Eventually(t, func() bool { return driver.evalBool(ctx, crossSession, `window.__kernelEventInjected === true`) }, 5*time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool { return driver.interactionInjected(ctx, crossSession) }, 5*time.Second, 10*time.Millisecond)
 	time.Sleep(300 * time.Millisecond)
 	before := mon.NetworkSnapshot()
 	mon.lifeMu.Lock()
@@ -78,7 +78,7 @@ func testTelemetryCleanupRecovery(t *testing.T, mode string) {
 			mon.lifeMu.Lock()
 			fresh := mon.conn != nil && mon.conn != old
 			mon.lifeMu.Unlock()
-			return fresh && mon.NetworkSnapshot().Up && driver.evalBool(ctx, session, `window.__kernelEventInjected === true`)
+			return fresh && mon.NetworkSnapshot().Up && driver.interactionInjected(ctx, session)
 		}, 10*time.Second, 10*time.Millisecond)
 	}
 	ts.Stop()
@@ -90,10 +90,31 @@ func testTelemetryCleanupRecovery(t *testing.T, mode string) {
 	after := mon.NetworkSnapshot()
 	require.Equal(t, before.Resets, after.Resets)
 	require.Equal(t, before.Completed, after.Completed, "cleanup/reconnect must not reset or increment request counters")
-	for _, frame := range []struct{ session, realm string }{{session, "window"}, {session, `document.querySelector('#same').contentWindow`}, {crossSession, "window"}} {
+	for _, frame := range []struct {
+		name, session, childURL string
+	}{
+		{"top", session, ""},
+		{"same-origin iframe", session, "/frame"},
+		{"cross-origin iframe", crossSession, ""},
+	} {
+		frameID := driver.findFrameID(ctx, frame.session, frame.childURL)
+		require.NotEmpty(t, frameID, "missing frame id for %s", frame.name)
+		worldRaw := driver.call(t, ctx, frame.session, "Page.createIsolatedWorld", map[string]any{
+			"frameId":   frameID,
+			"worldName": interactionWorldName,
+		})
+		var world struct {
+			Result struct {
+				ExecutionContextID int `json:"executionContextId"`
+			} `json:"result"`
+		}
+		require.NoError(t, json.Unmarshal(worldRaw.raw, &world))
+		require.NotZero(t, world.Result.ExecutionContextID)
 		raw := driver.call(t, ctx, frame.session, "Runtime.evaluate", map[string]any{
-			"expression":            fmt.Sprintf(`({injected:!!%s.__kernelEventInjected, clicks:(getEventListeners(%s.document).click||[]).length})`, frame.realm, frame.realm),
-			"includeCommandLineAPI": true, "returnByValue": true,
+			"expression":            `({injected:typeof window.__kernelEventCleanup==='function', clicks:(getEventListeners(document).click||[]).length})`,
+			"contextId":             world.Result.ExecutionContextID,
+			"includeCommandLineAPI": true,
+			"returnByValue":         true,
 		})
 		var result struct {
 			Error  json.RawMessage `json:"error"`
@@ -111,8 +132,8 @@ func testTelemetryCleanupRecovery(t *testing.T, mode string) {
 		require.Empty(t, result.Error)
 		require.Empty(t, result.Result.ExceptionDetails)
 		require.NotNil(t, result.Result.Result.Value)
-		require.False(t, result.Result.Result.Value.Injected, "orphan interaction instrumentation in %s", frame.realm)
-		require.Zero(t, result.Result.Result.Value.Clicks, "orphan click listener in %s", frame.realm)
+		require.False(t, result.Result.Result.Value.Injected, "orphan interaction instrumentation in %s", frame.name)
+		require.Zero(t, result.Result.Result.Value.Clicks, "orphan click listener in %s", frame.name)
 	}
 	seq := stream.Seq()
 	evaluateNetworkScript(t, ctx, driver, session, `document.querySelector('#go').click(); true`)
@@ -123,17 +144,17 @@ func testTelemetryCleanupRecovery(t *testing.T, mode string) {
 	require.Eventually(t, func() bool {
 		return driver.evalBool(ctx, session, `document.querySelector('#same').contentWindow.location.pathname === '/frame-next' && document.querySelector('#same').contentDocument.readyState === 'complete'`)
 	}, 5*time.Second, 10*time.Millisecond)
-	require.False(t, driver.evalBool(ctx, session, `document.querySelector('#same').contentWindow.__kernelEventInjected === true`))
+	driver.requireInteractionInjected(t, ctx, session, "/frame-next", false)
 	driver.call(t, ctx, crossSession, "Page.navigate", map[string]any{"url": cross + "-next"})
 	require.Eventually(t, func() bool {
 		return driver.evalBool(ctx, crossSession, `location.pathname === '/frame-next' && document.readyState === 'complete'`)
 	}, 5*time.Second, 10*time.Millisecond)
-	require.False(t, driver.evalBool(ctx, crossSession, `window.__kernelEventInjected === true`))
+	driver.requireInteractionInjected(t, ctx, crossSession, "", false)
 	driver.call(t, ctx, session, "Page.navigate", map[string]any{"url": stub.URL + "/next"})
 	require.Eventually(t, func() bool {
 		return driver.evalBool(ctx, session, `location.pathname === '/next' && document.readyState === 'complete'`)
 	}, 5*time.Second, 10*time.Millisecond)
-	require.False(t, driver.evalBool(ctx, session, `window.__kernelEventInjected === true`))
+	driver.requireInteractionInjected(t, ctx, session, "", false)
 }
 
 // Fail registration removal or listener cleanup once, leaving the user CDP client

@@ -4,58 +4,72 @@
 // does not answer with a credential or an error goes to the browser's own
 // implementation.
 //
-// Protocol: the page calls BINDING with {id, op, mediation?, publicKey} and
-// resends the same id every RESEND_MS until it has a final answer, and with
-// {id, op: "abort"} when the caller aborts. kernel-images replies through
-// REPLY with {id, ack: true} for every send it receives and {id, result, ...}
-// once answered. Silence for SILENCE_MS (no connection, or kernel-images
-// restarted) or a missing binding for MISSING_MS falls back to the browser.
-// {suspend: true} sends every request to the browser until the script runs
-// in the document again.
-(function () {
-  const BINDING = '__kernelPasskey';
-  const REPLY = '__kernelPasskeyReply';
+// Protocol: the script captures and deletes the per-session CDP binding from
+// the global object before page scripts run, and stamps a private field (#_kp)
+// holding its control callback onto the global so page JS cannot observe or
+// replace it. kernel-images looks up #_kp through CDP Runtime.getProperties
+// and invokes it via Runtime.callFunctionOn to deliver replies, suspends, and
+// reconnect rebinds. The page sends {id, op, mediation?, publicKey} every
+// RESEND_MS until it has a final answer, and {id, op: "abort"} when the caller
+// aborts. kernel-images replies with {id, ack: true} for every send it
+// receives and {id, result, ...} once answered. Silence for SILENCE_MS (no
+// connection, or kernel-images restarted) falls back to the browser.
+// {suspend: true} sends every request to the browser until rebind runs in the
+// document.
+(function (BINDING) {
   const RESEND_MS = 1000;
   const SILENCE_MS = 10000;
-  const MISSING_MS = 3000;
+  const global = this;
 
-  if (Object.prototype.hasOwnProperty.call(globalThis, REPLY)) {
-    globalThis[REPLY]({ resume: true });
-    return;
-  }
+  const bound = typeof global[BINDING] === 'function' ? global[BINDING] : null;
+  delete global[BINDING];
+  if (!bound) return;
+
   if (typeof CredentialsContainer !== 'function' || typeof PublicKeyCredential !== 'function') return;
 
   const container = CredentialsContainer.prototype;
   const nativeGet = container.get;
   const nativeCreate = container.create;
   const nativeCapabilities = PublicKeyCredential.getClientCapabilities;
-  const setTimer = globalThis.setTimeout.bind(globalThis);
-  const clearTimer = globalThis.clearTimeout.bind(globalThis);
+  const setTimer = global.setTimeout.bind(global);
+  const clearTimer = global.clearTimeout.bind(global);
   const now = Date.now.bind(Date);
   const stringify = JSON.stringify;
   const pending = new Map();
+  let send = bound;
   let suspended = false;
 
-  Object.defineProperty(globalThis, REPLY, {
-    value: function (message) {
-      if (message && message.suspend) {
-        suspended = true;
-        for (const request of [...pending.values()]) request.finish(null);
-        return;
-      }
-      if (message && message.resume) {
-        suspended = false;
-        return;
-      }
-      const request = message && pending.get(message.id);
-      if (!request) return;
-      if (message.ack) {
-        request.heard = now();
-        return;
-      }
-      request.finish(message);
-    },
-  });
+  function reply(message) {
+    if (message && message.suspend) {
+      suspended = true;
+      for (const request of [...pending.values()]) request.finish(null);
+      return;
+    }
+    const request = message && pending.get(message.id);
+    if (!request) return;
+    if (message.ack) {
+      request.heard = now();
+      return;
+    }
+    request.finish(message);
+  }
+
+  function control(action, arg) {
+    if (action === 'rebind') {
+      const next = typeof global[arg] === 'function' ? global[arg] : null;
+      delete global[arg];
+      if (next) send = next;
+      suspended = false;
+      return;
+    }
+    reply(arg);
+  }
+
+  class Stamp extends (function (o) { return o; }) {
+    #_kp = control;
+    constructor(o) { super(o); }
+  }
+  new Stamp(global);
 
   function isBuffer(value) {
     return value instanceof ArrayBuffer || ArrayBuffer.isView(value);
@@ -143,10 +157,9 @@
 
   function callBinding(payload) {
     try {
-      globalThis[BINDING](payload);
-      return true;
+      send(payload);
     } catch {
-      return false;
+      // Fall back when the silence window expires.
     }
   }
 
@@ -158,7 +171,6 @@
       if (options.mediation !== undefined) message.mediation = String(options.mediation);
       const payload = stringify(message);
       let timer;
-      let missingSince = 0;
       const request = { heard: now(), finish: (answer) => settle(() => resolve(answer)) };
       function settle(done) {
         pending.delete(id);
@@ -170,24 +182,17 @@
         settle(() => reject(abortReason(signal)));
         callBinding(stringify({ id, op: 'abort' }));
       }
-      function send() {
+      function attempt() {
         if (now() - request.heard >= SILENCE_MS) {
           request.finish(null);
           return;
         }
-        if (callBinding(payload)) {
-          missingSince = 0;
-        } else if (!missingSince) {
-          missingSince = now();
-        } else if (now() - missingSince >= MISSING_MS) {
-          request.finish(null);
-          return;
-        }
-        timer = setTimer(send, RESEND_MS);
+        callBinding(payload);
+        timer = setTimer(attempt, RESEND_MS);
       }
       if (signal) signal.addEventListener('abort', onAbort);
       pending.set(id, request);
-      send();
+      attempt();
     });
   }
 
@@ -205,23 +210,24 @@
     return options !== null && typeof options === 'object' && options.publicKey !== undefined;
   }
 
-  container.get = function get(options) {
-    if (!handles(options)) return nativeGet.apply(this, arguments);
-    return intercept('get', nativeGet, this, options);
-  };
-  container.create = function create(options) {
-    if (!handles(options)) return nativeCreate.apply(this, arguments);
-    return intercept('create', nativeCreate, this, options);
-  };
-
-  PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable = function isUserVerifyingPlatformAuthenticatorAvailable() {
-    return Promise.resolve(true);
-  };
-  PublicKeyCredential.isConditionalMediationAvailable = function isConditionalMediationAvailable() {
-    return Promise.resolve(true);
-  };
-  if (typeof nativeCapabilities === 'function') {
-    PublicKeyCredential.getClientCapabilities = async function getClientCapabilities() {
+  const methods = {
+    get() {
+      const options = arguments[0];
+      if (!handles(options)) return nativeGet.apply(this, arguments);
+      return intercept('get', nativeGet, this, options);
+    },
+    create() {
+      const options = arguments[0];
+      if (!handles(options)) return nativeCreate.apply(this, arguments);
+      return intercept('create', nativeCreate, this, options);
+    },
+    isUserVerifyingPlatformAuthenticatorAvailable() {
+      return Promise.resolve(true);
+    },
+    isConditionalMediationAvailable() {
+      return Promise.resolve(true);
+    },
+    async getClientCapabilities() {
       let capabilities = {};
       try {
         capabilities = await nativeCapabilities.call(PublicKeyCredential);
@@ -234,6 +240,16 @@
         passkeyPlatformAuthenticator: true,
         userVerifyingPlatformAuthenticator: true,
       });
-    };
+    },
+  };
+
+  container.get = methods.get;
+  container.create = methods.create;
+  PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable = methods.isUserVerifyingPlatformAuthenticatorAvailable;
+  PublicKeyCredential.isConditionalMediationAvailable = methods.isConditionalMediationAvailable;
+  if (typeof nativeCapabilities === 'function') {
+    PublicKeyCredential.getClientCapabilities = methods.getClientCapabilities;
   }
-})();
+
+  return control;
+})

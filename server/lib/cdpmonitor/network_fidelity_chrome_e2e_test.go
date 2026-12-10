@@ -73,7 +73,7 @@ func TestNetworkWireCapture(t *testing.T) {
 	m := New(&staticUpstream{url: ws}, ec.publishFn(), 99, discardLogger, nil)
 	require.NoError(t, m.Start(ctx))
 	defer m.Stop()
-	require.Eventually(t, func() bool { return driver.evalBool(ctx, session, "window.__kernelEventInjected === true") }, 10*time.Second, 20*time.Millisecond)
+	require.Eventually(t, func() bool { return driver.interactionInjected(ctx, session) }, 10*time.Second, 20*time.Millisecond)
 	driver.call(t, ctx, session, "Page.navigate", map[string]any{"url": stub.URL + "/document"})
 	require.Eventually(t, func() bool {
 		return driver.evalBool(ctx, session, fmt.Sprintf(`location.href === %q && document.readyState === "complete"`, stub.URL+"/document"))
@@ -174,7 +174,7 @@ func TestNetworkBodiesSurviveNavigation(t *testing.T) {
 	m := New(&staticUpstream{url: ws}, ec.publishFn(), 99, discardLogger, nil)
 	require.NoError(t, m.Start(ctx))
 	defer m.Stop()
-	require.Eventually(t, func() bool { return driver.evalBool(ctx, session, "window.__kernelEventInjected === true") }, 10*time.Second, 20*time.Millisecond)
+	require.Eventually(t, func() bool { return driver.interactionInjected(ctx, session) }, 10*time.Second, 20*time.Millisecond)
 	driver.call(t, ctx, session, "Page.navigate", map[string]any{"url": stub.URL + "/document"})
 	require.Eventually(t, func() bool {
 		return driver.evalBool(ctx, session, fmt.Sprintf(`location.href === %q && document.readyState === "complete"`, stub.URL+"/document"))
@@ -302,7 +302,7 @@ func TestNetworkExtensionAttribution(t *testing.T) {
 
 	page := driver.call(t, ctx, "", "Target.createTarget", map[string]any{"url": "about:blank"}).targetID(t)
 	pageSession := driver.call(t, ctx, "", "Target.attachToTarget", map[string]any{"targetId": page, "flatten": true}).sessionID(t)
-	require.Eventually(t, func() bool { return driver.evalBool(ctx, pageSession, "window.__kernelEventInjected === true") }, 5*time.Second, 20*time.Millisecond)
+	require.Eventually(t, func() bool { return driver.interactionInjected(ctx, pageSession) }, 5*time.Second, 20*time.Millisecond)
 	for index, destination := range []string{"chrome-extension://" + extensionID + "/page.html", stub.URL + "/page"} {
 		driver.call(t, ctx, pageSession, "Page.navigate", map[string]any{"url": destination})
 		require.Eventually(t, func() bool {
@@ -358,7 +358,7 @@ func TestNetworkBundledExtensionAttribution(t *testing.T) {
 	require.NoError(t, m.Start(ctx))
 	defer m.Stop()
 	require.Eventually(t, func() bool {
-		return driver.evalBool(ctx, session, fmt.Sprintf(`location.hostname === %q && window.__kernelEventInjected === true`, extensionID))
+		return driver.evalBool(ctx, session, fmt.Sprintf(`location.hostname === %q`, extensionID)) && driver.interactionInjected(ctx, session)
 	}, 5*time.Second, 20*time.Millisecond)
 	evaluateNetworkScript(t, ctx, driver, session, fmt.Sprintf(`fetch(%q).then(r=>r.json())`, stub.URL+"/bundled-api"))
 	for _, typ := range []string{EventNetworkRequest, EventNetworkResponse} {

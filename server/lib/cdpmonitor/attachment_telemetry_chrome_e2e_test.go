@@ -62,13 +62,13 @@ func TestTelemetryWaitsForAttachmentChrome(t *testing.T) {
 			}
 			require.False(t, mon.NetworkSnapshot().Up)
 			require.Never(t, func() bool {
-				return driver.evalBool(ctx, session, `window.__kernelEventInjected === true`)
+				return driver.interactionInjected(ctx, session)
 			}, 250*time.Millisecond, 10*time.Millisecond, "optional injection ran before attachment recovery")
 			release()
 			waitForTelemetryReconcile(t, mon, true)
 			for i := 0; i < 3; i++ {
 				require.Eventually(t, func() bool {
-					return driver.evalBool(ctx, session, `window.__kernelEventInjected === true`)
+					return driver.interactionInjected(ctx, session)
 				}, time.Second, 10*time.Millisecond)
 				checkpoint := ec.checkpoint()
 				evaluateNetworkScript(t, ctx, driver, session, `document.querySelector('#go').click(); true`)
@@ -76,7 +76,7 @@ func TestTelemetryWaitsForAttachmentChrome(t *testing.T) {
 				if i < 2 {
 					require.NoError(t, mon.SetTelemetry(false))
 					waitForTelemetryReconcile(t, mon, false)
-					require.False(t, driver.evalBool(ctx, session, `window.__kernelEventInjected === true`))
+					require.False(t, driver.interactionInjected(ctx, session))
 					require.NoError(t, mon.SetTelemetry(true))
 					waitForTelemetryReconcile(t, mon, true)
 				}

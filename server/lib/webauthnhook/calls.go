@@ -3,6 +3,7 @@ package webauthnhook
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/url"
 	"strings"
 	"time"
@@ -42,8 +43,8 @@ type pageCall struct {
 	PublicKey json.RawMessage `json:"publicKey"`
 }
 
-// pageMessage is what kernel-images sends the page through REPLY: an
-// acknowledgement, a final answer, or a suspension of the whole document.
+// pageMessage is what kernel-images sends the page: an acknowledgement,
+// a final answer, or a suspension of the whole document.
 type pageMessage struct {
 	ID      string `json:"id,omitempty"`
 	Ack     bool   `json:"ack,omitempty"`
@@ -101,7 +102,7 @@ func (c *connection) handleCall(sessionID string, contextID int, payload string)
 
 // dispatch acknowledges a new request, asks the signer when the request is
 // eligible, and delivers the answer unless the request was dropped meanwhile.
-func (c *connection) dispatch(ctx context.Context, s *session, ec executionContext, pc pageCall, pending *call) {
+func (c *connection) dispatch(ctx context.Context, s *session, ec *executionContext, pc pageCall, pending *call) {
 	defer pending.cancel()
 	c.deliver(s, ec, pageMessage{ID: pc.ID, Ack: true})
 	topOrigin := c.topOrigin(ctx, s.id)
@@ -153,12 +154,19 @@ func (c *connection) lookupTopOrigin(sessionID string) (string, bool) {
 		return "", false
 	}
 	id, ok := page.frameContexts[mainFrameID]
-	return page.contexts[id].origin, ok
+	if !ok {
+		return "", false
+	}
+	ec := page.contexts[id]
+	if ec == nil {
+		return "", false
+	}
+	return ec.origin, true
 }
 
 // eligible builds the signer request when the hook is on, both origins are
 // ones WebAuthn serves, and the document's permissions policy allows the call.
-func (c *connection) eligible(s *session, ec executionContext, pc pageCall, topOrigin string) (Request, bool) {
+func (c *connection) eligible(s *session, ec *executionContext, pc pageCall, topOrigin string) (Request, bool) {
 	origin, secure := secureOrigin(ec.origin)
 	top, topSecure := secureOrigin(topOrigin)
 	if !c.hook.enabled.Load() || !secure || !topSecure || !c.permitted(s, ec.frameID, pc.Op) {
@@ -235,17 +243,271 @@ func secureOrigin(origin string) (string, bool) {
 	return "", false
 }
 
-// deliver calls REPLY in one execution context. Documents without the hook
-// throw, which is harmless.
-func (c *connection) deliver(s *session, ec executionContext, msg pageMessage) {
-	data, _ := json.Marshal(msg)
+func (c *connection) syncLateContext(s *session, ec *executionContext) {
+	ctx, cancel := context.WithTimeout(context.Background(), setupTimeout)
+	defer cancel()
+	c.syncContext(ctx, s, ec)
+}
+
+// acquireResolve serializes control-handle lookup and existing-context sync per
+// executionContext so concurrent callers never double-install or race on ec.
+func (c *connection) acquireResolve(ctx context.Context, ec *executionContext) (func(), bool) {
+	for {
+		c.mu.Lock()
+		if ec.resolving == nil {
+			done := make(chan struct{})
+			ec.resolving = done
+			c.mu.Unlock()
+			return func() {
+				c.mu.Lock()
+				ec.resolving = nil
+				close(done)
+				c.mu.Unlock()
+			}, true
+		}
+		wait := ec.resolving
+		c.mu.Unlock()
+		select {
+		case <-wait:
+		case <-ctx.Done():
+			return nil, false
+		}
+	}
+}
+
+func (c *connection) nextLookupGroup() string {
+	return fmt.Sprintf("webauthn-lookup-%d", c.lookupSeq.Add(1))
+}
+
+func (c *connection) releaseObjectGroup(s *session, group string) {
 	ctx, cancel := context.WithTimeout(context.Background(), deliverTimeout)
 	defer cancel()
-	if _, err := s.cdp.Send(ctx, "Runtime.evaluate", map[string]any{
-		"expression":      replyFunction + "(" + string(data) + ")",
+	_, _ = s.cdp.Send(ctx, "Runtime.releaseObjectGroup", map[string]any{"objectGroup": group})
+}
+
+// lookupPrivateControl reads #_kp from windowObjectID's privateProperties and
+// promotes its handle into controlObjectGroup so the caller can release the
+// scratch lookup group (which holds ~1,000 RemoteObject handles returned by
+// Runtime.getProperties(ownProperties) on window).
+func (c *connection) lookupPrivateControl(ctx context.Context, s *session, windowObjectID string) string {
+	raw, err := s.cdp.Send(ctx, "Runtime.getProperties", map[string]any{
+		"objectId":      windowObjectID,
+		"ownProperties": true,
+	})
+	if err != nil {
+		return ""
+	}
+	var resp struct {
+		PrivateProperties []struct {
+			Name  string `json:"name"`
+			Value struct {
+				Type     string `json:"type"`
+				ObjectID string `json:"objectId"`
+			} `json:"value"`
+		} `json:"privateProperties"`
+	}
+	if json.Unmarshal(raw, &resp) != nil {
+		return ""
+	}
+	var tempID string
+	for _, prop := range resp.PrivateProperties {
+		if prop.Name == privateControlField && prop.Value.Type == "function" && prop.Value.ObjectID != "" {
+			tempID = prop.Value.ObjectID
+			break
+		}
+	}
+	if tempID == "" {
+		return ""
+	}
+	promotedRaw, err := s.cdp.Send(ctx, "Runtime.callFunctionOn", map[string]any{
+		"objectId":            tempID,
+		"functionDeclaration": "function() { return this; }",
+		"objectGroup":         controlObjectGroup,
+		"silent":              true,
+	})
+	if err != nil {
+		return ""
+	}
+	var promoted struct {
+		Result struct {
+			Type     string `json:"type"`
+			ObjectID string `json:"objectId"`
+		} `json:"result"`
+	}
+	if json.Unmarshal(promotedRaw, &promoted) != nil || promoted.Result.Type != "function" {
+		return ""
+	}
+	return promoted.Result.ObjectID
+}
+
+func (c *connection) rebindOrInstall(ctx context.Context, s *session, ec *executionContext, controlID string) {
+	if controlID != "" {
+		if _, err := s.cdp.Send(ctx, "Runtime.callFunctionOn", map[string]any{
+			"objectId":            controlID,
+			"functionDeclaration": "function(binding) { this('rebind', binding); }",
+			"arguments":           []map[string]any{{"value": s.bindingName}},
+			"silent":              true,
+		}); err != nil {
+			c.hook.log.Debug("webauthn: failed to rebind document", "session", s.id, "err", err)
+			return
+		}
+		c.mu.Lock()
+		ec.controlObjectID = controlID
+		c.mu.Unlock()
+		return
+	}
+
+	raw, err := s.cdp.Send(ctx, "Runtime.evaluate", map[string]any{
+		"expression":      s.hookSource,
 		"uniqueContextId": ec.uniqueID,
+		"objectGroup":     controlObjectGroup,
 		"silent":          true,
-	}); err != nil {
+	})
+	if err != nil {
+		c.hook.log.Debug("webauthn: failed to install hook on existing document", "session", s.id, "err", err)
+		return
+	}
+	var installResp struct {
+		Result struct {
+			Type     string `json:"type"`
+			ObjectID string `json:"objectId"`
+		} `json:"result"`
+	}
+	if json.Unmarshal(raw, &installResp) == nil && installResp.Result.Type == "function" && installResp.Result.ObjectID != "" {
+		c.mu.Lock()
+		ec.controlObjectID = installResp.Result.ObjectID
+		c.mu.Unlock()
+	}
+}
+
+// attachExistingContext runs immediately after Runtime.addBinding on a context
+// whose #_kp handle was already pre-resolved before addBinding. Because only
+// one CDP command runs per context after addBinding, the binding's window
+// exposure stays around a single round trip.
+func (c *connection) attachExistingContext(ctx context.Context, s *session, ec *executionContext) {
+	release, ok := c.acquireResolve(ctx, ec)
+	if !ok {
+		return
+	}
+	defer release()
+
+	c.mu.Lock()
+	controlID := ec.controlObjectID
+	c.mu.Unlock()
+	c.rebindOrInstall(ctx, s, ec, controlID)
+}
+
+// syncContext hooks or rebinds a document that was already open when this
+// session attached. If addScriptToEvaluateOnNewDocument already ran hook.js on
+// ec, s.bindingName is already gone from the global object and this is a no-op.
+func (c *connection) syncContext(ctx context.Context, s *session, ec *executionContext) {
+	release, ok := c.acquireResolve(ctx, ec)
+	if !ok {
+		return
+	}
+	defer release()
+
+	group := c.nextLookupGroup()
+	// Evaluate `this` rather than `globalThis` because page JS can overwrite globalThis.
+	raw, err := s.cdp.Send(ctx, "Runtime.evaluate", map[string]any{
+		"expression":      fmt.Sprintf("typeof this[%q] === 'function' ? this : null", s.bindingName),
+		"uniqueContextId": ec.uniqueID,
+		"objectGroup":     group,
+		"silent":          true,
+	})
+	if err != nil {
+		return
+	}
+	var evalResp struct {
+		Result struct {
+			ObjectID string `json:"objectId"`
+		} `json:"result"`
+	}
+	if json.Unmarshal(raw, &evalResp) != nil || evalResp.Result.ObjectID == "" {
+		return
+	}
+	defer c.releaseObjectGroup(s, group)
+
+	c.rebindOrInstall(ctx, s, ec, c.lookupPrivateControl(ctx, s, evalResp.Result.ObjectID))
+}
+
+func (c *connection) ensureControlHandle(ctx context.Context, s *session, ec *executionContext) string {
+	c.mu.Lock()
+	if ec.controlObjectID != "" {
+		id := ec.controlObjectID
+		c.mu.Unlock()
+		return id
+	}
+	c.mu.Unlock()
+
+	release, ok := c.acquireResolve(ctx, ec)
+	if !ok {
+		return ""
+	}
+	defer release()
+
+	c.mu.Lock()
+	if ec.controlObjectID != "" {
+		id := ec.controlObjectID
+		c.mu.Unlock()
+		return id
+	}
+	c.mu.Unlock()
+
+	group := c.nextLookupGroup()
+	// Evaluate `this` rather than `globalThis` because page JS can overwrite globalThis.
+	raw, err := s.cdp.Send(ctx, "Runtime.evaluate", map[string]any{
+		"expression":      "this",
+		"uniqueContextId": ec.uniqueID,
+		"objectGroup":     group,
+		"silent":          true,
+	})
+	if err != nil {
+		return ""
+	}
+	var evalResp struct {
+		Result struct {
+			ObjectID string `json:"objectId"`
+		} `json:"result"`
+	}
+	if json.Unmarshal(raw, &evalResp) != nil || evalResp.Result.ObjectID == "" {
+		return ""
+	}
+	defer c.releaseObjectGroup(s, group)
+
+	controlID := c.lookupPrivateControl(ctx, s, evalResp.Result.ObjectID)
+	if controlID != "" {
+		c.mu.Lock()
+		ec.controlObjectID = controlID
+		c.mu.Unlock()
+	}
+	return controlID
+}
+
+// deliver calls hook.js's private control callback in one execution context.
+// Documents without the hook have no private field handle, which is harmless.
+func (c *connection) deliver(s *session, ec *executionContext, msg pageMessage) {
+	ctx, cancel := context.WithTimeout(context.Background(), deliverTimeout)
+	defer cancel()
+	objectID := c.ensureControlHandle(ctx, s, ec)
+	if objectID == "" {
+		c.hook.log.Debug("webauthn: no control handle in execution context", "session", s.id)
+		return
+	}
+	raw, err := s.cdp.Send(ctx, "Runtime.callFunctionOn", map[string]any{
+		"objectId":            objectID,
+		"functionDeclaration": "function(message) { this('reply', message); }",
+		"arguments":           []map[string]any{{"value": msg}},
+		"silent":              true,
+	})
+	if err != nil {
 		c.hook.log.Debug("webauthn: failed to deliver reply", "session", s.id, "err", err)
+		return
+	}
+	var resp struct {
+		ExceptionDetails json.RawMessage `json:"exceptionDetails"`
+	}
+	if json.Unmarshal(raw, &resp) == nil && len(resp.ExceptionDetails) > 0 {
+		c.hook.log.Debug("webauthn: reply threw in page context", "session", s.id, "exception", string(resp.ExceptionDetails))
 	}
 }

@@ -13,17 +13,20 @@ package webauthnhook
 
 import (
 	"context"
+	"crypto/rand"
 	_ "embed"
 	"errors"
+	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"sync/atomic"
 )
 
-// bindingName must match BINDING and replyFunction must match REPLY in hook.js.
+// privateControlField must match the private field stamped onto the global by hook.js.
 const (
-	bindingName   = "__kernelPasskey"
-	replyFunction = "__kernelPasskeyReply"
+	privateControlField = "#_kp"
+	controlObjectGroup  = "webauthn"
 )
 
 var (
@@ -36,7 +39,15 @@ var (
 )
 
 //go:embed hook.js
-var hookSource string
+var hookSourceTemplate string
+
+func randomIdent() string {
+	return "_" + strings.ToLower(rand.Text())
+}
+
+func renderHookSource(binding string) string {
+	return fmt.Sprintf("%s.call(this, %q);", strings.TrimSpace(hookSourceTemplate), binding)
+}
 
 type Config struct {
 	// StatePath keeps the enabled flag across restarts of this process.

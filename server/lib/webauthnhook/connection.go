@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/kernel/kernel-images/server/lib/browsersurface"
@@ -11,24 +12,26 @@ import (
 )
 
 const (
-	dialTimeout     = 5 * time.Second
-	probeInterval   = 5 * time.Second
-	probeTimeout    = 5 * time.Second
-	reconnectMin    = 250 * time.Millisecond
-	reconnectMax    = 5 * time.Second
-	setupTimeout    = 10 * time.Second
-	setupRetryDelay = time.Second
-	installWait     = 15 * time.Second
-	installPollGap  = 50 * time.Millisecond
+	dialTimeout      = 5 * time.Second
+	probeInterval    = 5 * time.Second
+	probeTimeout     = 5 * time.Second
+	reconnectMin     = 250 * time.Millisecond
+	reconnectMax     = 5 * time.Second
+	setupTimeout     = 10 * time.Second
+	setupRetryDelay  = time.Second
+	contextSyncWait  = 250 * time.Millisecond
+	installWait      = 15 * time.Second
+	installPollGap   = 50 * time.Millisecond
 )
 
 // connection is one DevTools connection and the page and iframe targets it
 // has attached. Its sessions, bindings, and scripts end with it.
 type connection struct {
-	hook     *Hook
-	protocol *cdpclient.Client
-	surface  *browsersurface.Tracker
-	done     chan struct{} // closed once its events are consumed
+	hook      *Hook
+	protocol  *cdpclient.Client
+	surface   *browsersurface.Tracker
+	done      chan struct{} // closed once its events are consumed
+	lookupSeq atomic.Uint64
 	// pageSession resolves a session to the page containing it; the tracker's
 	// PageSession.
 	pageSession func(sessionID string) (pageSessionID, mainFrameID string, ok bool)
@@ -52,9 +55,11 @@ func (c cdpSession) Send(ctx context.Context, method string, params any) (json.R
 }
 
 type executionContext struct {
-	uniqueID string
-	origin   string
-	frameID  string
+	uniqueID        string
+	origin          string
+	frameID         string
+	controlObjectID string        // connection.mu; RemoteObject handle to hook.js's control function
+	resolving       chan struct{} // connection.mu; non-nil while lookup or sync is in flight
 }
 
 type session struct {
@@ -63,10 +68,15 @@ type session struct {
 	targetType string
 	cdp        sender
 
-	attempted     bool                     // connection.mu; first setup attempt has finished
-	contexts      map[int]executionContext // connection.mu; main-world contexts only
-	frameContexts map[string]int           // connection.mu; frame ID -> its newest main-world context
-	calls         map[callKey]*call        // connection.mu
+	bindingName     string
+	hookSource      string
+	attempted       bool                      // connection.mu; first setup attempt has finished
+	scriptInstalled bool                      // connection.mu; addScriptToEvaluateOnNewDocument succeeded
+	contextArrived  chan struct{}             // connection.mu; closed on first main-world context
+	contextReady    bool                      // connection.mu; whether contextArrived is closed
+	contexts        map[int]*executionContext // connection.mu; main-world contexts only
+	frameContexts   map[string]int            // connection.mu; frame ID -> its newest main-world context
+	calls           map[callKey]*call         // connection.mu
 }
 
 // dropCalls forgets the calls match selects, cancelling any still in flight
@@ -224,7 +234,10 @@ func (c *connection) handleEvent(event browsersurface.Event) {
 }
 
 func (c *connection) track(s *session) *session {
-	s.contexts = make(map[int]executionContext)
+	s.bindingName = randomIdent()
+	s.hookSource = renderHookSource(s.bindingName)
+	s.contextArrived = make(chan struct{})
+	s.contexts = make(map[int]*executionContext)
 	s.frameContexts = make(map[string]int)
 	s.calls = make(map[callKey]*call)
 	c.mu.Lock()
@@ -266,12 +279,81 @@ func (c *connection) install(s *session) error {
 	}{
 		{"Runtime.enable", nil},
 		{"Page.enable", nil},
-		{"Runtime.addBinding", map[string]any{"name": bindingName}},
-		{"Page.addScriptToEvaluateOnNewDocument", map[string]any{"source": hookSource, "runImmediately": true}},
 	} {
 		if _, err := s.cdp.Send(ctx, command.method, command.params); err != nil {
 			return err
 		}
+	}
+	// On a live browser connection, wait briefly for Runtime.enable's first
+	// executionContextCreated event to drain through browsersurface, then
+	// pre-resolve #_kp handles on all existing contexts BEFORE adding the
+	// binding so the binding only sits on window for one command per context.
+	if c.protocol != nil {
+		select {
+		case <-s.contextArrived:
+		case <-time.After(contextSyncWait):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	c.mu.Lock()
+	existing := make([]*executionContext, 0, len(s.contexts))
+	seen := make(map[*executionContext]struct{}, len(s.contexts))
+	for _, ec := range s.contexts {
+		existing = append(existing, ec)
+		seen[ec] = struct{}{}
+	}
+	c.mu.Unlock()
+	if len(existing) > 0 {
+		var wg sync.WaitGroup
+		for _, ec := range existing {
+			wg.Go(func() { c.ensureControlHandle(ctx, s, ec) })
+		}
+		wg.Wait()
+	}
+
+	if _, err := s.cdp.Send(ctx, "Runtime.addBinding", map[string]any{"name": s.bindingName}); err != nil {
+		return err
+	}
+
+	// Register future-document injection and rebind/install existing contexts
+	// in parallel immediately after Runtime.addBinding to minimize how long
+	// s.bindingName is visible on already-open documents.
+	var (
+		addScriptErr error
+		wg           sync.WaitGroup
+	)
+	wg.Go(func() {
+		_, addScriptErr = s.cdp.Send(ctx, "Page.addScriptToEvaluateOnNewDocument", map[string]any{"source": s.hookSource})
+	})
+	for _, ec := range existing {
+		wg.Go(func() { c.attachExistingContext(ctx, s, ec) })
+	}
+	wg.Wait()
+	if addScriptErr != nil {
+		// Best-effort cleanup so a failed addScript doesn't leave s.bindingName
+		// exposed on future documents if reconcile's retry also fails.
+		removeCtx, removeCancel := context.WithTimeout(context.Background(), deliverTimeout)
+		_, _ = s.cdp.Send(removeCtx, "Runtime.removeBinding", map[string]any{"name": s.bindingName})
+		removeCancel()
+		return addScriptErr
+	}
+
+	c.mu.Lock()
+	s.scriptInstalled = true
+	var late []*executionContext
+	for _, ec := range s.contexts {
+		if _, ok := seen[ec]; !ok {
+			late = append(late, ec)
+		}
+	}
+	c.mu.Unlock()
+	if len(late) > 0 {
+		var lateWG sync.WaitGroup
+		for _, ec := range late {
+			lateWG.Go(func() { c.syncContext(ctx, s, ec) })
+		}
+		lateWG.Wait()
 	}
 	return nil
 }
@@ -293,14 +375,33 @@ func (c *connection) protocolEvent(sessionID, method string, params json.RawMess
 		if json.Unmarshal(params, &event) != nil || !event.Context.AuxData.IsDefault {
 			return
 		}
+		var syncSession *session
+		var syncEC *executionContext
 		c.mu.Lock()
 		if s := c.sessions[sessionID]; s != nil {
-			s.contexts[event.Context.ID] = executionContext{
+			ec := &executionContext{
 				uniqueID: event.Context.UniqueID, origin: event.Context.Origin, frameID: event.Context.AuxData.FrameID,
 			}
+			s.contexts[event.Context.ID] = ec
 			s.frameContexts[event.Context.AuxData.FrameID] = event.Context.ID
+			if !s.contextReady {
+				s.contextReady = true
+				close(s.contextArrived)
+			}
+			// Covers two races: pre-existing same-process frames whose
+			// executionContextCreated event drained through browsersurface
+			// after install snapshotted s.contexts, and navigations that
+			// created a context before addScriptToEvaluateOnNewDocument landed.
+			// For normal new documents addScript already deleted s.bindingName,
+			// so syncLateContext exits after one fast check.
+			if s.scriptInstalled && c.protocol != nil {
+				syncSession, syncEC = s, ec
+			}
 		}
 		c.mu.Unlock()
+		if syncSession != nil {
+			go c.syncLateContext(syncSession, syncEC)
+		}
 	case "Runtime.executionContextDestroyed":
 		var event struct {
 			ID int `json:"executionContextId"`
@@ -333,8 +434,14 @@ func (c *connection) protocolEvent(sessionID, method string, params json.RawMess
 			Payload   string `json:"payload"`
 			ContextID int    `json:"executionContextId"`
 		}
-		if json.Unmarshal(params, &event) == nil && event.Name == bindingName && len(event.Payload) <= maxCallBytes {
-			c.handleCall(sessionID, event.ContextID, event.Payload)
+		if json.Unmarshal(params, &event) == nil && len(event.Payload) <= maxCallBytes {
+			c.mu.Lock()
+			s := c.sessions[sessionID]
+			match := s != nil && event.Name == s.bindingName
+			c.mu.Unlock()
+			if match {
+				c.handleCall(sessionID, event.ContextID, event.Payload)
+			}
 		}
 	}
 }
@@ -344,7 +451,7 @@ func (c *connection) protocolEvent(sessionID, method string, params json.RawMess
 func (c *connection) suspendAll() {
 	type target struct {
 		s  *session
-		ec executionContext
+		ec *executionContext
 	}
 	var targets []target
 	c.mu.Lock()

@@ -247,37 +247,42 @@ func TestSurfaceDiscovery(t *testing.T) {
 	require.Equal(t, 1, opened)
 }
 
-// TestInjectScriptEvaluatesCurrentDocument verifies that when a page target
-// attaches, the monitor both registers interaction.js for future document loads
-// (Page.addScriptToEvaluateOnNewDocument) and evaluates it against the already
-// loaded document (Runtime.evaluate), so a page that was live before the session
-// attached gets the interaction listeners without waiting for a navigation.
-func TestInjectScriptEvaluatesCurrentDocument(t *testing.T) {
+// TestInjectScriptUsesIsolatedWorld verifies that when a page target
+// attaches, the monitor binds __kernelEvent and registers interaction.js in
+// interactionWorldName with runImmediately so both future and already-loaded
+// documents are instrumented without touching the main world.
+func TestInjectScriptUsesIsolatedWorld(t *testing.T) {
 	srv := newTestServer(t)
 	defer srv.close()
 
 	var mu sync.Mutex
-	var addScriptSession, evaluateSession string
+	var bindingWorld, addScriptSession, addScriptWorld string
+	var runImmediately bool
 	responder := func(msg cdpMessage) any {
 		switch msg.Method {
+		case "Runtime.addBinding":
+			var p struct {
+				Name                 string `json:"name"`
+				ExecutionContextName string `json:"executionContextName"`
+			}
+			_ = json.Unmarshal(msg.Params, &p)
+			if p.Name == bindingName && msg.SessionID == "session-doc" {
+				mu.Lock()
+				bindingWorld = p.ExecutionContextName
+				mu.Unlock()
+			}
 		case "Page.addScriptToEvaluateOnNewDocument":
 			var p struct {
-				Source string `json:"source"`
+				Source         string `json:"source"`
+				WorldName      string `json:"worldName"`
+				RunImmediately bool   `json:"runImmediately"`
 			}
 			_ = json.Unmarshal(msg.Params, &p)
 			if p.Source == injectedJS {
 				mu.Lock()
 				addScriptSession = msg.SessionID
-				mu.Unlock()
-			}
-		case "Runtime.evaluate":
-			var p struct {
-				Expression string `json:"expression"`
-			}
-			_ = json.Unmarshal(msg.Params, &p)
-			if p.Expression == injectedJS {
-				mu.Lock()
-				evaluateSession = msg.SessionID
+				addScriptWorld = p.WorldName
+				runImmediately = p.RunImmediately
 				mu.Unlock()
 			}
 		}
@@ -298,8 +303,8 @@ func TestInjectScriptEvaluatesCurrentDocument(t *testing.T) {
 	require.Eventually(t, func() bool {
 		mu.Lock()
 		defer mu.Unlock()
-		return addScriptSession == "session-doc" && evaluateSession == "session-doc"
-	}, 3*time.Second, 50*time.Millisecond, "interaction.js must be injected into both future and current documents")
+		return bindingWorld == interactionWorldName && addScriptSession == "session-doc" && addScriptWorld == interactionWorldName && runImmediately
+	}, 3*time.Second, 50*time.Millisecond, "interaction.js and its binding must run in the isolated world with runImmediately")
 }
 
 func TestAttachExistingTargets(t *testing.T) {
