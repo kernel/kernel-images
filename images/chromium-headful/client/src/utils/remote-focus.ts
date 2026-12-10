@@ -4,6 +4,7 @@
 // view not served through the browser proxy) the live view falls back to the
 // cursor-shape guess.
 
+import { XK_ESCAPE, XK_F6, XK_RETURN, XK_TAB } from './text-input'
 import { Point } from './touch-gestures'
 
 export interface FieldRect {
@@ -27,12 +28,13 @@ export interface RemoteField {
   rect?: FieldRect
   // the focused field's count of focus changes and taps, sent back with a blur
   seq?: number
-  // Opaque element identity, not its HTML id. Older streams do not send it.
+  // Opaque element identity, not its HTML id. Only the focused field has one.
   targetId?: string
 }
 
 export interface FocusState {
-  mouseDowns?: number
+  // mousedowns the pages have seen, which never decreases
+  mouseDowns: number
   focus: RemoteField | null
   fields: RemoteField[]
   // the shown tab's page area; outside it is browser UI such as the address bar
@@ -40,6 +42,18 @@ export interface FocusState {
   // the page has keyboard focus, which the address bar and other browser UI take
   pageFocused: boolean
   screen: { w: number; h: number } | null
+}
+
+// A report from the stream, with what it says about where typing goes.
+export interface FocusReport {
+  state: FocusState
+  // the field keys reach now
+  observed: RemoteField | null
+  // Where a desktop IME draft with no field yet was typed: the field focus had
+  // settled on before this report, so that a report naming another drops the
+  // draft, or else the one it names. Null while the report of a key or click
+  // is still awaited.
+  bindable: RemoteField | null
 }
 
 export interface StreamSize {
@@ -93,7 +107,8 @@ export class RemoteFocus {
     private url: string,
     private open: (url: string) => EventSourceLike,
     private now: () => number,
-    private onState: (state: FocusState | null, observed: RemoteField | null, settled: RemoteField | null) => void,
+    // null once the stream is lost and nothing is known of the remote's focus
+    private onReport: (report: FocusReport | null) => void,
   ) {}
 
   get running() {
@@ -188,7 +203,7 @@ export class RemoteFocus {
     } catch (e) {
       return
     }
-    const previousClicks = this.live ? this.state?.mouseDowns : undefined
+    const previousClicks = this.live && this.state ? this.state.mouseDowns : null
     const previous = this.reportedField
     // Where focus had settled before this report. A draft begun while focus
     // was held off, with no report since, was typed there.
@@ -205,16 +220,13 @@ export class RemoteFocus {
     const current = this.reportedField
     const changed = current ? !sameFocus(current, previous) : previous !== null
     if (this.pressesAwaited > 0 && this.now() <= this.pressSettlesAt) {
-      // Without a live baseline (or on an older image), fall back to the field change.
-      const presses =
-        previousClicks !== undefined && state.mouseDowns !== undefined
-          ? Math.max(0, state.mouseDowns - previousClicks)
-          : Number(changed)
+      // Without a live baseline, fall back to the field change.
+      const presses = previousClicks !== null ? Math.max(0, state.mouseDowns - previousClicks) : Number(changed)
       this.pressesAwaited = Math.max(0, this.pressesAwaited - presses)
     } else if (changed) {
       this.keySettlesAt = -Infinity
     }
-    this.onState(state, current, settled)
+    this.onReport({ state, observed: current, bindable: settled ?? this.desktopField() })
   }
 
   private heard() {
@@ -232,7 +244,7 @@ export class RemoteFocus {
     this.fieldsJson = ''
     if (this.state !== null) {
       this.state = null
-      this.onState(null, null, null)
+      this.onReport(null)
     }
   }
 
@@ -242,6 +254,11 @@ export class RemoteFocus {
     const sy = screen && screen.h ? stream.h / screen.h : 1
     return { x: rect.x * sx, y: rect.y * sy, w: rect.w * sx, h: rect.h * sy }
   }
+}
+
+// Keys a page or the browser may answer by moving focus.
+export function movesFocus(keysym: number, modified: boolean) {
+  return modified || keysym === XK_TAB || keysym === XK_RETURN || keysym === XK_ESCAPE || keysym === XK_F6
 }
 
 // Rects move on scroll without changing the input destination.

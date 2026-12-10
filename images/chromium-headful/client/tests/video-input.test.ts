@@ -181,6 +181,23 @@ describe('video input during read-only transitions', () => {
 })
 
 describe('video touch input', () => {
+  // the component as far as losing input goes: what is held, and the remote it is released on
+  const withInput = <T extends object>(methods: Record<string, Function>, ctx: T) => {
+    const input = Object.assign(ctx, {
+      keyboard: { reset: () => {} },
+      textInput: { releaseHeld: () => {} },
+      hardwareKeysDown: new Set<string>(),
+      imeKeysDown: new Set<string>(),
+      overlayKeys: new Set<number>(),
+      pressedMouseButtons: new Set<number>(),
+      finishDesktopIme: () => {},
+    })
+    for (const name of ['releaseInput', 'releaseMouseButtons', 'resetKeyboard']) {
+      Object.assign(input, { [name]: methods[name].bind(input) })
+    }
+    const canRelease = Object.getOwnPropertyDescriptor(methods, 'canRelease')!.get!
+    return Object.defineProperty(input, 'canRelease', { get: () => canRelease.call(input) })
+  }
   const touchContext = (sent: string[]) => ({
     zoomScale: 2,
     remotePoint: (p: { x: number; y: number }) => p,
@@ -219,13 +236,12 @@ describe('video touch input', () => {
     const methods = videoMethods(async () => '')
     const sent: string[] = []
     const point = { x: 10, y: 20 }
-    const ctx = {
+    const ctx = withInput(methods, {
       ...touchContext(sent),
       connected: true,
       hosting: true,
-      pressedMouseButtons: new Set<number>(),
       gestures: { cancel: () => methods.onGestureDragEnd.call(ctx, point) },
-    }
+    })
     methods.onGestureDragStart.call(ctx, point)
     methods.onInputEnabledChanged.call(ctx, false)
     methods.onGestureDragEnd.call(ctx, point)
@@ -244,7 +260,8 @@ describe('video touch input', () => {
     (state) => {
       const methods = videoMethods(async () => '')
       const sent: string[] = []
-      const ctx = { ...touchContext(sent), connected: true, hosting: true, pressedMouseButtons: new Set([1]), ...state }
+      const ctx = withInput(methods, { ...touchContext(sent), connected: true, hosting: true, ...state })
+      ctx.pressedMouseButtons.add(1)
       methods.onInputEnabledChanged.call(ctx, false)
       expect(sent).not.toContain('mouseup {"key":1}')
       expect(ctx.pressedMouseButtons.size).toBe(0)
@@ -254,7 +271,7 @@ describe('video touch input', () => {
   test('losing input ends the touch gesture and the keyboard wait', () => {
     const methods = videoMethods(async () => '')
     const sent: string[] = []
-    const ctx = touchContext(sent)
+    const ctx = withInput(methods, touchContext(sent))
     methods.onInputEnabledChanged.call(ctx, true)
     expect(sent).toEqual([])
     methods.onInputEnabledChanged.call(ctx, false)
@@ -387,6 +404,7 @@ describe('touch keyboard opening', () => {
       keyboardOpen: false,
       tapKeyboard: { holding: false },
       focusKeyboard: { holding: false },
+      fromRetiredOverlay: () => false,
       $accessor: { remote: { releaseCapsLock: () => calls.push('release caps lock') } },
       syncClipboard: () => calls.push('sync clipboard'),
     }

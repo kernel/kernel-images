@@ -87,6 +87,14 @@ type frameReport struct {
 	Fields     []Field   `json:"fields"`
 }
 
+// mouseDowns is zero for a frame that has no report.
+func (r *frameReport) mouseDowns() int64 {
+	if r == nil {
+		return 0
+	}
+	return r.MouseDowns
+}
+
 // frameState is a watched frame's latest report. Tab is the page target the
 // frame's rects are relative to, empty for an out-of-process iframe whose
 // position in its page is unknown.

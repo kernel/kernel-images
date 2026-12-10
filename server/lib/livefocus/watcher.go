@@ -651,11 +651,10 @@ func (c *connection) update(key frameKey, frame *watchedFrame, report *frameRepo
 		return
 	}
 	previous := frame.state.report
-	if report != nil {
-		c.mouseDowns += report.MouseDowns
-		if previous != nil {
-			c.mouseDowns -= previous.MouseDowns
-		}
+	// Each document counts its presses from zero. Only growth is added, so
+	// the total never goes down, whatever order a frame's documents report in.
+	if pressed := report.mouseDowns() - previous.mouseDowns(); pressed > 0 {
+		c.mouseDowns += pressed
 	}
 	if report == nil && frame.top && previous != nil {
 		report = &frameReport{Top: true, Visible: previous.Visible, Viewport: previous.Viewport}

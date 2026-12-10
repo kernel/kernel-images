@@ -144,6 +144,7 @@ function phone(
     overlayHeld: false,
     overlayFocused: false,
     ownBlur: false,
+    retiredOverlays: new WeakSet<object>(),
     softKeyboardUp: false,
     keyboardMeasurable: !options.hardwareKeyboard,
     keyboardChangedAt: -Infinity,

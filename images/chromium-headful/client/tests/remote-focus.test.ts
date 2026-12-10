@@ -33,6 +33,7 @@ describe('focus urls', () => {
 
 // a 390x844 screen shown as a 780x1688 stream, with 87px of browser UI
 const state = (over: Partial<FocusState> = {}): FocusState => ({
+  mouseDowns: 0,
   focus: null,
   fields: [{ type: 'email', rect: { x: 10, y: 107, w: 100, h: 30 } }],
   viewport: { x: 0, y: 87, w: 390, h: 757 },
@@ -68,7 +69,7 @@ function setup() {
       return source as any
     },
     () => clock,
-    (s) => states.push(s),
+    (report) => states.push(report && report.state),
   )
   active.push(focus)
   return {
@@ -159,7 +160,7 @@ describe('remote focus', () => {
   test('waits for the report of a press past the navigation settle time', () => {
     const t = setup()
     const plain = { type: 'textarea', targetId: 'a', seq: 1 }
-    const report = (focus: RemoteField | null) => t.source().send(state({ focus }))
+    const report = (focus: RemoteField | null, mouseDowns = 0) => t.source().send(state({ focus, mouseDowns }))
     t.focus.start()
     report(plain)
 
@@ -169,7 +170,7 @@ describe('remote focus', () => {
     t.advance(FOCUS_SETTLE_MS + 1)
     expect(t.focus.desktopField()).toBeNull()
     const pressed = { ...plain, seq: 2 }
-    report(pressed)
+    report(pressed, 1)
     expect(t.focus.desktopField()).toEqual(pressed)
 
     t.focus.pressSent()
@@ -177,36 +178,52 @@ describe('remote focus', () => {
     expect(t.focus.desktopField()).toEqual(pressed)
   })
 
-  test('waits for one report per press', () => {
+  test('waits for a report that has seen every press', () => {
     const t = setup()
     const a = { type: 'textarea', targetId: 'a', seq: 1 }
     const b = { type: 'text', targetId: 'b', seq: 1 }
-    const report = (focus: RemoteField | null) => t.source().send(state({ focus }))
+    // the stream's count of mousedowns, which a report repeats when it saw no new one
+    let seen = 0
+    const report = (focus: RemoteField | null, presses = 0) =>
+      t.source().send(state({ focus, mouseDowns: (seen += presses) }))
     t.focus.start()
     report(a)
 
     // two clicks, on one field and then another
     t.focus.pressSent()
     t.focus.pressSent()
-    report(b)
+    report(b, 1)
     expect(t.focus.desktopField()).toBeNull()
-    report(a)
+    report(a, 1)
     expect(t.focus.desktopField()).toEqual(a)
 
     // a double click reports the same field twice, with a new count each time
     t.focus.pressSent()
     t.focus.pressSent()
-    report({ ...a, seq: 2 })
+    report({ ...a, seq: 2 }, 1)
     expect(t.focus.desktopField()).toBeNull()
-    report({ ...a, seq: 3 })
+    report({ ...a, seq: 3 }, 1)
     expect(t.focus.desktopField()).toEqual({ ...a, seq: 3 })
+
+    // or once, when both presses reach the page before it reports
+    t.focus.pressSent()
+    t.focus.pressSent()
+    report({ ...a, seq: 5 }, 2)
+    expect(t.focus.desktopField()).toEqual({ ...a, seq: 5 })
+
+    // a report that saw no press, as of a scroll, answers none
+    t.focus.pressSent()
+    report({ ...a, seq: 5, rect: { x: 0, y: 20, w: 100, h: 30 } })
+    expect(t.focus.desktopField()).toBeNull()
+    report(b, 1)
+    expect(t.focus.desktopField()).toEqual(b)
 
     // a press whose report never came is not counted against the next one
     t.focus.pressSent()
     t.advance(PRESS_SETTLE_MS + 1)
     t.focus.pressSent()
-    report(b)
-    expect(t.focus.desktopField()).toEqual(b)
+    report(a, 1)
+    expect(t.focus.desktopField()).toEqual(a)
 
     // clicks before the stream's first report are all answered by it
     t.focus.stop()
@@ -214,16 +231,16 @@ describe('remote focus', () => {
     t.focus.pressSent()
     t.focus.start()
     t.focus.pressSent()
-    report(a)
-    expect(t.focus.desktopField()).toEqual(a)
+    report(b, 3)
+    expect(t.focus.desktopField()).toEqual(b)
 
     // a Tab right after a click: the click's report does not answer the key
     t.focus.pressSent()
     t.focus.invalidateFocus()
-    report(b)
+    report(a, 1)
     expect(t.focus.desktopField()).toBeNull()
-    report(a)
-    expect(t.focus.desktopField()).toEqual(a)
+    report(b)
+    expect(t.focus.desktopField()).toEqual(b)
   })
 
   test('finds the page and fields under a tap in stream pixels', () => {

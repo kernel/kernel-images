@@ -4,12 +4,8 @@ import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
 import { compileToFunctions, parseComponent } from 'vue-template-compiler'
 import { Component, Vue } from 'vue-property-decorator'
-import {
-  FOCUS_SETTLE_MS,
-  RemoteFocus,
-  STREAM_STALE_MS,
-  type RemoteField,
-} from '../src/utils/remote-focus'
+import { FOCUS_SETTLE_MS, RemoteFocus, STREAM_STALE_MS, type RemoteField } from '../src/utils/remote-focus'
+import * as remoteFocus from '../src/utils/remote-focus'
 import createKeyboard from '../src/utils/guacamole-keyboard'
 import { TextInput, XK_BACKSPACE, XK_RETURN } from '../src/utils/text-input'
 import { isModifier, typesIntoOverlay } from '../src/utils/typed-text'
@@ -43,6 +39,7 @@ function videoClass() {
       if (name === '~/utils/localstorage') return { get: () => '' }
       if (name === '~/utils/touch-controls') return { decodePosition: () => ({}) }
       if (name === '~/utils/text-input') return textInput
+      if (name === '~/utils/remote-focus') return remoteFocus
       if (name === '~/utils/typed-text') return { isModifier, typesIntoOverlay }
       return {}
     },
@@ -105,6 +102,7 @@ function desktop(webkitKorean = true, initial = '', maxLength = Infinity) {
   const ctx: Record<string, any> = {
     is_touch_device: false,
     overlayGeneration: 0,
+    retiredOverlays: new WeakSet<object>(),
     hardwareKeysDown: new Set<string>(),
     imeKeysDown: new Set<string>(),
     connected: true,
@@ -125,7 +123,7 @@ function desktop(webkitKorean = true, initial = '', maxLength = Infinity) {
     unmuteOnInteraction: () => {},
     sendMousePos: (e: MouseEvent) => ({ x: e.clientX, y: e.clientY }),
   }
-  for (const prop of ['inputEnabled', 'desktopDraft']) {
+  for (const prop of ['inputEnabled', 'canRelease', 'desktopDraft']) {
     Object.defineProperty(ctx, prop, Object.getOwnPropertyDescriptor(proto, prop)!)
   }
   for (const name of Object.getOwnPropertyNames(proto)) {
@@ -135,7 +133,7 @@ function desktop(webkitKorean = true, initial = '', maxLength = Infinity) {
     }
   }
   ctx.textInput = new TextInput(remoteKey, () => false)
-  ctx.desktopIme = new DesktopIme(ctx.typeDraft, webkitKorean)
+  ctx.desktopIme = new DesktopIme(ctx.typeDraft, ctx.draftField, webkitKorean)
   ctx.listenToKeyboard()
   ctx.keyboard.listenTo(el) // listeners on the container survive overlay replacement
 
@@ -214,17 +212,20 @@ function focusStream(d: ReturnType<typeof desktop>, started = true) {
     '/focus',
     () => source,
     () => clock,
-    d.ctx.onRemoteFocus,
+    d.ctx.onDesktopFocus,
   )
   activeFocus.push(focus)
   d.ctx.$accessor = { video: { resolution: { w: 800, h: 600 } } }
   d.ctx.remoteFocus = focus
   if (started) focus.start()
+  // the stream's count of mousedowns, which a report repeats when it saw no new one
+  let seen = 0
   return {
     focus,
     advance: (ms: number) => (clock += ms),
     error: () => source.onerror!(new Event('error')),
-    report(field: RemoteField | null, pageFocused = true, mouseDowns?: number) {
+    report(field: RemoteField | null, pageFocused = true, mouseDowns = seen) {
+      seen = mouseDowns
       const data = JSON.stringify({
         focus: field,
         pageFocused,
@@ -619,11 +620,14 @@ describe('desktop IME caret and control boundaries', () => {
     expect(page.activeElement).toBe(page.body)
     expect(resets).toBe(0)
 
+    let clipboardReads = 0
+    d.ctx.syncClipboard = () => clipboardReads++
     const replacement = {
       value: '',
       setSelectionRange: () => {},
       focus() {
         page.activeElement = this
+        d.ctx.onOverlayFocus({ target: this })
       },
       blur() {
         page.activeElement = page.body
@@ -632,6 +636,8 @@ describe('desktop IME caret and control boundaries', () => {
     d.ctx._overlay = replacement
     for (const tick of ticks) tick()
     expect(page.activeElement).toBe(replacement)
+    // taking over the retired overlay's focus is not a new focus
+    expect(clipboardReads).toBe(0)
     expect(d.ctx.overlayFocused).toBe(true)
     expect(d.remote()).toBe('前に')
     expect(replacement.value).toBe('')
@@ -983,7 +989,7 @@ describe('desktop IME remote focus tracking', () => {
       f.advance(FOCUS_SETTLE_MS + 200)
       d.compositionStart()
       d.input('insertCompositionText', 'にほんご', 'にほんご')
-      f.report(clicked)
+      f.report(clicked, true, 1)
       expect(d.draft()).toBe('にほんご')
       f.report({ ...clicked, targetId: 'c', seq: 3 })
       expect(d.draft()).toBe('')
@@ -1091,7 +1097,11 @@ describe('desktop IME remote focus tracking', () => {
         return node
       },
     }).$mount()
-    Object.defineProperty(vm, '_overlay', { value: { value: '', blur() {}, focus() {} } })
+    // a retired overlay is replaced, as the keyed textarea is
+    const overlays: object[] = []
+    Object.defineProperty(vm, '_overlay', {
+      get: () => (overlays[vm.overlayGeneration] ||= { value: '', blur() {}, focus() {} }),
+    })
     jest.useFakeTimers()
     try {
       const source: Pick<EventSource, 'onmessage' | 'onerror' | 'addEventListener' | 'close'> = {
@@ -1104,17 +1114,23 @@ describe('desktop IME remote focus tracking', () => {
         '/focus',
         () => source,
         () => performance.now(),
-        (s, field, settled) => vm.onRemoteFocus(s, field, settled),
+        (report) => vm.onDesktopFocus(report),
       )
       vm.remoteFocus.start()
-      vm.desktopIme = new DesktopIme((text) => sent.push(text), true)
+      vm.desktopIme = new DesktopIme((text) => sent.push(text), vm.draftField, true)
       const compose = (text: string) => {
         vm.onCompositionStart({ target: vm._overlay })
         vm._overlay.value = text
         vm.onOverlayInput({ target: vm._overlay, inputType: 'insertCompositionText', data: text })
       }
       const report = async (focus: RemoteField | null, pageFocused = true) => {
-        const data = JSON.stringify({ focus, viewport: { x: 0, y: 0, w: 800, h: 600 }, pageFocused, fields: [] })
+        const data = JSON.stringify({
+          mouseDowns: 0,
+          focus,
+          viewport: { x: 0, y: 0, w: 800, h: 600 },
+          pageFocused,
+          fields: [],
+        })
         source.onmessage!(new MessageEvent('message', { data }))
         await Vue.nextTick()
       }

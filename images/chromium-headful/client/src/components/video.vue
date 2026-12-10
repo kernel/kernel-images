@@ -351,10 +351,18 @@
   } from '~/utils/touch-controls'
   import { get, set } from '~/utils/localstorage'
   import { CursorImage, CursorKind, cachedCursorKind, classifyCursor } from '~/utils/cursor-shape'
-  import { TextInput, XK_BACKSPACE, XK_RETURN, XK_SHIFT_L, XK_SHIFT_R, focusNeedsGesture } from '~/utils/text-input'
+  import {
+    TextInput,
+    XK_BACKSPACE,
+    XK_ESCAPE,
+    XK_RETURN,
+    XK_SHIFT_L,
+    XK_SHIFT_R,
+    focusNeedsGesture,
+  } from '~/utils/text-input'
   import { Clock, TapKeyboard, TapKeyboardMode } from '~/utils/tap-keyboard'
   import { FocusKeyboard } from '~/utils/focus-keyboard'
-  import { FocusState, RemoteField, RemoteFocus, focusUrls } from '~/utils/remote-focus'
+  import { FocusReport, RemoteField, RemoteFocus, focusUrls, movesFocus } from '~/utils/remote-focus'
   import { SoftKeyboard, isPhone } from '~/utils/soft-keyboard'
   import { DEFAULT_KEYBOARD, applyKeyboard, keyboardFor, setInputMode } from '~/utils/field-keyboard'
   import { DesktopIme } from '~/utils/desktop-ime'
@@ -371,9 +379,6 @@
   // @ts-ignore
   import GuacamoleKeyboard from '~/utils/guacamole-keyboard.ts'
 
-  const XK_TAB = 0xff09
-  const XK_ESCAPE = 0xff1b
-  const XK_F6 = 0xffc3
   const WHEEL_LINE_HEIGHT = 19
   const SCROLL_SENSITIVITY_BASE = 10
   const INT16_MAX = 32767
@@ -451,8 +456,10 @@
     private overlayHeld = false
     // the overlay is being blurred by this client, not dismissed by the user
     private ownBlur = false
-    // blurring and refocusing the overlay to cancel an interrupted IME composition
-    private cancellingComposition = false
+    // the overlay is being focused in place of a retired one, which had the focus
+    private ownFocus = false
+    // textareas replaced to end an IME composition, whose late events are ignored
+    private retiredOverlays = new WeakSet<EventTarget>()
     // the window lost focus mid-composition, which retired the active overlay
     private overlayLostToWindowBlur = false
     private overlayGeneration = 0
@@ -664,20 +671,17 @@
       return !!this.desktopIme?.pending
     }
 
-    onRemoteFocus(state: FocusState | null, observed: RemoteField | null, settled: RemoteField | null) {
-      if (this.is_touch_device) {
-        if (state) this.focusKeyboard.focus(state.focus, state.pageFocused)
-        return
-      }
+    onTouchFocus(report: FocusReport | null) {
+      if (report) this.focusKeyboard.focus(report.state.focus, report.state.pageFocused)
+    }
+
+    onDesktopFocus(report: FocusReport | null) {
       // A lost stream is not a focus change. The draft stays, as it does without a stream.
-      if (!state) {
+      if (!report) {
         this.desktopIme?.unbind()
         return
       }
-      // An unbound draft binds to where focus had settled before this report,
-      // so a report that then names another field drops it.
-      const bindable = settled ?? this.remoteFocus?.desktopField() ?? null
-      if (this.desktopIme?.focusChanged(observed, bindable)) {
+      if (this.desktopIme?.observeFocus(report.observed, report.bindable)) {
         this.finishDesktopIme(false)
       }
     }
@@ -686,23 +690,19 @@
       return this.hosting && !this.locked
     }
 
+    // The remote takes this client's keys and buttons. A local lock stops new
+    // input, not the release of what is already held.
+    get canRelease() {
+      return this.connected && this.hosting && !this.readOnly && !this.controlLocked
+    }
+
     // Losing input ends the page's part of a touch instead of each handler
     // checking for it.
     @Watch('inputEnabled')
     onInputEnabledChanged(enabled: boolean) {
       if (!enabled) {
-        if (this.desktopIme) this.finishDesktopIme(false)
-        // The reset's keyups are not sent: input is already off.
-        this.keyboard?.reset()
-        this.hardwareKeysDown?.clear()
-        this.imeKeysDown?.clear()
-        const release = this.connected && this.hosting && !this.readOnly && !this.controlLocked
-        this.textInput?.releaseHeld(release)
-        if (release) {
-          for (const key of this.pressedMouseButtons) this.$client.sendData('mouseup', { key })
-        }
-        this.pressedMouseButtons?.clear()
-        this.overlayKeys?.clear()
+        this.finishDesktopIme(false)
+        this.releaseInput()
       }
       if (enabled || !this.gestures) return
       this.gestures.cancel()
@@ -897,7 +897,7 @@
           urls.stream,
           (url) => new EventSource(url),
           () => performance.now(),
-          this.onRemoteFocus,
+          this.is_touch_device ? this.onTouchFocus : this.onDesktopFocus,
         )
         this.updateFocusStream()
       }
@@ -918,7 +918,7 @@
       })
       if (!this.is_touch_device) {
         const webkitKorean = this.hasMacOSKbd && navigator.vendor === 'Apple Computer, Inc.'
-        this.desktopIme = new DesktopIme(this.typeDraft, webkitKorean)
+        this.desktopIme = new DesktopIme(this.typeDraft, this.draftField, webkitKorean)
       }
       this.textInput.onCtrlLatch = (latched) => (this.ctrlLatched = latched)
       // only touch input reads the cursor shape
@@ -1020,9 +1020,9 @@
           // syllable would be typed with Ctrl/Alt held on the remote.
           if (key !== XK_SHIFT_L && key !== XK_SHIFT_R) this.finishDesktopIme(key !== XK_ESCAPE)
         }
-        const movesFocus =
-          key === XK_TAB || key === XK_RETURN || key === XK_ESCAPE || key === XK_F6 || ctrl || meta || alt
-        if (this.desktopIme && (movesFocus || typesIntoOverlay(key))) this.remoteFocus?.invalidateFocus()
+        if (this.desktopIme && (movesFocus(key, ctrl || meta || alt) || typesIntoOverlay(key))) {
+          this.remoteFocus?.invalidateFocus()
+        }
 
         if (key === 0x0076 && (ctrl || meta)) {
           // Don't send V keydown yet -- onPaste will sync the clipboard
@@ -1782,7 +1782,7 @@
       if (native) {
         // Composition events have no session ID. Retire the event target so a
         // queued end (even with identical text) cannot finish the next draft.
-        this.cancellingComposition = true
+        this.retiredOverlays.add(overlay)
         const refocus = !blurring && document.activeElement === overlay
         // A window that loses focus keeps its active element and types there
         // again on return. The retired overlay is gone by then.
@@ -1798,13 +1798,22 @@
         this.$nextTick(() => {
           const next = this._overlay
           if (!next) return
-          if (refocus && this.inputEnabled && this.connected && document.activeElement === document.body) next.focus()
-          this.cancellingComposition = false
+          if (refocus && this.inputEnabled && this.connected && document.activeElement === document.body) {
+            this.ownFocus = true
+            next.focus()
+            this.ownFocus = false
+          }
           this.overlayFocused = document.activeElement === next
           this.keyboardOpen = this.overlayFocused
         })
       }
       if (overlay.value) overlay.value = ''
+    }
+
+    // The event is from a retired overlay. A call with no event is about the current one.
+    fromRetiredOverlay(e?: Event) {
+      const overlay = e ? e.target : this._overlay
+      return !!overlay && this.retiredOverlays.has(overlay)
     }
 
     draftField() {
@@ -1842,17 +1851,10 @@
     // input events, which the Guacamole keyboard does not handle.
     onOverlayInput(e: Event) {
       if (this.desktopIme) {
-        if (this.cancellingComposition || e.target !== this._overlay) return
+        if (this.fromRetiredOverlay(e)) return
         const event = e as InputEvent
         if (!this.inputEnabled) this.finishDesktopIme(false)
-        else if (
-          this.desktopIme.input(
-            event.inputType || '',
-            event.data,
-            this._overlay.value,
-            this.draftField,
-          )
-        ) {
+        else if (this.desktopIme.input(event.inputType || '', event.data, this._overlay.value)) {
           this._overlay.value = ''
         }
         return
@@ -1904,9 +1906,9 @@
 
     onCompositionStart(e: CompositionEvent) {
       if (this.desktopIme) {
-        if (this.cancellingComposition || e.target !== this._overlay) return
-        if (this.inputEnabled) this.desktopIme.start(this.draftField)
-        else this.desktopIme.finish(false)
+        if (this.fromRetiredOverlay(e)) return
+        if (this.inputEnabled) this.desktopIme.start()
+        else this.finishDesktopIme(false)
         return
       }
       this.textInput.compositionStart()
@@ -1914,7 +1916,7 @@
 
     onCompositionEnd(e: CompositionEvent) {
       if (this.desktopIme) {
-        if (this.cancellingComposition || e.target !== this._overlay) return
+        if (this.fromRetiredOverlay(e)) return
         if (this.desktopIme.end(this.inputEnabled ? e.data : '')) this._overlay.value = ''
         return
       }
@@ -1926,7 +1928,7 @@
 
     focusOverlay() {
       const focus = () => {
-        if (this.hosting && !this.locked && !this.cancellingComposition) {
+        if (this.hosting && !this.locked && !this.fromRetiredOverlay()) {
           this._overlay.focus()
         }
       }
@@ -1979,8 +1981,7 @@
 
     onWindowMouseUp(e: MouseEvent) {
       const button = e.button + 1
-      if (!this.pressedMouseButtons.delete(button)) return
-      if (this.hosting && !this.locked) {
+      if (this.pressedMouseButtons.delete(button) && this.canRelease) {
         this.$client.sendData('mouseup', { key: button })
       }
     }
@@ -1994,12 +1995,8 @@
     }
 
     onMouseEnter(e: MouseEvent) {
-      if (typeof e.buttons === 'number' && e.buttons === 0 && this.pressedMouseButtons?.size) {
-        for (const key of this.pressedMouseButtons) {
-          if (this.hosting && !this.locked) this.$client.sendData('mouseup', { key })
-        }
-        this.pressedMouseButtons.clear()
-      }
+      // Buttons still held here went up where this window saw no mouseup.
+      if (e.buttons === 0) this.releaseMouseButtons()
 
       if (this.hosting && !this.locked) {
         this.$accessor.remote.syncKeyboardModifierState({
@@ -2028,19 +2025,27 @@
       this.focused = false
     }
 
+    // Lets go of every key and button held on the remote.
     releaseInput() {
       this.resetKeyboard()
-      for (const key of this.pressedMouseButtons) {
-        if (this.hosting && !this.locked) this.$client.sendData('mouseup', { key })
+      this.releaseMouseButtons()
+    }
+
+    releaseMouseButtons() {
+      if (this.canRelease) {
+        for (const key of this.pressedMouseButtons) this.$client.sendData('mouseup', { key })
       }
       this.pressedMouseButtons.clear()
     }
 
     resetKeyboard() {
+      // Sends each keyup itself while input is enabled.
       this.keyboard.reset()
-      this.hardwareKeysDown?.clear()
-      this.imeKeysDown?.clear()
-      this.overlayKeys?.clear()
+      this.hardwareKeysDown.clear()
+      this.imeKeysDown.clear()
+      this.overlayKeys.clear()
+      // Keys that went down before input was locked are still held.
+      this.textInput.releaseHeld(this.canRelease)
     }
 
     resetKeyboardWhenHidden() {
@@ -2053,8 +2058,7 @@
     onConnectedChanged(connected: boolean) {
       if (!connected) {
         this.finishDesktopIme(false)
-        this.pressedMouseButtons?.clear()
-        this.resetKeyboard()
+        this.releaseInput()
         // a tap can't start a stream that is gone; the next one asks again if refused
         this.videoBlocked = false
       }
@@ -2109,8 +2113,8 @@
       }
     }
 
-    onOverlayFocus() {
-      if (this.cancellingComposition) return
+    onOverlayFocus(e?: FocusEvent) {
+      if (this.ownFocus || this.fromRetiredOverlay(e)) return
       this.overlayLostToWindowBlur = false
       this.overlayFocused = true
       if (this.tapKeyboard.holding || this.focusKeyboard.holding) return
@@ -2125,8 +2129,8 @@
       }
     }
 
-    onOverlayBlur() {
-      if (this.cancellingComposition) return
+    onOverlayBlur(e?: FocusEvent) {
+      if (this.fromRetiredOverlay(e)) return
       this.finishDesktopIme(true, true)
       // the keyboard's own Done, or another dismissal by the user; leaving the
       // page for another app or tab keeps the remote's focus

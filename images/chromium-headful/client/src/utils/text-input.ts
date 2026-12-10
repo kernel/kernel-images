@@ -7,7 +7,10 @@ export const XK_SHIFT_R = 0xffe2
 export const XK_CAPS_LOCK = 0xffe5
 export const XK_CONTROL_L = 0xffe3
 export const XK_BACKSPACE = 0xff08
+export const XK_TAB = 0xff09
 export const XK_RETURN = 0xff0d
+export const XK_ESCAPE = 0xff1b
+export const XK_F6 = 0xffc3
 
 export function charToKeysym(ch: string): number {
   if (ch === '\n' || ch === '\r') return XK_RETURN
