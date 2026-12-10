@@ -109,7 +109,13 @@ func (f *fakeSession) Send(_ context.Context, method string, params any) (json.R
 			},
 		})
 	case "Runtime.callFunctionOn":
-		contextID := strings.TrimPrefix(decoded["objectId"].(string), "ctrl-")
+		if decoded["objectGroup"] == controlObjectGroup {
+			contextID := strings.TrimPrefix(decoded["objectId"].(string), "ctrl-")
+			return json.Marshal(map[string]any{
+				"result": map[string]any{"type": "function", "objectId": "promoted-" + contextID},
+			})
+		}
+		contextID := strings.TrimPrefix(strings.TrimPrefix(decoded["objectId"].(string), "promoted-"), "ctrl-")
 		args := decoded["arguments"].([]any)
 		if binding, ok := args[0].(map[string]any)["value"].(string); ok {
 			f.rebinds = append(f.rebinds, binding)
@@ -367,13 +373,27 @@ func TestSetInstallsAndSuspends(t *testing.T) {
 	h.context("page", 2, "https://example.com", "child")
 	require.NoError(t, h.hook.Set(context.Background(), false))
 	require.ElementsMatch(t, []string{"page-https://example.com", "page-https://example.com"}, page.suspended)
-	// Suspending resolves #_kp and invokes it via callFunctionOn for each
-	// context, without sending removeBinding/removeScript (closing the
-	// connection tears those down).
+	// Suspending resolves #_kp in a scratch object group, promotes it into
+	// controlObjectGroup, releases the scratch group, and invokes it via
+	// callFunctionOn for each context without sending removeBinding/removeScript
+	// (closing the connection tears those down).
 	require.ElementsMatch(t, []string{
-		"Runtime.evaluate", "Runtime.getProperties", "Runtime.releaseObject", "Runtime.callFunctionOn",
-		"Runtime.evaluate", "Runtime.getProperties", "Runtime.releaseObject", "Runtime.callFunctionOn",
+		"Runtime.evaluate", "Runtime.getProperties", "Runtime.callFunctionOn", "Runtime.releaseObjectGroup", "Runtime.callFunctionOn",
+		"Runtime.evaluate", "Runtime.getProperties", "Runtime.callFunctionOn", "Runtime.releaseObjectGroup", "Runtime.callFunctionOn",
 	}, page.methods()[4:])
+}
+
+func TestInstallRemovesBindingWhenAddScriptFails(t *testing.T) {
+	h := newHarness(t)
+	require.NoError(t, h.hook.Set(context.Background(), true))
+	page := h.attachFake("page", "page", "", &fakeSession{
+		failures: map[string]int{"Page.addScriptToEvaluateOnNewDocument": 2},
+	})
+	require.Equal(t, []string{
+		"Runtime.enable", "Page.enable", "Runtime.addBinding", "Page.addScriptToEvaluateOnNewDocument", "Runtime.removeBinding",
+		"Runtime.enable", "Page.enable", "Runtime.addBinding", "Page.addScriptToEvaluateOnNewDocument", "Runtime.removeBinding",
+	}, page.methods())
+	require.Equal(t, h.conn.sessions["page"].bindingName, page.commands[4].params["name"])
 }
 
 func TestInstallPreResolvesBeforeAddBindingAndSyncContext(t *testing.T) {

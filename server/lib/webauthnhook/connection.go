@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/kernel/kernel-images/server/lib/browsersurface"
@@ -26,10 +27,11 @@ const (
 // connection is one DevTools connection and the page and iframe targets it
 // has attached. Its sessions, bindings, and scripts end with it.
 type connection struct {
-	hook     *Hook
-	protocol *cdpclient.Client
-	surface  *browsersurface.Tracker
-	done     chan struct{} // closed once its events are consumed
+	hook      *Hook
+	protocol  *cdpclient.Client
+	surface   *browsersurface.Tracker
+	done      chan struct{} // closed once its events are consumed
+	lookupSeq atomic.Uint64
 	// pageSession resolves a session to the page containing it; the tracker's
 	// PageSession.
 	pageSession func(sessionID string) (pageSessionID, mainFrameID string, ok bool)
@@ -329,6 +331,11 @@ func (c *connection) install(s *session) error {
 	}
 	wg.Wait()
 	if addScriptErr != nil {
+		// Best-effort cleanup so a failed addScript doesn't leave s.bindingName
+		// exposed on future documents if reconcile's retry also fails.
+		removeCtx, removeCancel := context.WithTimeout(context.Background(), deliverTimeout)
+		_, _ = s.cdp.Send(removeCtx, "Runtime.removeBinding", map[string]any{"name": s.bindingName})
+		removeCancel()
 		return addScriptErr
 	}
 

@@ -275,16 +275,20 @@ func (c *connection) acquireResolve(ctx context.Context, ec *executionContext) (
 	}
 }
 
-func (c *connection) releaseObject(s *session, objectID string) {
-	ctx, cancel := context.WithTimeout(context.Background(), deliverTimeout)
-	defer cancel()
-	_, _ = s.cdp.Send(ctx, "Runtime.releaseObject", map[string]any{"objectId": objectID})
+func (c *connection) nextLookupGroup() string {
+	return fmt.Sprintf("webauthn-lookup-%d", c.lookupSeq.Add(1))
 }
 
-// lookupPrivateControl reads #_kp from windowObjectID's privateProperties.
-// Runtime.getProperties(ownProperties) on window returns all own descriptors
-// (~289KB / ~38ms once per document, since accessorPropertiesOnly omits
-// privateProperties), so callers cache the returned RemoteObject per context.
+func (c *connection) releaseObjectGroup(s *session, group string) {
+	ctx, cancel := context.WithTimeout(context.Background(), deliverTimeout)
+	defer cancel()
+	_, _ = s.cdp.Send(ctx, "Runtime.releaseObjectGroup", map[string]any{"objectGroup": group})
+}
+
+// lookupPrivateControl reads #_kp from windowObjectID's privateProperties and
+// promotes its handle into controlObjectGroup so the caller can release the
+// scratch lookup group (which holds ~1,000 RemoteObject handles returned by
+// Runtime.getProperties(ownProperties) on window).
 func (c *connection) lookupPrivateControl(ctx context.Context, s *session, windowObjectID string) string {
 	raw, err := s.cdp.Send(ctx, "Runtime.getProperties", map[string]any{
 		"objectId":      windowObjectID,
@@ -305,12 +309,35 @@ func (c *connection) lookupPrivateControl(ctx context.Context, s *session, windo
 	if json.Unmarshal(raw, &resp) != nil {
 		return ""
 	}
+	var tempID string
 	for _, prop := range resp.PrivateProperties {
 		if prop.Name == privateControlField && prop.Value.Type == "function" && prop.Value.ObjectID != "" {
-			return prop.Value.ObjectID
+			tempID = prop.Value.ObjectID
+			break
 		}
 	}
-	return ""
+	if tempID == "" {
+		return ""
+	}
+	promotedRaw, err := s.cdp.Send(ctx, "Runtime.callFunctionOn", map[string]any{
+		"objectId":            tempID,
+		"functionDeclaration": "function() { return this; }",
+		"objectGroup":         controlObjectGroup,
+		"silent":              true,
+	})
+	if err != nil {
+		return ""
+	}
+	var promoted struct {
+		Result struct {
+			Type     string `json:"type"`
+			ObjectID string `json:"objectId"`
+		} `json:"result"`
+	}
+	if json.Unmarshal(promotedRaw, &promoted) != nil || promoted.Result.Type != "function" {
+		return ""
+	}
+	return promoted.Result.ObjectID
 }
 
 func (c *connection) rebindOrInstall(ctx context.Context, s *session, ec *executionContext, controlID string) {
@@ -333,6 +360,7 @@ func (c *connection) rebindOrInstall(ctx context.Context, s *session, ec *execut
 	raw, err := s.cdp.Send(ctx, "Runtime.evaluate", map[string]any{
 		"expression":      s.hookSource,
 		"uniqueContextId": ec.uniqueID,
+		"objectGroup":     controlObjectGroup,
 		"silent":          true,
 	})
 	if err != nil {
@@ -379,10 +407,12 @@ func (c *connection) syncContext(ctx context.Context, s *session, ec *executionC
 	}
 	defer release()
 
+	group := c.nextLookupGroup()
 	// Evaluate `this` rather than `globalThis` because page JS can overwrite globalThis.
 	raw, err := s.cdp.Send(ctx, "Runtime.evaluate", map[string]any{
 		"expression":      fmt.Sprintf("typeof this[%q] === 'function' ? this : null", s.bindingName),
 		"uniqueContextId": ec.uniqueID,
+		"objectGroup":     group,
 		"silent":          true,
 	})
 	if err != nil {
@@ -396,10 +426,9 @@ func (c *connection) syncContext(ctx context.Context, s *session, ec *executionC
 	if json.Unmarshal(raw, &evalResp) != nil || evalResp.Result.ObjectID == "" {
 		return
 	}
-	windowObjectID := evalResp.Result.ObjectID
-	defer c.releaseObject(s, windowObjectID)
+	defer c.releaseObjectGroup(s, group)
 
-	c.rebindOrInstall(ctx, s, ec, c.lookupPrivateControl(ctx, s, windowObjectID))
+	c.rebindOrInstall(ctx, s, ec, c.lookupPrivateControl(ctx, s, evalResp.Result.ObjectID))
 }
 
 func (c *connection) ensureControlHandle(ctx context.Context, s *session, ec *executionContext) string {
@@ -425,10 +454,12 @@ func (c *connection) ensureControlHandle(ctx context.Context, s *session, ec *ex
 	}
 	c.mu.Unlock()
 
+	group := c.nextLookupGroup()
 	// Evaluate `this` rather than `globalThis` because page JS can overwrite globalThis.
 	raw, err := s.cdp.Send(ctx, "Runtime.evaluate", map[string]any{
 		"expression":      "this",
 		"uniqueContextId": ec.uniqueID,
+		"objectGroup":     group,
 		"silent":          true,
 	})
 	if err != nil {
@@ -442,7 +473,7 @@ func (c *connection) ensureControlHandle(ctx context.Context, s *session, ec *ex
 	if json.Unmarshal(raw, &evalResp) != nil || evalResp.Result.ObjectID == "" {
 		return ""
 	}
-	defer c.releaseObject(s, evalResp.Result.ObjectID)
+	defer c.releaseObjectGroup(s, group)
 
 	controlID := c.lookupPrivateControl(ctx, s, evalResp.Result.ObjectID)
 	if controlID != "" {

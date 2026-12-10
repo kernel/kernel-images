@@ -23,8 +23,11 @@ import (
 	"sync/atomic"
 )
 
-// privateControlField must match the private field stamped onto globalThis by hook.js.
-const privateControlField = "#_kp"
+// privateControlField must match the private field stamped onto the global by hook.js.
+const (
+	privateControlField = "#_kp"
+	controlObjectGroup  = "webauthn"
+)
 
 var (
 	// ErrNotConfigured means the hook cannot be turned on because the VM has
@@ -43,7 +46,7 @@ func randomIdent() string {
 }
 
 func renderHookSource(binding string) string {
-	return fmt.Sprintf("%s(%q);", strings.TrimSpace(hookSourceTemplate), binding)
+	return fmt.Sprintf("%s.call(this, %q);", strings.TrimSpace(hookSourceTemplate), binding)
 }
 
 type Config struct {
