@@ -482,17 +482,8 @@ func main() {
 		return srvMetrics.Shutdown(shutdownCtx)
 	})
 
-	if err := g.Wait(); err != nil {
+	if err := releaseScaleToZeroAfterDrain(shutdownCtx, slogger, g.Wait, stz.Shutdown); err != nil {
 		slogger.Error("server failed to shutdown", "err", err)
-	}
-
-	// Release scale-to-zero once the servers have drained, so a hold this
-	// process still has (a pin, a timed hold, a request cut off by the
-	// timeout) does not outlive it.
-	stzCtx, stzCancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer stzCancel()
-	if err := stz.Shutdown(stzCtx); err != nil {
-		slogger.Error("failed to release scale-to-zero on shutdown", "err", err)
 	}
 
 	// S2 storage shuts down after the servers above, since they might produce
@@ -514,6 +505,37 @@ func main() {
 		}
 	}
 
+}
+
+// releaseScaleToZeroAfterDrain releases scale-to-zero once wait returns or
+// drainCtx expires, whichever comes first, then waits for wait and returns its
+// error. A hold this process still has (a pin, a timed hold, a recording that
+// is slow to stop) would otherwise outlive it, and supervisord kills the
+// process before slow shutdown work such as stopping a recording finishes.
+// The controller ignores holds taken after the release.
+func releaseScaleToZeroAfterDrain(drainCtx context.Context, log *slog.Logger, wait func() error, release func(context.Context) error) error {
+	drained := make(chan error, 1)
+	go func() { drained <- wait() }()
+
+	var waitErr error
+	done := false
+	select {
+	case waitErr = <-drained:
+		done = true
+	case <-drainCtx.Done():
+		log.Warn("shutdown still draining, releasing scale-to-zero anyway")
+	}
+
+	releaseCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := release(releaseCtx); err != nil {
+		log.Error("failed to release scale-to-zero on shutdown", "err", err)
+	}
+
+	if !done {
+		waitErr = <-drained
+	}
+	return waitErr
 }
 
 func mustFFmpeg() {
