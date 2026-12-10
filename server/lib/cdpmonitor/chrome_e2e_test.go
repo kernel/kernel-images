@@ -608,6 +608,7 @@ func TestPageCrashedReasonE2E(t *testing.T) {
 	m := New(&staticUpstream{url: browserWS}, ec.publishFn(), 99, discardLogger, nil)
 	require.NoError(t, m.Start(ctx))
 	defer m.Stop()
+	require.Eventually(t, func() bool { return m.NetworkSnapshot().Up }, 10*time.Second, 20*time.Millisecond)
 
 	cases := []struct {
 		name       string
@@ -620,17 +621,19 @@ func TestPageCrashedReasonE2E(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			cp := ec.checkpoint()
 			targetID := cdp.call(t, ctx, "", "Target.createTarget", map[string]any{"url": stub.URL}).targetID(t)
-			ec.waitForNew(t, EventTabOpened, cp, 5*time.Second)
-
 			sessionID := cdp.call(t, ctx, "", "Target.attachToTarget", map[string]any{"targetId": targetID, "flatten": true}).sessionID(t)
 			require.Eventually(t, func() bool {
-				return cdp.evalBool(ctx, sessionID, fmt.Sprintf(`location.href === %q && document.readyState === 'complete'`, stub.URL+"/"))
-			}, 10*time.Second, 50*time.Millisecond)
+				return m.NetworkSnapshot().Up && cdp.evalBool(ctx, sessionID, fmt.Sprintf(`location.href === %q && document.readyState === 'complete' && window.__kernelEventInjected === true`, stub.URL+"/"))
+			}, 15*time.Second, 50*time.Millisecond)
 
 			crashCP := ec.checkpoint()
-			_, _ = cdp.roundtrip(ctx, sessionID, "Page.navigate", map[string]any{"url": tc.crashURL})
+			raw, err := cdp.roundtrip(ctx, sessionID, "Page.navigate", map[string]any{"url": tc.crashURL})
+			if err != nil {
+				t.Logf("Page.navigate(%s) error: %v", tc.crashURL, err)
+			} else if len(raw) > 0 {
+				t.Logf("Page.navigate(%s) response: %s", tc.crashURL, raw)
+			}
 
 			ev := ec.waitForNew(t, EventPageCrashed, crashCP, 10*time.Second)
 			require.Equal(t, events.Page, ev.Category)

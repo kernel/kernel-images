@@ -3124,9 +3124,10 @@ components:
       type: object
       description: >
         A page's renderer process crashed (an "Aw, Snap!" failure) while the
-        browser process itself stayed alive. Reported on the crashed page's
-        session, with the session and target ids on `source.metadata`. Captured
-        only while the `page` category is enabled.
+        browser process itself stayed alive. Carries `target_id` and
+        `target_type` on `source.metadata`, along with `cdp_session_id` when a
+        CDP session is attached to the target. Captured only while the `page`
+        category is enabled.
       required: [ts, type, category, source]
       properties:
         ts:

@@ -625,7 +625,7 @@ func TestTargetCrashedWithReason(t *testing.T) {
 	srv := newTestServer(t)
 	defer srv.close()
 
-	_, ec, cleanup := startMonitor(t, srv, nil)
+	m, ec, cleanup := startMonitor(t, srv, nil)
 	defer cleanup()
 
 	srv.sendToMonitor(t, map[string]any{
@@ -695,6 +695,96 @@ func TestTargetCrashedWithReason(t *testing.T) {
 	// Confirm neither paired crash emitted a duplicate after the fallback window.
 	ec.assertNone(t, EventPageCrashed, ec.checkpoint(), crashReasonWait+50*time.Millisecond)
 
+	// Late Target.targetCrashed arriving after the Inspector fallback flushed must not duplicate.
+	cp = ec.checkpoint()
+	srv.sendToMonitor(t, map[string]any{
+		"method":    "Inspector.targetCrashed",
+		"sessionId": "sess-crash",
+		"params":    map[string]any{},
+	})
+	ev = ec.waitForNew(t, EventPageCrashed, cp, 2*time.Second)
+	assert.Equal(t, "Inspector.targetCrashed", *ev.Source.Event)
+	afterFallback := ec.checkpoint()
+	srv.sendToMonitor(t, map[string]any{
+		"method": "Target.targetCrashed",
+		"params": map[string]any{
+			"targetId":  "target-crash",
+			"status":    "crashed",
+			"errorCode": 11,
+		},
+	})
+	ec.assertNone(t, EventPageCrashed, afterFallback, 50*time.Millisecond)
+
+	// Target.targetDestroyed between Target.targetCrashed and trailing Inspector.targetCrashed must still dedup.
+	cp = ec.checkpoint()
+	srv.sendToMonitor(t, map[string]any{
+		"method": "Target.targetCrashed",
+		"params": map[string]any{
+			"targetId":  "target-crash",
+			"status":    "killed",
+			"errorCode": 9,
+		},
+	})
+	ec.waitForNew(t, EventPageCrashed, cp, 2*time.Second)
+	afterReverse := ec.checkpoint()
+	srv.sendToMonitor(t, map[string]any{
+		"method": "Target.targetDestroyed",
+		"params": map[string]any{"targetId": "target-crash"},
+	})
+	srv.sendToMonitor(t, map[string]any{
+		"method":    "Inspector.targetCrashed",
+		"sessionId": "sess-crash",
+		"params":    map[string]any{},
+	})
+	ec.assertNone(t, EventPageCrashed, afterReverse, crashReasonWait+50*time.Millisecond)
+
+	// Target.detachedFromTarget arriving before Inspector.targetCrashed + Target.targetCrashed
+	// must recover target identity and emit a single enriched event.
+	srv.sendToMonitor(t, map[string]any{
+		"method": "Target.attachedToTarget",
+		"params": map[string]any{
+			"sessionId": "sess-oopif",
+			"targetInfo": map[string]any{
+				"targetId": "target-oopif", "type": "iframe",
+				"url": "https://frame.example.com", "attached": true,
+			},
+			"waitingForDebugger": false,
+		},
+	})
+	require.Eventually(t, func() bool {
+		m.sessionsMu.RLock()
+		_, ok := m.sessions["sess-oopif"]
+		m.sessionsMu.RUnlock()
+		return ok
+	}, time.Second, time.Millisecond)
+	cp = ec.checkpoint()
+	srv.sendToMonitor(t, map[string]any{
+		"method": "Target.detachedFromTarget",
+		"params": map[string]any{"sessionId": "sess-oopif", "targetId": "target-oopif"},
+	})
+	srv.sendToMonitor(t, map[string]any{
+		"method":    "Inspector.targetCrashed",
+		"sessionId": "sess-oopif",
+		"params":    map[string]any{},
+	})
+	srv.sendToMonitor(t, map[string]any{
+		"method": "Target.targetCrashed",
+		"params": map[string]any{
+			"targetId":  "target-oopif",
+			"status":    "crashed",
+			"errorCode": 0,
+		},
+	})
+	ev = ec.waitForNew(t, EventPageCrashed, cp, 2*time.Second)
+	data = nil
+	require.NoError(t, json.Unmarshal(ev.Data, &data))
+	assert.Equal(t, "target-oopif", data["target_id"])
+	assert.Equal(t, "iframe", data["target_type"])
+	assert.Equal(t, "https://frame.example.com", data["url"])
+	assert.Equal(t, "crashed", data["status"])
+	assert.Equal(t, float64(0), data["error_code"])
+	ec.assertNone(t, EventPageCrashed, ec.checkpoint(), crashReasonWait+50*time.Millisecond)
+
 	// Unattached discovered target crashing via Target.targetCrashed alone.
 	cp = ec.checkpoint()
 	srv.sendToMonitor(t, map[string]any{
@@ -722,6 +812,43 @@ func TestTargetCrashedWithReason(t *testing.T) {
 	assert.Equal(t, "https://unattached.example.com", data["url"])
 	assert.Equal(t, "oom", data["status"])
 	assert.Equal(t, float64(9), data["error_code"])
+}
+
+func TestTargetCrashedCanceledOnTelemetryDisable(t *testing.T) {
+	srv := newTestServer(t)
+	defer srv.close()
+
+	m, ec, cleanup := startMonitor(t, srv, nil)
+	defer cleanup()
+
+	srv.sendToMonitor(t, map[string]any{
+		"method": "Target.attachedToTarget",
+		"params": map[string]any{
+			"sessionId": "sess-cancel",
+			"targetInfo": map[string]any{
+				"targetId": "target-cancel", "type": "page",
+				"url": "https://cancel.example.com", "attached": true,
+			},
+			"waitingForDebugger": false,
+		},
+	})
+	ec.waitFor(t, "page_tab_opened", 2*time.Second)
+
+	cp := ec.checkpoint()
+	srv.sendToMonitor(t, map[string]any{
+		"method":    "Inspector.targetCrashed",
+		"sessionId": "sess-cancel",
+		"params":    map[string]any{},
+	})
+	require.Eventually(t, func() bool {
+		m.crashMu.Lock()
+		_, pending := m.pendingCrashes["target-cancel"]
+		m.crashMu.Unlock()
+		return pending
+	}, time.Second, time.Millisecond)
+
+	require.NoError(t, m.SetTelemetry(false))
+	ec.assertNone(t, EventPageCrashed, cp, crashReasonWait+50*time.Millisecond)
 }
 
 // A crash on a session the monitor never attached to still emits page_crashed,

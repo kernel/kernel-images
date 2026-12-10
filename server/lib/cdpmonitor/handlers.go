@@ -210,12 +210,18 @@ const (
 	// are emitted consecutively from RenderFrameDevToolsAgentHost::RenderProcessExited,
 	// typically within 1 ms; workers only emit Inspector.targetCrashed and fall
 	// back to publishing without a reason when this timer elapses.
-	crashReasonWait = 100 * time.Millisecond
+	crashReasonWait = 200 * time.Millisecond
 
-	// recentCrashDedupWindow bounds one-shot deduplication when Target.targetCrashed
-	// arrives before Inspector.targetCrashed for the same target.
+	// recentCrashDedupWindow bounds one-shot deduplication between paired
+	// Target.targetCrashed and Inspector.targetCrashed notifications and recent
+	// session detaches for the same crash.
 	recentCrashDedupWindow = time.Second
 )
+
+type detachedSession struct {
+	info       targetInfo
+	detachedAt time.Time
+}
 
 type pendingCrash struct {
 	observedAt time.Time
@@ -225,6 +231,14 @@ type pendingCrash struct {
 	timer      *time.Timer
 }
 
+func pruneCrashDedupLocked(m map[string]time.Time, now time.Time) {
+	for id, ts := range m {
+		if now.Sub(ts) > recentCrashDedupWindow {
+			delete(m, id)
+		}
+	}
+}
+
 // handleTargetCrashed handles CDP Inspector.targetCrashed for sessionID.
 // When the session maps to a known target ID, publication is deferred briefly so a
 // companion Target.targetCrashed event can supply status and error_code without
@@ -232,9 +246,18 @@ type pendingCrash struct {
 func (m *Monitor) handleTargetCrashed(sessionID string) {
 	ctx := m.telemetryCtx
 	observedAt := time.Now()
-	m.sessionsMu.RLock()
+	m.sessionsMu.Lock()
 	info, tracked := m.sessions[sessionID]
-	m.sessionsMu.RUnlock()
+	if !tracked {
+		if detached, ok := m.recentDetachedSessions[sessionID]; ok {
+			delete(m.recentDetachedSessions, sessionID)
+			if observedAt.Sub(detached.detachedAt) <= recentCrashDedupWindow {
+				info = detached.info
+				tracked = true
+			}
+		}
+	}
+	m.sessionsMu.Unlock()
 
 	// A crash on a session we never attached to shouldn't happen, but if it
 	// does, still emit the event (the crash is real) rather than dropping it.
@@ -289,12 +312,16 @@ func (m *Monitor) handleTargetDomainCrashed(p cdpTargetTargetCrashedParams) {
 			delete(m.pendingCrashes, p.TargetID)
 			existing.timer.Stop()
 			pc = existing
-		} else {
-			for id, ts := range m.recentTargetCrashes {
-				if observedAt.Sub(ts) > recentCrashDedupWindow {
-					delete(m.recentTargetCrashes, id)
-				}
+		} else if recent, ok := m.recentInspectorCrashes[p.TargetID]; ok {
+			delete(m.recentInspectorCrashes, p.TargetID)
+			if observedAt.Sub(recent) <= recentCrashDedupWindow {
+				m.crashMu.Unlock()
+				return
 			}
+			pruneCrashDedupLocked(m.recentTargetCrashes, observedAt)
+			m.recentTargetCrashes[p.TargetID] = observedAt
+		} else {
+			pruneCrashDedupLocked(m.recentTargetCrashes, observedAt)
 			m.recentTargetCrashes[p.TargetID] = observedAt
 		}
 		m.crashMu.Unlock()
@@ -341,10 +368,14 @@ func (m *Monitor) flushPendingCrash(targetID string, pc *pendingCrash) {
 		return
 	}
 	delete(m.pendingCrashes, targetID)
-	m.crashMu.Unlock()
 	if pc.ctx.Err() != nil {
+		m.crashMu.Unlock()
 		return
 	}
+	now := time.Now()
+	pruneCrashDedupLocked(m.recentInspectorCrashes, now)
+	m.recentInspectorCrashes[targetID] = now
+	m.crashMu.Unlock()
 	m.publishPageCrashed(pc.observedAt, pc.sessionID, pc.info, "Inspector.targetCrashed", nil, nil)
 }
 
@@ -355,14 +386,15 @@ func (m *Monitor) clearPendingCrashes() {
 		delete(m.pendingCrashes, id)
 	}
 	clear(m.recentTargetCrashes)
+	clear(m.recentInspectorCrashes)
 	m.crashMu.Unlock()
 }
 
 func (m *Monitor) publishPageCrashed(observedAt time.Time, sessionID string, info targetInfo, sourceEvent string, status *string, errorCode *int) {
 	// Fall back to "other" so target_type stays a valid BrowserTargetType rather
-	// than an empty string when the target was never tracked.
+	// than an empty or unrecognized string.
 	targetType := oapi.BrowserTargetType(info.targetType)
-	if targetType == "" {
+	if !targetType.Valid() {
 		targetType = oapi.BrowserTargetTypeOther
 	}
 	data, _ := json.Marshal(oapi.BrowserPageCrashedEventData{
@@ -962,7 +994,7 @@ func (m *Monitor) handleFrameNavigated(p cdpPageFrameNavigatedParams, sessionID 
 	if tracked && (p.Frame.ParentID == "" || p.Frame.ID == info.targetID) {
 		info.url = p.Frame.URL
 		m.sessions[sessionID] = info
-		if info.targetID != "" {
+		if info.targetID != "" && info.targetType != "worker" {
 			m.targets[info.targetID] = info
 		}
 	}
@@ -1082,7 +1114,7 @@ func (m *Monitor) handleAttachedToTarget(ctx context.Context, p cdpTargetAttache
 		parentFrameID: p.TargetInfo.ParentFrameID,
 	}
 	m.sessions[p.SessionID] = info
-	if info.targetID != "" {
+	if info.targetID != "" && info.targetType != "worker" {
 		m.targets[info.targetID] = info
 	}
 	m.sessionsMu.Unlock()
@@ -1130,8 +1162,17 @@ func (m *Monitor) handleDetachedFromTarget(p cdpTargetDetachedFromTargetParams) 
 	if p.SessionID == "" {
 		return
 	}
+	now := time.Now()
 	m.sessionsMu.Lock()
 	cs := m.computedStates[p.SessionID]
+	if info, ok := m.sessions[p.SessionID]; ok && info.targetID != "" {
+		for id, detached := range m.recentDetachedSessions {
+			if now.Sub(detached.detachedAt) > recentCrashDedupWindow {
+				delete(m.recentDetachedSessions, id)
+			}
+		}
+		m.recentDetachedSessions[p.SessionID] = detachedSession{info: info, detachedAt: now}
+	}
 	delete(m.sessions, p.SessionID)
 	delete(m.networkReady, p.SessionID)
 	delete(m.optionalSessions, p.SessionID)

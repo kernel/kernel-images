@@ -64,14 +64,16 @@ type Monitor struct {
 	lifeMu sync.Mutex
 	conn   *monitorConnection
 
-	sessionsMu    sync.RWMutex
-	sessions      map[string]targetInfo // sessionID → targetInfo
-	targets       map[string]targetInfo // targetID → latest discovered/attached targetInfo
-	mainSessionID atomic.Value          // string; set on first top-level frameNavigated, cleared on reconnect
+	sessionsMu             sync.RWMutex
+	sessions               map[string]targetInfo      // sessionID → targetInfo
+	targets                map[string]targetInfo      // targetID → latest discovered/attached targetInfo (excludes dedicated workers)
+	recentDetachedSessions map[string]detachedSession // sessionID → recently detached targetInfo for crash correlation
+	mainSessionID          atomic.Value               // string; set on first top-level frameNavigated, cleared on reconnect
 
-	crashMu             sync.Mutex
-	pendingCrashes      map[string]*pendingCrash // targetID → Inspector.targetCrashed waiting for Target.targetCrashed
-	recentTargetCrashes map[string]time.Time     // targetID → recent Target.targetCrashed for one-shot dedup
+	crashMu                sync.Mutex
+	pendingCrashes         map[string]*pendingCrash // targetID → Inspector.targetCrashed waiting for Target.targetCrashed
+	recentTargetCrashes    map[string]time.Time     // targetID → recent Target.targetCrashed for one-shot dedup
+	recentInspectorCrashes map[string]time.Time     // targetID → recently flushed Inspector.targetCrashed for one-shot dedup
 
 	pendReqMu               sync.Mutex
 	pendingRequests         map[networkRequestKey]networkReqState
@@ -106,28 +108,30 @@ type Monitor struct {
 // screenshotEnabled gates screenshot capture; a nil predicate always captures.
 func New(upstreamMgr UpstreamProvider, publish PublishFunc, displayNum int, log *slog.Logger, screenshotEnabled func() bool) *Monitor {
 	m := &Monitor{
-		telemetryEnabled:    true,
-		telemetryCtx:        context.Background(),
-		optionalSessions:    make(map[string]string),
-		interactionTargets:  make(map[string]struct{}),
-		pendingInjections:   make(map[*interactionInjection]struct{}),
-		telemetryChanged:    make(chan struct{}, 1),
-		network:             newNetworkCounters(),
-		networkReady:        make(map[string]bool),
-		upstreamMgr:         upstreamMgr,
-		displayNum:          displayNum,
-		log:                 log,
-		screenshotEnabled:   screenshotEnabled,
-		sessions:            make(map[string]targetInfo),
-		targets:             make(map[string]targetInfo),
-		pendingCrashes:      make(map[string]*pendingCrash),
-		recentTargetCrashes: make(map[string]time.Time),
-		computedStates:      make(map[string]*computedState),
-		pendingRequests:     make(map[networkRequestKey]networkReqState),
-		networkExchanges:    make(map[networkRequestKey]*networkExchange),
-		bindingLastSeen:     make(map[string]time.Time),
-		proxyLastEmit:       make(map[string]time.Time),
-		lifecycleCtx:        context.Background(),
+		telemetryEnabled:       true,
+		telemetryCtx:           context.Background(),
+		optionalSessions:       make(map[string]string),
+		interactionTargets:     make(map[string]struct{}),
+		pendingInjections:      make(map[*interactionInjection]struct{}),
+		telemetryChanged:       make(chan struct{}, 1),
+		network:                newNetworkCounters(),
+		networkReady:           make(map[string]bool),
+		upstreamMgr:            upstreamMgr,
+		displayNum:             displayNum,
+		log:                    log,
+		screenshotEnabled:      screenshotEnabled,
+		sessions:               make(map[string]targetInfo),
+		targets:                make(map[string]targetInfo),
+		recentDetachedSessions: make(map[string]detachedSession),
+		pendingCrashes:         make(map[string]*pendingCrash),
+		recentTargetCrashes:    make(map[string]time.Time),
+		recentInspectorCrashes: make(map[string]time.Time),
+		computedStates:         make(map[string]*computedState),
+		pendingRequests:        make(map[networkRequestKey]networkReqState),
+		networkExchanges:       make(map[networkRequestKey]*networkExchange),
+		bindingLastSeen:        make(map[string]time.Time),
+		proxyLastEmit:          make(map[string]time.Time),
+		lifecycleCtx:           context.Background(),
 	}
 	m.desiredTelemetry.Store(1)
 	m.appliedTelemetry.Store(1)
@@ -309,13 +313,15 @@ func (m *Monitor) handleSurfaceEvent(conn *monitorConnection, event browsersurfa
 			}
 			if json.Unmarshal(event.Message.Params, &p) == nil && p.TargetInfo.TargetID != "" {
 				m.sessionsMu.Lock()
-				m.targets[p.TargetInfo.TargetID] = targetInfo{
-					title:         p.TargetInfo.Title,
-					openerID:      p.TargetInfo.OpenerID,
-					targetID:      p.TargetInfo.TargetID,
-					url:           p.TargetInfo.URL,
-					targetType:    p.TargetInfo.Type,
-					parentFrameID: p.TargetInfo.ParentFrameID,
+				if p.TargetInfo.Type != "worker" {
+					m.targets[p.TargetInfo.TargetID] = targetInfo{
+						title:         p.TargetInfo.Title,
+						openerID:      p.TargetInfo.OpenerID,
+						targetID:      p.TargetInfo.TargetID,
+						url:           p.TargetInfo.URL,
+						targetType:    p.TargetInfo.Type,
+						parentFrameID: p.TargetInfo.ParentFrameID,
+					}
 				}
 				if event.Message.Method == "Target.targetInfoChanged" {
 					for id, info := range m.sessions {
@@ -343,9 +349,6 @@ func (m *Monitor) handleSurfaceEvent(conn *monitorConnection, event browsersurfa
 					}
 				}
 				m.sessionsMu.Unlock()
-				m.crashMu.Lock()
-				delete(m.recentTargetCrashes, p.TargetID)
-				m.crashMu.Unlock()
 			}
 		}
 		// Attachment lifecycle is emitted once by the tracker, including targets
@@ -373,6 +376,7 @@ func (m *Monitor) clearState() {
 	prev := m.computedStates
 	m.sessions = make(map[string]targetInfo)
 	m.targets = make(map[string]targetInfo)
+	m.recentDetachedSessions = make(map[string]detachedSession)
 	m.networkReady = make(map[string]bool)
 	m.computedStates = make(map[string]*computedState)
 	clear(m.optionalSessions)
