@@ -15,7 +15,6 @@ import (
 	"context"
 	"crypto/rand"
 	_ "embed"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -23,6 +22,9 @@ import (
 	"sync"
 	"sync/atomic"
 )
+
+// privateControlField must match the private field stamped onto globalThis by hook.js.
+const privateControlField = "#_kp"
 
 var (
 	// ErrNotConfigured means the hook cannot be turned on because the VM has
@@ -37,15 +39,11 @@ var (
 var hookSourceTemplate string
 
 func randomIdent() string {
-	var buf [12]byte
-	if _, err := rand.Read(buf[:]); err != nil {
-		panic(err)
-	}
-	return "_" + hex.EncodeToString(buf[:])
+	return "_" + strings.ToLower(rand.Text())
 }
 
-func renderHookSource(binding, rebind string) string {
-	return fmt.Sprintf("%s(%q, %q);", strings.TrimSpace(hookSourceTemplate), binding, rebind)
+func renderHookSource(binding string) string {
+	return fmt.Sprintf("%s(%q);", strings.TrimSpace(hookSourceTemplate), binding)
 }
 
 type Config struct {
@@ -63,12 +61,11 @@ type Upstream interface {
 }
 
 type Hook struct {
-	cfg        Config
-	upstream   Upstream
-	log        *slog.Logger
-	lifecycle  context.Context
-	rebindName string
-	enabled    atomic.Bool
+	cfg       Config
+	upstream  Upstream
+	log       *slog.Logger
+	lifecycle context.Context
+	enabled   atomic.Bool
 
 	setMu   sync.Mutex         // serializes Stop and Set
 	stopRun context.CancelFunc // setMu; non-nil while the connection loop runs
@@ -82,13 +79,8 @@ type Hook struct {
 // Chromium if it is on. Connections live until ctx ends, Stop, or the hook is
 // turned off.
 func New(ctx context.Context, cfg Config, upstream Upstream) *Hook {
-	state := loadState(cfg.StatePath, cfg.Logger)
-	rebind := state.Rebind
-	if rebind == "" {
-		rebind = randomIdent()
-	}
-	h := &Hook{cfg: cfg, upstream: upstream, log: cfg.Logger, lifecycle: ctx, rebindName: rebind}
-	if state.Enabled {
+	h := &Hook{cfg: cfg, upstream: upstream, log: cfg.Logger, lifecycle: ctx}
+	if loadEnabled(cfg.StatePath, cfg.Logger) {
 		h.enabled.Store(true)
 		h.startLocked()
 	}
@@ -114,7 +106,7 @@ func (h *Hook) Set(ctx context.Context, enabled bool) error {
 	if enabled && !h.cfg.Signer.Configured() {
 		return ErrNotConfigured
 	}
-	if err := saveState(h.cfg.StatePath, persisted{Enabled: enabled, Rebind: h.rebindName}); err != nil {
+	if err := saveEnabled(h.cfg.StatePath, enabled); err != nil {
 		return err
 	}
 	h.enabled.Store(enabled)

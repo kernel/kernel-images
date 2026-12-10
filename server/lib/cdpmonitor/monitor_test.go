@@ -247,11 +247,11 @@ func TestSurfaceDiscovery(t *testing.T) {
 	require.Equal(t, 1, opened)
 }
 
-// TestInjectScriptEvaluatesCurrentDocument verifies that when a page target
+// TestInjectScriptUsesIsolatedWorld verifies that when a page target
 // attaches, the monitor binds __kernelEvent and registers interaction.js in
 // interactionWorldName with runImmediately so both future and already-loaded
 // documents are instrumented without touching the main world.
-func TestInjectScriptEvaluatesCurrentDocument(t *testing.T) {
+func TestInjectScriptUsesIsolatedWorld(t *testing.T) {
 	srv := newTestServer(t)
 	defer srv.close()
 

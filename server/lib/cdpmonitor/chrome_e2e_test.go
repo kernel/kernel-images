@@ -50,9 +50,10 @@ func TestInteractionCaptureOnAlreadyLoadedPage(t *testing.T) {
 	cdp := dialCDP(t, ctx, browserWS)
 	defer cdp.close()
 
-	// Load a page with an input and a button BEFORE the monitor attaches, so the
-	// document is already live when interaction tracking is injected.
-	const page = `data:text/html,<html><body><input id=name type=text style="width:300px;height:40px"/><button id=go style="width:200px;height:80px">Go</button></body></html>`
+	// Load a page with an input, a button, and a custom role="textbox" password
+	// control BEFORE the monitor attaches, so the document is already live when
+	// interaction tracking is injected.
+	const page = `data:text/html,<html><body><input id=name type=text style="width:300px;height:40px"/><div id=custom role=textbox tabindex=0 type=password style="width:300px;height:40px"></div><button id=go style="width:200px;height:80px">Go</button></body></html>`
 	targetID := cdp.call(t, ctx, "", "Target.createTarget", map[string]any{"url": page}).targetID(t)
 	sessionID := cdp.call(t, ctx, "", "Target.attachToTarget", map[string]any{"targetId": targetID, "flatten": true}).sessionID(t)
 	cdp.call(t, ctx, sessionID, "Runtime.enable", nil)
@@ -77,6 +78,13 @@ func TestInteractionCaptureOnAlreadyLoadedPage(t *testing.T) {
 		Object.getOwnPropertyNames(window).every(k => !k.startsWith('__kernel'))
 	`), "main world must not expose interaction telemetry globals")
 
+	// Keystrokes in a custom role="textbox" with type="password" attribute must
+	// still be suppressed from the isolated world.
+	cdp.call(t, ctx, sessionID, "Runtime.evaluate", map[string]any{"expression": "document.getElementById('custom').focus()"})
+	cdp.call(t, ctx, sessionID, "Input.dispatchKeyEvent", map[string]any{"type": "keyDown", "text": "s", "key": "s"})
+	cdp.call(t, ctx, sessionID, "Input.dispatchKeyEvent", map[string]any{"type": "keyUp", "key": "s"})
+	time.Sleep(3 * bindingKeyMinInterval)
+
 	// Focus the input and drive a click plus rapid typing WITHOUT navigating.
 	rect := cdp.evalRect(t, ctx, sessionID, "#go")
 	cdp.call(t, ctx, sessionID, "Runtime.evaluate", map[string]any{"expression": "document.getElementById('name').focus()"})
@@ -96,7 +104,8 @@ func TestInteractionCaptureOnAlreadyLoadedPage(t *testing.T) {
 	// The click must be captured (proves listeners are attached to the current doc).
 	ec.waitFor(t, EventInteractionClick, 5*time.Second)
 
-	// Every keystroke must be captured (proves keys are not rate-limited).
+	// Every non-sensitive keystroke must be captured and the custom password
+	// control's keystroke must be suppressed.
 	require.Eventually(t, func() bool {
 		ec.mu.Lock()
 		defer ec.mu.Unlock()
@@ -108,6 +117,13 @@ func TestInteractionCaptureOnAlreadyLoadedPage(t *testing.T) {
 		}
 		return count >= len(typed)
 	}, 5*time.Second, 50*time.Millisecond, "expected all keystrokes to be captured")
+	ec.mu.Lock()
+	for _, ev := range ec.events {
+		if ev.Type == EventInteractionKey {
+			require.NotContains(t, string(ev.Data), `"selector":"#custom"`, "custom role=textbox password keystroke must be suppressed")
+		}
+	}
+	ec.mu.Unlock()
 }
 
 func findChromium(t *testing.T) string {
@@ -355,6 +371,46 @@ func (c *cdpConn) findFrameID(ctx context.Context, sessionID, urlSubstr string) 
 		return ""
 	}
 	return walk(resp.Result.FrameTree)
+}
+
+// requireInteractionInjected asserts whether interaction.js is active in
+// frameURL's isolated world (empty frameURL targets the session's root frame),
+// failing the test on any CDP or evaluation error rather than returning false.
+func (c *cdpConn) requireInteractionInjected(t *testing.T, ctx context.Context, sessionID, frameURL string, want bool) {
+	t.Helper()
+	frameID := c.findFrameID(ctx, sessionID, frameURL)
+	require.NotEmpty(t, frameID, "missing frame id for %q", frameURL)
+	worldRaw := c.call(t, ctx, sessionID, "Page.createIsolatedWorld", map[string]any{
+		"frameId":   frameID,
+		"worldName": interactionWorldName,
+	})
+	var world struct {
+		Error  json.RawMessage `json:"error"`
+		Result struct {
+			ExecutionContextID int `json:"executionContextId"`
+		} `json:"result"`
+	}
+	require.NoError(t, json.Unmarshal(worldRaw.raw, &world))
+	require.Empty(t, world.Error)
+	require.NotZero(t, world.Result.ExecutionContextID)
+	raw := c.call(t, ctx, sessionID, "Runtime.evaluate", map[string]any{
+		"expression":    `typeof window.__kernelEventCleanup === 'function'`,
+		"contextId":     world.Result.ExecutionContextID,
+		"returnByValue": true,
+	})
+	var resp struct {
+		Error  json.RawMessage `json:"error"`
+		Result struct {
+			ExceptionDetails json.RawMessage `json:"exceptionDetails"`
+			Result           struct {
+				Value bool `json:"value"`
+			} `json:"result"`
+		} `json:"result"`
+	}
+	require.NoError(t, json.Unmarshal(raw.raw, &resp))
+	require.Empty(t, resp.Error)
+	require.Empty(t, resp.Result.ExceptionDetails)
+	require.Equal(t, want, resp.Result.Result.Value)
 }
 
 func (c *cdpConn) interactionInjectedInFrame(ctx context.Context, sessionID, frameID string) bool {

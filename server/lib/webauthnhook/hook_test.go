@@ -71,21 +71,32 @@ func (f *fakeSession) Send(_ context.Context, method string, params any) (json.R
 		}
 		return json.Marshal(map[string]any{"states": states})
 	case "Runtime.evaluate":
-		expression := decoded["expression"].(string)
-		idx := strings.Index(expression, ")(")
-		if idx < 0 {
-			return nil, fmt.Errorf("unexpected reply expression: %s", expression)
-		}
-		argument := strings.TrimSuffix(expression[idx+2:], ")")
-		var reply map[string]any
-		if err := json.Unmarshal([]byte(argument), &reply); err != nil {
-			return nil, err
-		}
-		if reply["suspend"] == true {
-			f.suspended = append(f.suspended, decoded["uniqueContextId"].(string))
+		contextID := decoded["uniqueContextId"].(string)
+		return json.Marshal(map[string]any{
+			"result": map[string]any{"type": "object", "objectId": "win-" + contextID},
+		})
+	case "Runtime.getProperties":
+		contextID := strings.TrimPrefix(decoded["objectId"].(string), "win-")
+		return json.Marshal(map[string]any{
+			"privateProperties": []map[string]any{
+				{
+					"name":  privateControlField,
+					"value": map[string]any{"type": "function", "objectId": "ctrl-" + contextID},
+				},
+			},
+		})
+	case "Runtime.callFunctionOn":
+		contextID := strings.TrimPrefix(decoded["objectId"].(string), "ctrl-")
+		args := decoded["arguments"].([]any)
+		reply, ok := args[0].(map[string]any)["value"].(map[string]any)
+		if !ok {
 			break
 		}
-		reply["context"] = decoded["uniqueContextId"]
+		if reply["suspend"] == true {
+			f.suspended = append(f.suspended, contextID)
+			break
+		}
+		reply["context"] = contextID
 		f.replies = append(f.replies, reply)
 	}
 	return json.RawMessage(`{}`), nil
@@ -295,7 +306,10 @@ func (h *harness) context(sessionID string, id int, origin, frameID string) {
 
 func (h *harness) call(sessionID string, contextID int, payload map[string]any) {
 	data, _ := json.Marshal(payload)
-	params, _ := json.Marshal(map[string]any{"name": h.conn.bindingName, "payload": string(data), "executionContextId": contextID})
+	h.conn.mu.Lock()
+	binding := h.conn.sessions[sessionID].bindingName
+	h.conn.mu.Unlock()
+	params, _ := json.Marshal(map[string]any{"name": binding, "payload": string(data), "executionContextId": contextID})
 	h.conn.protocolEvent(sessionID, "Runtime.bindingCalled", params)
 }
 
@@ -314,18 +328,22 @@ func TestSetInstallsAndSuspends(t *testing.T) {
 
 	require.NoError(t, h.hook.Set(context.Background(), true))
 	page = h.attach(t, "page", "page", "")
+	sess := h.conn.sessions["page"]
 	require.Equal(t, []string{"Runtime.enable", "Page.enable", "Runtime.addBinding", "Page.addScriptToEvaluateOnNewDocument"}, page.methods())
-	require.Equal(t, h.conn.bindingName, page.commands[2].params["name"])
-	require.NotContains(t, h.conn.bindingName, "__kernel")
-	require.Equal(t, true, page.commands[3].params["runImmediately"])
-	require.Equal(t, h.conn.hookSource, page.commands[3].params["source"])
-	require.NotContains(t, h.conn.hookSource, "__kernelPasskey")
+	require.Equal(t, sess.bindingName, page.commands[2].params["name"])
+	require.NotContains(t, sess.bindingName, "__kernel")
+	require.Nil(t, page.commands[3].params["runImmediately"])
+	require.Equal(t, sess.hookSource, page.commands[3].params["source"])
+	require.NotContains(t, sess.hookSource, "__kernelPasskey")
 
 	h.context("page", 1, "https://example.com", "page")
 	h.context("page", 2, "https://example.com", "child")
 	require.NoError(t, h.hook.Set(context.Background(), false))
 	require.ElementsMatch(t, []string{"page-https://example.com", "page-https://example.com"}, page.suspended)
-	require.Equal(t, []string{"Runtime.evaluate", "Runtime.evaluate"}, page.methods()[4:], "the closed connection removes the binding and script")
+	for _, method := range page.methods()[4:] {
+		require.NotEqual(t, "Runtime.removeBinding", method, "the closed connection removes the binding and script")
+		require.NotEqual(t, "Page.removeScriptToEvaluateOnNewDocument", method, "the closed connection removes the binding and script")
+	}
 }
 
 func TestSetStartsAndStopsConnectionLoop(t *testing.T) {
@@ -360,7 +378,6 @@ func TestEnabledFlagSurvivesRestart(t *testing.T) {
 
 	restarted := newHarnessAt(t, path)
 	require.NotNil(t, restarted.hook.stopRun, "a restored hook connects at start")
-	require.Equal(t, first.hook.rebindName, restarted.hook.rebindName, "rebind key survives restart so already-hooked documents keep working")
 	page := restarted.attach(t, "page", "page", "")
 	require.Contains(t, page.methods(), "Page.addScriptToEvaluateOnNewDocument")
 

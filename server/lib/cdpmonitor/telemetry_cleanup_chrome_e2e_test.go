@@ -144,17 +144,17 @@ func testTelemetryCleanupRecovery(t *testing.T, mode string) {
 	require.Eventually(t, func() bool {
 		return driver.evalBool(ctx, session, `document.querySelector('#same').contentWindow.location.pathname === '/frame-next' && document.querySelector('#same').contentDocument.readyState === 'complete'`)
 	}, 5*time.Second, 10*time.Millisecond)
-	require.False(t, driver.interactionInjectedInChildFrame(ctx, session, "/frame-next"))
+	driver.requireInteractionInjected(t, ctx, session, "/frame-next", false)
 	driver.call(t, ctx, crossSession, "Page.navigate", map[string]any{"url": cross + "-next"})
 	require.Eventually(t, func() bool {
 		return driver.evalBool(ctx, crossSession, `location.pathname === '/frame-next' && document.readyState === 'complete'`)
 	}, 5*time.Second, 10*time.Millisecond)
-	require.False(t, driver.interactionInjected(ctx, crossSession))
+	driver.requireInteractionInjected(t, ctx, crossSession, "", false)
 	driver.call(t, ctx, session, "Page.navigate", map[string]any{"url": stub.URL + "/next"})
 	require.Eventually(t, func() bool {
 		return driver.evalBool(ctx, session, `location.pathname === '/next' && document.readyState === 'complete'`)
 	}, 5*time.Second, 10*time.Millisecond)
-	require.False(t, driver.interactionInjected(ctx, session))
+	driver.requireInteractionInjected(t, ctx, session, "", false)
 }
 
 // Fail registration removal or listener cleanup once, leaving the user CDP client

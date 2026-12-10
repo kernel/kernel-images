@@ -242,74 +242,86 @@ func TestChromiumPageHook(t *testing.T) {
 		require.Equal(t, before, env.metro.count())
 	})
 
-	t.Run("leaves no hook globals or own properties on window", func(t *testing.T) {
-		tab := env.open(t, login+"/page")
-		conn := env.hook.current()
-		require.NotNil(t, conn)
-		check := fmt.Sprintf(`(() => {
-			const names = Object.getOwnPropertyNames(window);
-			const symbols = Object.getOwnPropertySymbols(window);
-			return {
-				passkey: window.__kernelPasskey === undefined,
-				reply: window.__kernelPasskeyReply === undefined,
-				noKernelNames: names.every(k => !k.startsWith('__kernel')),
-				noBinding: !names.includes(%q),
-				noRebind: !names.includes(%q),
-				noSymbols: symbols.length === 0,
-			};
-		})()`, conn.bindingName, env.hook.rebindName)
-		var got map[string]bool
-		require.NoError(t, json.Unmarshal(tab.eval(t, check), &got))
-		for k, v := range got {
-			require.True(t, v, "window stealth check failed: %s", k)
+	t.Run("leaves no hook globals or own properties on window or prototype methods at parse time", func(t *testing.T) {
+		tab := env.open(t, login+"/stealth")
+		var got struct {
+			OwnNames      []string `json:"ownNames"`
+			Symbols       int      `json:"symbols"`
+			GetOwnNames   []string `json:"getOwnNames"`
+			CreateOwnNames []string `json:"createOwnNames"`
+			GetLength     int      `json:"getLength"`
+			CreateLength  int      `json:"createLength"`
+			GetHasProto   bool     `json:"getHasProto"`
+			CreateHasProto bool    `json:"createHasProto"`
 		}
+		require.NoError(t, json.Unmarshal(tab.eval(t, `window.stealthSnapshot`), &got))
+		for _, name := range got.OwnNames {
+			require.False(t, strings.HasPrefix(name, "__kernel"), "unexpected __kernel global at parse time: %s", name)
+			require.False(t, regexp.MustCompile(`^_[a-z0-9]{20,}$`).MatchString(name), "unexpected random global at parse time: %s", name)
+		}
+		require.Zero(t, got.Symbols, "window must have no own symbols")
+		require.ElementsMatch(t, []string{"length", "name"}, got.GetOwnNames)
+		require.ElementsMatch(t, []string{"length", "name"}, got.CreateOwnNames)
+		require.Zero(t, got.GetLength)
+		require.Zero(t, got.CreateLength)
+		require.False(t, got.GetHasProto)
+		require.False(t, got.CreateHasProto)
+	})
+
+	t.Run("answers get, create, and reconnects even when the page wraps CredentialsContainer.prototype.get", func(t *testing.T) {
+		tab := env.open(t, login+"/page")
+		tab.eval(t, `(() => {
+			const origGet = CredentialsContainer.prototype.get;
+			const origCreate = CredentialsContainer.prototype.create;
+			function wrappedGet(...args) {
+				window.__wrappedGetCalls = (window.__wrappedGetCalls || 0) + 1;
+				return origGet.apply(this, args);
+			}
+			function wrappedCreate(...args) {
+				window.__wrappedCreateCalls = (window.__wrappedCreateCalls || 0) + 1;
+				return origCreate.apply(this, args);
+			}
+			CredentialsContainer.prototype.get = wrappedGet;
+			CredentialsContainer.prototype.create = wrappedCreate;
+			window.__pageWrappedGet = wrappedGet;
+		})()`)
+
+		// Both get and create must still resolve with hook credentials, not hang
+		// or fall back after 10s.
+		started := time.Now()
+		getRes := tab.settle(t, pageGet(registered.ID))
+		require.Empty(t, getRes.Error)
+		requireHookCredential(t, getRes.Credential, "assertion")
+		require.Less(t, time.Since(started), 5*time.Second)
+
+		started = time.Now()
+		createRes := tab.settle(t, createCall)
+		require.Empty(t, createRes.Error)
+		requireHookCredential(t, createRes.Credential, "attestation")
+		require.Less(t, time.Since(started), 5*time.Second)
+
+		// Reconnecting must rebind the existing hook without stacking a second
+		// layer over the page's wrapper.
+		before := env.hook.currentConnection()
+		env.upstream.set(env.browser, true)
+		require.Eventually(t, func() bool {
+			conn := env.hook.currentConnection()
+			return conn != nil && conn != before
+		}, 15*time.Second, 50*time.Millisecond)
+
+		require.JSONEq(t, `true`, string(tab.eval(t, `CredentialsContainer.prototype.get === window.__pageWrappedGet`)), "reconnect must not overwrite the page's wrapper")
+		afterReconnect := tab.settle(t, pageGet(registered.ID))
+		require.Empty(t, afterReconnect.Error)
+		requireHookCredential(t, afterReconnect.Credential, "assertion")
+		require.JSONEq(t, `2`, string(tab.eval(t, `window.__wrappedGetCalls`)))
+		require.JSONEq(t, `1`, string(tab.eval(t, `window.__wrappedCreateCalls`)))
 	})
 
 	t.Run("telemetry capture on and off leaves the hook answering", func(t *testing.T) {
 		tab := env.open(t, login+"/page")
 		interaction := func(want bool) {
 			require.Eventually(t, func() bool {
-				treeRaw, err := env.driver.client.Send(ctx, "Page.getFrameTree", nil, tab.sessionID)
-				if err != nil {
-					return false
-				}
-				var tree struct {
-					FrameTree struct {
-						Frame struct {
-							ID string `json:"id"`
-						} `json:"frame"`
-					} `json:"frameTree"`
-				}
-				if json.Unmarshal(treeRaw, &tree) != nil || tree.FrameTree.Frame.ID == "" {
-					return false
-				}
-				worldRaw, err := env.driver.client.Send(ctx, "Page.createIsolatedWorld", map[string]any{
-					"frameId":   tree.FrameTree.Frame.ID,
-					"worldName": "kernel-telemetry",
-				}, tab.sessionID)
-				if err != nil {
-					return false
-				}
-				var world struct {
-					ExecutionContextID int `json:"executionContextId"`
-				}
-				if json.Unmarshal(worldRaw, &world) != nil || world.ExecutionContextID == 0 {
-					return false
-				}
-				raw, err := env.driver.client.Send(ctx, "Runtime.evaluate", map[string]any{
-					"expression":    `typeof window.__kernelEventCleanup === 'function'`,
-					"contextId":     world.ExecutionContextID,
-					"returnByValue": true,
-				}, tab.sessionID)
-				if err != nil {
-					return false
-				}
-				var evalResp struct {
-					Result struct {
-						Value bool `json:"value"`
-					} `json:"result"`
-				}
-				return json.Unmarshal(raw, &evalResp) == nil && evalResp.Result.Value == want
+				return tab.isolatedWorldHas(ctx, "kernel-telemetry", `typeof window.__kernelEventCleanup === 'function'`) == want
 			}, 15*time.Second, 50*time.Millisecond, "telemetry interaction capture did not reach %v", want)
 		}
 		answers := func() {
@@ -332,29 +344,29 @@ func TestChromiumPageHook(t *testing.T) {
 		answers()
 	})
 
-	t.Run("a missing binding falls back after three seconds", func(t *testing.T) {
+	t.Run("a missing binding leaves the document unhooked and falls back immediately", func(t *testing.T) {
 		tab := env.open(t, login+"/page")
 		conn := env.hook.current()
-		var sessionID string
+		var sessionID, binding string
 		conn.mu.Lock()
 		for id, s := range conn.sessions {
 			if s.targetID == tab.targetID && s.targetType == "page" {
 				sessionID = id
+				binding = s.bindingName
 			}
 		}
 		conn.mu.Unlock()
 		require.NotEmpty(t, sessionID)
-		_, err := conn.protocol.Send(ctx, "Runtime.removeBinding", map[string]any{"name": conn.bindingName}, sessionID)
+		_, err := conn.protocol.Send(ctx, "Runtime.removeBinding", map[string]any{"name": binding}, sessionID)
 		require.NoError(t, err)
 		tab.navigate(t, login+"/page?missing-binding")
-		tab.waitHooked(t)
 		tab.addVirtualAuthenticator(t)
+		require.JSONEq(t, `false`, string(tab.eval(t, hookedExpression)))
 		started := time.Now()
 		result := tab.settle(t, createCall)
 		require.Empty(t, result.Error)
 		require.False(t, result.Credential.Own)
-		require.GreaterOrEqual(t, time.Since(started), 3*time.Second)
-		require.Less(t, time.Since(started), 6*time.Second)
+		require.Less(t, time.Since(started), 3*time.Second)
 	})
 
 	t.Run("an abort stops kernel-images asking metro-api", func(t *testing.T) {
@@ -734,6 +746,19 @@ func serveSite(w http.ResponseWriter, r *http.Request) {
 		}
 	case "/conditional":
 		body += `<script>window.conditional = (navigator.credentials.get({mediation: 'conditional', publicKey: {challenge: new Uint8Array(32)}}));</script>`
+	case "/stealth":
+		body = `<script>
+window.stealthSnapshot = {
+  ownNames: Object.getOwnPropertyNames(window),
+  symbols: Object.getOwnPropertySymbols(window).length,
+  getOwnNames: Object.getOwnPropertyNames(CredentialsContainer.prototype.get),
+  createOwnNames: Object.getOwnPropertyNames(CredentialsContainer.prototype.create),
+  getLength: CredentialsContainer.prototype.get.length,
+  createLength: CredentialsContainer.prototype.create.length,
+  getHasProto: Object.prototype.hasOwnProperty.call(CredentialsContainer.prototype.get, 'prototype'),
+  createHasProto: Object.prototype.hasOwnProperty.call(CredentialsContainer.prototype.create, 'prototype'),
+};
+</script>` + body
 	default:
 		http.NotFound(w, r)
 		return
@@ -789,6 +814,50 @@ func (tb *tab) waitLoaded(t *testing.T, pageURL string) {
 		value, err := tb.evalRaw("document.readyState === 'complete' && location.href")
 		return err == nil && json.Unmarshal(value, &state) == nil && state == pageURL
 	}, 15*time.Second, 50*time.Millisecond, "page %s did not load", pageURL)
+}
+
+func (tb *tab) isolatedWorldHas(ctx context.Context, worldName, expr string) bool {
+	treeRaw, err := tb.env.driver.client.Send(ctx, "Page.getFrameTree", nil, tb.sessionID)
+	if err != nil {
+		return false
+	}
+	var tree struct {
+		FrameTree struct {
+			Frame struct {
+				ID string `json:"id"`
+			} `json:"frame"`
+		} `json:"frameTree"`
+	}
+	if json.Unmarshal(treeRaw, &tree) != nil || tree.FrameTree.Frame.ID == "" {
+		return false
+	}
+	worldRaw, err := tb.env.driver.client.Send(ctx, "Page.createIsolatedWorld", map[string]any{
+		"frameId":   tree.FrameTree.Frame.ID,
+		"worldName": worldName,
+	}, tb.sessionID)
+	if err != nil {
+		return false
+	}
+	var world struct {
+		ExecutionContextID int `json:"executionContextId"`
+	}
+	if json.Unmarshal(worldRaw, &world) != nil || world.ExecutionContextID == 0 {
+		return false
+	}
+	raw, err := tb.env.driver.client.Send(ctx, "Runtime.evaluate", map[string]any{
+		"expression":    expr,
+		"contextId":     world.ExecutionContextID,
+		"returnByValue": true,
+	}, tb.sessionID)
+	if err != nil {
+		return false
+	}
+	var evalResp struct {
+		Result struct {
+			Value bool `json:"value"`
+		} `json:"result"`
+	}
+	return json.Unmarshal(raw, &evalResp) == nil && evalResp.Result.Value
 }
 
 func (tb *tab) waitHooked(t *testing.T) {
@@ -1063,5 +1132,38 @@ func TestChromiumPageHookDisable(t *testing.T) {
 		result := tab.settle(t, pageGet(registered.ID))
 		require.Empty(t, result.Error)
 		requireHookCredential(t, result.Credential, "assertion")
+	})
+
+	t.Run("process restart rebinds an already-hooked wrapped document without state migration", func(t *testing.T) {
+		tab := env.open(t, login+"/page")
+		tab.eval(t, `(() => {
+			const orig = CredentialsContainer.prototype.get;
+			function wrapped(...args) { return orig.apply(this, args); }
+			CredentialsContainer.prototype.get = wrapped;
+			window.__pageWrapped = wrapped;
+		})()`)
+
+		// Suspend must still reach the wrapped document and fall back immediately.
+		require.NoError(t, env.hook.Set(ctx, false))
+		tab.addVirtualAuthenticator(t)
+		started := time.Now()
+		fallback := tab.settle(t, createCall)
+		require.Empty(t, fallback.Error)
+		require.False(t, fallback.Credential.Own)
+		require.Less(t, time.Since(started), 2*time.Second)
+
+		// Re-enable, then simulate a process restart (fresh Hook reading StatePath).
+		require.NoError(t, env.hook.Set(ctx, true))
+		cfg := env.hook.cfg
+		env.hook.Stop()
+		restarted := New(ctx, cfg, env.upstream)
+		t.Cleanup(restarted.Stop)
+		env.hook = restarted
+		require.NoError(t, restarted.waitInstalled(ctx))
+
+		require.JSONEq(t, `true`, string(tab.eval(t, `CredentialsContainer.prototype.get === window.__pageWrapped`)))
+		res := tab.settle(t, pageGet(registered.ID))
+		require.Empty(t, res.Error)
+		requireHookCredential(t, res.Credential, "assertion")
 	})
 }
