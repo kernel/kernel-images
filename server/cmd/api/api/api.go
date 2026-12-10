@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -92,6 +93,7 @@ type ApiService struct {
 
 	browserLocationMu        sync.Mutex
 	browserLocationApplyMu   sync.Mutex
+	locationPrefs            string
 	browserLocationReconcile func(context.Context, oapi.BrowserLocationBundle)
 	browserLocation          struct {
 		accepted      *oapi.BrowserLocationBundle
@@ -254,6 +256,7 @@ func New(
 		webmcp:            webmcpclient.NewManager(upstreamMgr),
 		browserRepl:       newBrowserReplManager(),
 		lifecycleCtx:      ctx,
+		locationPrefs:     filepath.Join(userDataProfileDir, "Local State"),
 		lifecycleCancel:   cancel,
 	}
 	s.playwrightExecutors = newPlaywrightExecutorManager(cdpPlaywrightExecutorTabs{withCDP: s.withCDPClient})

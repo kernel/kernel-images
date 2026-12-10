@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/kernel/kernel-images/server/lib/browserlocation"
 	"io"
 	"mime/multipart"
 	"net/url"
@@ -28,6 +29,7 @@ import (
 const userDataProfileDir = "/home/kernel/user-data"
 const maxStartURLLen = 2048
 const startURLDispatchTimeout = 3 * time.Second
+
 // maxExtensionRefBytes bounds one extensions.ref part. Its grant carries a
 // presigned URL, which with temporary credentials runs to a few KiB.
 const maxExtensionRefBytes = 16 << 10
@@ -270,6 +272,14 @@ func (s *ApiService) chromiumConfigureRestart(ctx context.Context, st *chromiumC
 		}
 	}()
 
+	var location *browserlocation.Record
+	if st.hasProfile {
+		var err error
+		location, err = s.locationForImport(ctx)
+		if err != nil {
+			return cfg500ConfigureStep(chromiumConfigureStepProfile, err.Error())
+		}
+	}
 	logger.FromContext(ctx).Info("chromium configure (stop/start path)")
 	if err := s.stopChromium(ctx); err != nil {
 		return cfg500ConfigureStep(chromiumConfigureStepStop, err.Error())
@@ -331,6 +341,9 @@ func (s *ApiService) chromiumConfigureRestart(ctx context.Context, st *chromiumC
 			if err := stripProfileSessionRestore(preparedProfile); err != nil {
 				return cfg500ConfigureStep(chromiumConfigureStepProfile, err.Error())
 			}
+		}
+		if err := browserlocation.StageRecord(preparedProfile, location); err != nil {
+			return cfg500ConfigureStep(chromiumConfigureStepProfile, err.Error())
 		}
 		if err := chromiumInstallPreparedProfile(preparedProfile); err != nil {
 			return cfg500ConfigureStep(chromiumConfigureStepProfile, err.Error())
