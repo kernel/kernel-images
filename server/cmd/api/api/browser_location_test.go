@@ -457,6 +457,46 @@ func fakeLocationChromium(t *testing.T, service *ApiService, acks func() map[str
 	return &sets
 }
 
+func TestSetBrowserLocationWaitsForDelayedPreference(t *testing.T) {
+	stubLocaltime(t)
+	s := newBrowserLocationStateService(t)
+	s.browserLocationReconcile = nil
+	bundle := testLocationBundle(1)
+	var sets, reads atomic.Int32
+	fakeChromium(t, s, func(method string, _ map[string]any) map[string]any {
+		if method == "Browser.setKernelBrowserLocation" {
+			sets.Add(1)
+			return map[string]any{"result": map[string]any{}}
+		}
+		if sets.Load() != 0 {
+			reads.Add(1)
+		}
+		return map[string]any{"result": map[string]any{
+			"generation": 1, "locale": "en-US", "acceptLanguages": "en-US,en", "timezone": "UTC",
+			"renderersConverged": true, "timezoneConverged": true, "networkContextsConverged": true,
+		}}
+	})
+	response := make(chan oapi.SetBrowserLocationResponseObject, 1)
+	go func() { response <- s.applyBrowserLocation(s.lifecycleCtx, bundle) }()
+	// A second read means the first confirmed read already missed the disk write.
+	require.Eventually(t, func() bool { return reads.Load() >= 2 }, time.Second, 5*time.Millisecond)
+	select {
+	case r := <-response:
+		t.Fatalf("PUT returned before the preference was written: %T", r)
+	default:
+	}
+	require.Nil(t, s.browserLocationSnapshot().Applied)
+	record := locationRecord(bundle, 1)
+	require.NoError(t, browserlocation.StageRecord(os.Getenv("TEST_LOCATION_DIR"), &record))
+	select {
+	case r := <-response:
+		require.IsType(t, oapi.SetBrowserLocation200JSONResponse{}, r)
+	case <-time.After(2 * time.Second):
+		t.Fatal("PUT did not confirm the saved preference")
+	}
+	require.EqualValues(t, 1, sets.Load())
+}
+
 // A renderer blocked by a dialog or a long task has the location queued and
 // applies it when it resumes, so it doesn't fail the request.
 func TestSetBrowserLocationAllowsPendingRenderers(t *testing.T) {
