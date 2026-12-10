@@ -736,7 +736,12 @@ describe('desktop IME caret and control boundaries', () => {
     expect(d.remote()).toBe('a')
   })
 
-  test.each([{ hosting: false }, { readOnly: true }, { controlLocked: true }, { connected: false }])(
+  test.each([
+    { hosting: false },
+    { readOnly: true },
+    { controlLocked: true, implicitHosting: true },
+    { connected: false },
+  ])(
     'sends no key release after access is lost: %o',
     (state) => {
       const d = desktop(false)
@@ -749,6 +754,24 @@ describe('desktop IME caret and control boundaries', () => {
       expect(d.events).toEqual([{ event: 'keydown', key: 0xffe3 }])
     },
   )
+
+  test('a host who keeps control under a control lock still releases what is held', () => {
+    const d = desktop(false)
+    Object.assign(d.ctx, { controlLocked: true, implicitHosting: false })
+    d.mouseDown()
+    d.ctx.onWindowMouseUp({ button: 0 })
+    expect(d.events.at(-1)).toEqual({ event: 'mouseup', key: 1 })
+
+    d.mouseDown()
+    d.fire('keydown', { key: 'Control', code: 'ControlLeft', keyCode: 17, location: 1, ctrlKey: true })
+    const held = d.events.length
+    d.ctx.locked = true
+    d.ctx.onInputEnabledChanged(false)
+    expect(d.events.slice(held)).toEqual([
+      { event: 'keyup', key: 0xffe3 },
+      { event: 'mouseup', key: 1 },
+    ])
+  })
 
   test('losing control drops drafts and clears tracked key, overlay, and mouse state', () => {
     const d = desktop(true, 'old')

@@ -255,7 +255,12 @@ describe('video touch input', () => {
     expect(ctx.pressedMouseButtons.size).toBe(0)
   })
 
-  test.each([{ readOnly: true }, { hosting: false }, { controlLocked: true }, { connected: false }])(
+  test.each([
+    { readOnly: true },
+    { hosting: false },
+    { controlLocked: true, implicitHosting: true },
+    { connected: false },
+  ])(
     'clears held buttons without sending a release after access is lost: %o',
     (state) => {
       const methods = videoMethods(async () => '')

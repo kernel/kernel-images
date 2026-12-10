@@ -690,10 +690,11 @@
       return this.hosting && !this.locked
     }
 
-    // The remote takes this client's keys and buttons. A local lock stops new
-    // input, not the release of what is already held.
+    // The remote takes this client's keys and buttons: input is enabled, or
+    // off only for a local lock, which stops new input and not the release of
+    // what is already held.
     get canRelease() {
-      return this.connected && this.hosting && !this.readOnly && !this.controlLocked
+      return this.connected && this.hosting && !this.readOnly && !(this.controlLocked && this.implicitHosting)
     }
 
     // Losing input ends the page's part of a touch instead of each handler
