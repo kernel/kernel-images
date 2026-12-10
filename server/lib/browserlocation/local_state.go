@@ -133,11 +133,11 @@ func StageRecord(dir string, record *Record) error {
 // process died between writing Local State and the live /etc/localtime change.
 func StartupZone(dir, bootDefault string) (string, error) {
 	if dir == "" {
-		return "", fmt.Errorf("empty Chromium user data directory")
+		return bootDefault, fmt.Errorf("empty Chromium user data directory")
 	}
 	_, kernel, _, err := readLocalState(filepath.Join(dir, "Local State"))
 	if err != nil {
-		return "", err
+		return bootDefault, err
 	}
 	raw, exists := kernel[prefKey]
 	if !exists {
@@ -145,7 +145,7 @@ func StartupZone(dir, bootDefault string) (string, error) {
 	}
 	var record Record
 	if json.Unmarshal(raw, &record) != nil || record.Version != 1 || record.Timezone == "" {
-		return "", fmt.Errorf("invalid saved browser location")
+		return bootDefault, fmt.Errorf("invalid saved browser location")
 	}
 	return record.Timezone, nil
 }

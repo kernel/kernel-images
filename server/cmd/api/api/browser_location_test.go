@@ -634,3 +634,16 @@ func TestBrowserLocationWithoutNativePreference(t *testing.T) {
 	require.IsType(t, oapi.SetBrowserLocation501JSONResponse{}, r)
 	require.Nil(t, s.browserLocationSnapshot().Accepted)
 }
+
+func TestLocationDataDirectoryAdmission(t *testing.T) {
+	const custom = "  --user-data-dir=/tmp/other  "
+	_, err := planLocationFlags("", nil, []string{custom}, true, false)
+	require.Error(t, err)
+	_, err = planLocationFlags("", nil, []string{custom}, false, true)
+	require.Error(t, err)
+	flags, err := planLocationFlags("", nil, []string{custom}, false, false)
+	require.NoError(t, err)
+	require.Equal(t, []string{"--user-data-dir=/tmp/other"}, flags)
+	_, err = planLocationFlags("", flags, []string{"--hide-scrollbars"}, false, true)
+	require.NoError(t, err)
+}

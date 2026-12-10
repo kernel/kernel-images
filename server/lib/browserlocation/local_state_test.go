@@ -55,3 +55,12 @@ func TestRestartUsesSavedHostTimezoneBeforeReconciliation(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, saved.Timezone, zone)
 }
+
+func TestUnreadableLivePreferenceDoesNotPreventChromiumRecovery(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "Local State"), []byte("not JSON"), 0600))
+	zone, err := StartupZone(dir, "Europe/London")
+	require.Error(t, err)
+	require.Equal(t, "Europe/London", zone)
+	require.Error(t, StageRecord(dir, nil))
+}

@@ -99,12 +99,14 @@ func main() {
 	// Chromium owns the language selection. Only the host timezone needs
 	// to be established before the new browser can observe it.
 	zone, err := browserlocation.StartupZone(chromiumflags.UserDataDir(final), bootZone)
-	if err == nil && zone != "" {
-		err = browserlocation.SetLocaltime(zone)
-	}
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "initialize browser timezone: %v\n", err)
-		os.Exit(1)
+		fmt.Fprintf(os.Stderr, "cannot read saved location, using boot timezone: %v\n", err)
+	}
+	if zone != "" {
+		if err := browserlocation.SetLocaltime(zone); err != nil {
+			fmt.Fprintf(os.Stderr, "initialize browser timezone: %v\n", err)
+			os.Exit(1)
+		}
 	}
 	// Diagnostics for parity with previous scripts
 	fmt.Printf("BASE_FLAGS: %s\n", baseFlags)

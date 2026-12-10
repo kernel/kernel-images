@@ -594,20 +594,10 @@ func (s *ApiService) rollbackFailedExtensionActivation(ctx context.Context, tran
 func (s *ApiService) mergeAndWriteChromiumFlags(ctx context.Context, newTokens []string) ([]string, error) {
 	log := logger.FromContext(ctx)
 
-	// Read existing runtime flags (if any)
-	existingTokens, err := chromiumflags.ReadOptionalFlagFile(chromiumFlagsPath)
+	mergedTokens, err := s.planRuntimeFlags(newTokens, false)
 	if err != nil {
-		log.Error("failed to read existing flags", "error", err)
-		return nil, fmt.Errorf("failed to read existing flags: %w", err)
+		return nil, err
 	}
-
-	log.Info("merging flags", "existing", existingTokens, "new", newTokens)
-
-	// Merge existing flags with new flags using token-aware API
-	mergedTokens := chromiumflags.MergeFlags(existingTokens, newTokens)
-	// Fold kernel-namespaced disable tokens into the plain Chromium switch so
-	// /chromium/flags only ever holds switches Chromium understands.
-	mergedTokens = chromiumflags.TranslateKernelDisableFeatures(mergedTokens)
 
 	if err := writeChromiumFlags(mergedTokens); err != nil {
 		log.Error("failed to write flags", "error", err)
@@ -616,6 +606,34 @@ func (s *ApiService) mergeAndWriteChromiumFlags(ctx context.Context, newTokens [
 
 	log.Info("flags written", "merged", mergedTokens)
 	return mergedTokens, nil
+}
+
+func (s *ApiService) planRuntimeFlags(tokens []string, importing bool) ([]string, error) {
+	current, err := chromiumflags.ReadOptionalFlagFile(chromiumFlagsPath)
+	if err != nil {
+		return nil, err
+	}
+	return planLocationFlags(os.Getenv("CHROMIUM_FLAGS"), current, tokens, importing, s.browserLocationSnapshot().Accepted != nil)
+}
+
+func planLocationFlags(base string, current, tokens []string, importing, selected bool) ([]string, error) {
+	normalized := make([]string, 0, len(tokens))
+	for _, token := range tokens {
+		if flag := strings.TrimSpace(token); flag != "" {
+			normalized = append(normalized, flag)
+		}
+	}
+	merged := chromiumflags.TranslateKernelDisableFeatures(chromiumflags.MergeFlags(current, normalized))
+	dir := func(rt []string) string {
+		return chromiumflags.UserDataDir(chromiumflags.MergeFlagsWithRuntimeTokens(base, rt))
+	}
+	if importing && dir(merged) != userDataProfileDir {
+		return nil, cfgBadRequest("profile_archive requires the managed user data directory")
+	}
+	if selected && dir(current) != dir(merged) {
+		return nil, cfgBadRequest("cannot switch user data directories with an accepted location")
+	}
+	return merged, nil
 }
 
 // writeChromiumFlags ensures the /chromium directory exists and writes tokens
@@ -931,6 +949,10 @@ func (s *ApiService) PatchChromiumFlags(ctx context.Context, request oapi.PatchC
 
 	// Merge and write flags
 	if _, err := s.mergeAndWriteChromiumFlags(ctx, request.Body.Flags); err != nil {
+		var invalid cfgBadRequestError
+		if errors.As(err, &invalid) {
+			return oapi.PatchChromiumFlags400JSONResponse{BadRequestErrorJSONResponse: oapi.BadRequestErrorJSONResponse{Message: err.Error()}}, nil
+		}
 		return oapi.PatchChromiumFlags500JSONResponse{
 			InternalErrorJSONResponse: oapi.InternalErrorJSONResponse{Message: err.Error()},
 		}, nil

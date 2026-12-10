@@ -18,7 +18,7 @@ import (
 
 	"github.com/kernel/kernel-images/server/lib/browserlocation"
 	"github.com/kernel/kernel-images/server/lib/cdpclient"
-	"github.com/kernel/kernel-images/server/lib/chromiumflags"
+
 	"github.com/kernel/kernel-images/server/lib/extensionfetch"
 	"github.com/kernel/kernel-images/server/lib/logger"
 	"github.com/kernel/kernel-images/server/lib/nekoclient"
@@ -279,15 +279,12 @@ func (s *ApiService) chromiumConfigureRestart(ctx context.Context, st *chromiumC
 	}
 	var location *browserlocation.Record
 	if st.hasProfile {
-		runtimeFlags, err := chromiumflags.ReadOptionalFlagFile(chromiumFlagsPath)
-		if err != nil {
-			return cfg500ConfigureStep(chromiumConfigureStepFlags, err.Error())
-		}
+		var newFlags []string
 		if flagsPlan != nil {
-			runtimeFlags = chromiumflags.MergeFlags(runtimeFlags, flagsPlan.flags)
+			newFlags = flagsPlan.flags
 		}
-		if chromiumflags.UserDataDir(chromiumflags.MergeFlagsWithRuntimeTokens(os.Getenv("CHROMIUM_FLAGS"), runtimeFlags)) != userDataProfileDir {
-			return cfg400("profile_archive requires the managed user data directory")
+		if _, err := s.planRuntimeFlags(newFlags, true); err != nil {
+			return cfgResponseFromStepError(chromiumConfigureStepFlags, err)
 		}
 		location, err = s.locationForImport(ctx)
 		if err != nil {
