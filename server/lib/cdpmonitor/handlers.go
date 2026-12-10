@@ -193,26 +193,174 @@ func (m *Monitor) dispatchEvent(msg cdpMessage) {
 			m.handleTimelineEvent(p, msg.SessionID)
 		}
 	case "Inspector.targetCrashed":
-		// No params; the crashed page is identified by the session it fires on.
+		// No params; the crashed target is identified by the session it fires on.
 		m.handleTargetCrashed(msg.SessionID)
+	case "Target.targetCrashed":
+		var p cdpTargetTargetCrashedParams
+		if m.decodeParams(msg.Method, msg.Params, &p) {
+			m.handleTargetDomainCrashed(p)
+		}
 	}
 }
 
-// handleTargetCrashed publishes a page_crashed event for a renderer crash on
-// sessionID. The URL comes from the tracked target info; target id and type are
-// stamped into source metadata by publishEvent.
+const (
+	// crashReasonWait bounds how long an Inspector.targetCrashed event waits for
+	// its companion Target.targetCrashed event on the root session, which carries
+	// Chrome's termination status and error code. In Chromium both notifications
+	// are emitted consecutively from RenderFrameDevToolsAgentHost::RenderProcessExited,
+	// typically within 1 ms; workers only emit Inspector.targetCrashed and fall
+	// back to publishing without a reason when this timer elapses.
+	crashReasonWait = 100 * time.Millisecond
+
+	// recentCrashDedupWindow bounds one-shot deduplication when Target.targetCrashed
+	// arrives before Inspector.targetCrashed for the same target.
+	recentCrashDedupWindow = time.Second
+)
+
+type pendingCrash struct {
+	observedAt time.Time
+	sessionID  string
+	info       targetInfo
+	ctx        context.Context
+	timer      *time.Timer
+}
+
+// handleTargetCrashed handles CDP Inspector.targetCrashed for sessionID.
+// When the session maps to a known target ID, publication is deferred briefly so a
+// companion Target.targetCrashed event can supply status and error_code without
+// emitting duplicates.
 func (m *Monitor) handleTargetCrashed(sessionID string) {
+	ctx := m.telemetryCtx
+	observedAt := time.Now()
 	m.sessionsMu.RLock()
 	info, tracked := m.sessions[sessionID]
 	m.sessionsMu.RUnlock()
 
 	// A crash on a session we never attached to shouldn't happen, but if it
 	// does, still emit the event (the crash is real) rather than dropping it.
-	// The tracked target info is empty in that case; fall back to "other" so
-	// target_type stays a valid BrowserTargetType rather than an empty string.
 	if !tracked {
 		m.log.Warn("cdpmonitor: target crashed on untracked session", "session", sessionID)
 	}
+	if info.targetID == "" {
+		m.publishPageCrashed(observedAt, sessionID, info, "Inspector.targetCrashed", nil, nil)
+		return
+	}
+
+	var prev *pendingCrash
+	m.crashMu.Lock()
+	if recent, ok := m.recentTargetCrashes[info.targetID]; ok {
+		delete(m.recentTargetCrashes, info.targetID)
+		if observedAt.Sub(recent) <= recentCrashDedupWindow {
+			m.crashMu.Unlock()
+			return
+		}
+	}
+	if existing := m.pendingCrashes[info.targetID]; existing != nil {
+		existing.timer.Stop()
+		prev = existing
+	}
+	pc := &pendingCrash{
+		observedAt: observedAt,
+		sessionID:  sessionID,
+		info:       info,
+		ctx:        ctx,
+	}
+	pc.timer = time.AfterFunc(crashReasonWait, func() {
+		m.flushPendingCrash(info.targetID, pc)
+	})
+	m.pendingCrashes[info.targetID] = pc
+	m.crashMu.Unlock()
+
+	if prev != nil {
+		m.publishPageCrashed(prev.observedAt, prev.sessionID, prev.info, "Inspector.targetCrashed", nil, nil)
+	}
+}
+
+// handleTargetDomainCrashed handles CDP Target.targetCrashed on the root session,
+// supplying Chrome's termination status and error code. If Inspector.targetCrashed
+// already arrived for this target, it cancels the pending fallback timer and
+// publishes one enriched page_crashed event.
+func (m *Monitor) handleTargetDomainCrashed(p cdpTargetTargetCrashedParams) {
+	observedAt := time.Now()
+	var pc *pendingCrash
+	if p.TargetID != "" {
+		m.crashMu.Lock()
+		if existing := m.pendingCrashes[p.TargetID]; existing != nil {
+			delete(m.pendingCrashes, p.TargetID)
+			existing.timer.Stop()
+			pc = existing
+		} else {
+			for id, ts := range m.recentTargetCrashes {
+				if observedAt.Sub(ts) > recentCrashDedupWindow {
+					delete(m.recentTargetCrashes, id)
+				}
+			}
+			m.recentTargetCrashes[p.TargetID] = observedAt
+		}
+		m.crashMu.Unlock()
+	}
+
+	var (
+		sessionID       string
+		info            targetInfo
+		eventObservedAt time.Time
+	)
+	if pc != nil {
+		sessionID = pc.sessionID
+		info = pc.info
+		eventObservedAt = pc.observedAt
+	} else {
+		eventObservedAt = observedAt
+		m.sessionsMu.RLock()
+		for id, candidate := range m.sessions {
+			if candidate.targetID == p.TargetID {
+				sessionID = id
+				info = candidate
+				break
+			}
+		}
+		if info.targetID == "" {
+			if target, ok := m.targets[p.TargetID]; ok {
+				info = target
+			} else {
+				info = targetInfo{targetID: p.TargetID}
+			}
+		}
+		m.sessionsMu.RUnlock()
+	}
+
+	m.publishPageCrashed(eventObservedAt, sessionID, info, "Target.targetCrashed", optPtr(p.Status), ptrOf(p.ErrorCode))
+}
+
+func (m *Monitor) flushPendingCrash(targetID string, pc *pendingCrash) {
+	m.computedPublishMu.Lock()
+	defer m.computedPublishMu.Unlock()
+	m.crashMu.Lock()
+	if m.pendingCrashes[targetID] != pc {
+		m.crashMu.Unlock()
+		return
+	}
+	delete(m.pendingCrashes, targetID)
+	m.crashMu.Unlock()
+	if pc.ctx.Err() != nil {
+		return
+	}
+	m.publishPageCrashed(pc.observedAt, pc.sessionID, pc.info, "Inspector.targetCrashed", nil, nil)
+}
+
+func (m *Monitor) clearPendingCrashes() {
+	m.crashMu.Lock()
+	for id, pc := range m.pendingCrashes {
+		pc.timer.Stop()
+		delete(m.pendingCrashes, id)
+	}
+	clear(m.recentTargetCrashes)
+	m.crashMu.Unlock()
+}
+
+func (m *Monitor) publishPageCrashed(observedAt time.Time, sessionID string, info targetInfo, sourceEvent string, status *string, errorCode *int) {
+	// Fall back to "other" so target_type stays a valid BrowserTargetType rather
+	// than an empty string when the target was never tracked.
 	targetType := oapi.BrowserTargetType(info.targetType)
 	if targetType == "" {
 		targetType = oapi.BrowserTargetTypeOther
@@ -221,8 +369,16 @@ func (m *Monitor) handleTargetCrashed(sessionID string) {
 		TargetId:   info.targetID,
 		TargetType: targetType,
 		Url:        info.url,
+		Status:     status,
+		ErrorCode:  errorCode,
 	})
-	m.publishEvent(EventPageCrashed, events.Page, oapi.BrowserEventSource{Kind: oapi.Cdp}, "Inspector.targetCrashed", data, sessionID)
+	source := oapi.BrowserEventSource{Kind: oapi.Cdp}
+	if info.targetID != "" {
+		meta := targetMetadata(info)
+		meta[MetadataKeyTargetType] = string(targetType)
+		source.Metadata = &meta
+	}
+	m.publishEventAt(observedAt, EventPageCrashed, events.Page, source, sourceEvent, data, sessionID)
 }
 
 func (m *Monitor) handleConsole(p cdpRuntimeConsoleAPICalledParams, sessionID string) {
@@ -806,6 +962,9 @@ func (m *Monitor) handleFrameNavigated(p cdpPageFrameNavigatedParams, sessionID 
 	if tracked && (p.Frame.ParentID == "" || p.Frame.ID == info.targetID) {
 		info.url = p.Frame.URL
 		m.sessions[sessionID] = info
+		if info.targetID != "" {
+			m.targets[info.targetID] = info
+		}
 	}
 	m.sessionsMu.Unlock()
 
@@ -914,7 +1073,7 @@ func (m *Monitor) handleAttachedToTarget(ctx context.Context, p cdpTargetAttache
 		m.sessionsMu.Unlock()
 		return
 	}
-	m.sessions[p.SessionID] = targetInfo{
+	info := targetInfo{
 		title:         p.TargetInfo.Title,
 		openerID:      p.TargetInfo.OpenerID,
 		targetID:      p.TargetInfo.TargetID,
@@ -922,7 +1081,10 @@ func (m *Monitor) handleAttachedToTarget(ctx context.Context, p cdpTargetAttache
 		targetType:    p.TargetInfo.Type,
 		parentFrameID: p.TargetInfo.ParentFrameID,
 	}
-	info := m.sessions[p.SessionID]
+	m.sessions[p.SessionID] = info
+	if info.targetID != "" {
+		m.targets[info.targetID] = info
+	}
 	m.sessionsMu.Unlock()
 	if !m.telemetryChanging.Load() && m.telemetryMu.TryRLock() {
 		m.preparePageCapture(p.SessionID, info)

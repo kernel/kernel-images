@@ -305,3 +305,10 @@ type cdpTargetDetachedFromTargetParams struct {
 	SessionID string `json:"sessionId"`
 	TargetID  string `json:"targetId,omitempty"`
 }
+
+// cdpTargetTargetCrashedParams mirrors Target.targetCrashed params.
+type cdpTargetTargetCrashedParams struct {
+	TargetID  string `json:"targetId"`
+	Status    string `json:"status"`
+	ErrorCode int    `json:"errorCode"`
+}

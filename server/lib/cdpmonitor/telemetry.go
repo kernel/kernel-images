@@ -90,6 +90,7 @@ func (m *Monitor) applyTelemetry(state uint64) error {
 	for _, cs := range states {
 		cs.stop()
 	}
+	m.clearPendingCrashes()
 	m.computedPublishMu.Lock()
 	m.computedPublishMu.Unlock()
 	m.pendReqMu.Lock()

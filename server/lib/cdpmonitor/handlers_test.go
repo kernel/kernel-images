@@ -617,6 +617,111 @@ func TestTargetCrashed(t *testing.T) {
 	assert.Equal(t, "target-crash", data["target_id"])
 	assert.Equal(t, "page", data["target_type"])
 	assert.Equal(t, "https://crash.example.com", data["url"])
+	assert.NotContains(t, data, "status")
+	assert.NotContains(t, data, "error_code")
+}
+
+func TestTargetCrashedWithReason(t *testing.T) {
+	srv := newTestServer(t)
+	defer srv.close()
+
+	_, ec, cleanup := startMonitor(t, srv, nil)
+	defer cleanup()
+
+	srv.sendToMonitor(t, map[string]any{
+		"method": "Target.attachedToTarget",
+		"params": map[string]any{
+			"sessionId": "sess-crash",
+			"targetInfo": map[string]any{
+				"targetId": "target-crash", "type": "page",
+				"url": "https://crash.example.com", "attached": true,
+			},
+			"waitingForDebugger": false,
+		},
+	})
+	ec.waitFor(t, "page_tab_opened", 2*time.Second)
+
+	// Chrome order: Inspector.targetCrashed followed by Target.targetCrashed.
+	cp := ec.checkpoint()
+	srv.sendToMonitor(t, map[string]any{
+		"method":    "Inspector.targetCrashed",
+		"sessionId": "sess-crash",
+		"params":    map[string]any{},
+	})
+	srv.sendToMonitor(t, map[string]any{
+		"method": "Target.targetCrashed",
+		"params": map[string]any{
+			"targetId":  "target-crash",
+			"status":    "crashed",
+			"errorCode": 11,
+		},
+	})
+	ev := ec.waitForNew(t, EventPageCrashed, cp, 2*time.Second)
+	assert.Equal(t, events.Page, ev.Category)
+	assert.Equal(t, "Target.targetCrashed", *ev.Source.Event)
+	require.NotNil(t, ev.Source.Metadata)
+	assert.Equal(t, "sess-crash", (*ev.Source.Metadata)[MetadataKeyCDPSessionID])
+	assert.Equal(t, "target-crash", (*ev.Source.Metadata)[MetadataKeyTargetID])
+	assert.Equal(t, "page", (*ev.Source.Metadata)[MetadataKeyTargetType])
+	var data map[string]any
+	require.NoError(t, json.Unmarshal(ev.Data, &data))
+	assert.Equal(t, "target-crash", data["target_id"])
+	assert.Equal(t, "page", data["target_type"])
+	assert.Equal(t, "https://crash.example.com", data["url"])
+	assert.Equal(t, "crashed", data["status"])
+	assert.Equal(t, float64(11), data["error_code"])
+
+	// Reverse order with errorCode 0 (must serialize 0, not omit, and not duplicate).
+	cp = ec.checkpoint()
+	srv.sendToMonitor(t, map[string]any{
+		"method": "Target.targetCrashed",
+		"params": map[string]any{
+			"targetId":  "target-crash",
+			"status":    "killed",
+			"errorCode": 0,
+		},
+	})
+	srv.sendToMonitor(t, map[string]any{
+		"method":    "Inspector.targetCrashed",
+		"sessionId": "sess-crash",
+		"params":    map[string]any{},
+	})
+	ev = ec.waitForNew(t, EventPageCrashed, cp, 2*time.Second)
+	data = nil
+	require.NoError(t, json.Unmarshal(ev.Data, &data))
+	assert.Equal(t, "killed", data["status"])
+	assert.Equal(t, float64(0), data["error_code"])
+
+	// Confirm neither paired crash emitted a duplicate after the fallback window.
+	ec.assertNone(t, EventPageCrashed, ec.checkpoint(), crashReasonWait+50*time.Millisecond)
+
+	// Unattached discovered target crashing via Target.targetCrashed alone.
+	cp = ec.checkpoint()
+	srv.sendToMonitor(t, map[string]any{
+		"method": "Target.targetCreated",
+		"params": map[string]any{
+			"targetInfo": map[string]any{
+				"targetId": "target-unattached", "type": "page",
+				"url": "https://unattached.example.com", "attached": false,
+			},
+		},
+	})
+	srv.sendToMonitor(t, map[string]any{
+		"method": "Target.targetCrashed",
+		"params": map[string]any{
+			"targetId":  "target-unattached",
+			"status":    "oom",
+			"errorCode": 9,
+		},
+	})
+	ev = ec.waitForNew(t, EventPageCrashed, cp, 2*time.Second)
+	data = nil
+	require.NoError(t, json.Unmarshal(ev.Data, &data))
+	assert.Equal(t, "target-unattached", data["target_id"])
+	assert.Equal(t, "page", data["target_type"])
+	assert.Equal(t, "https://unattached.example.com", data["url"])
+	assert.Equal(t, "oom", data["status"])
+	assert.Equal(t, float64(9), data["error_code"])
 }
 
 // A crash on a session the monitor never attached to still emits page_crashed,

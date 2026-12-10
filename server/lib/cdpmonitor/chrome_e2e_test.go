@@ -584,3 +584,73 @@ func TestProxyErrorE2E(t *testing.T) {
 		})
 	}
 }
+
+func TestPageCrashedReasonE2E(t *testing.T) {
+	if os.Getenv("KERNEL_CDPMONITOR_CHROME_E2E") == "" {
+		t.Skip("set KERNEL_CDPMONITOR_CHROME_E2E=1 to run the real-Chromium page crash test")
+	}
+	chrome := findChromium(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	stub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprintln(w, "<html><body>crash target</body></html>")
+	}))
+	defer stub.Close()
+
+	browserWS := launchChromium(t, ctx, chrome)
+	cdp := dialCDP(t, ctx, browserWS)
+	defer cdp.close()
+
+	ec := newEventCollector()
+	m := New(&staticUpstream{url: browserWS}, ec.publishFn(), 99, discardLogger, nil)
+	require.NoError(t, m.Start(ctx))
+	defer m.Stop()
+
+	cases := []struct {
+		name       string
+		crashURL   string
+		wantStatus string
+		wantCode   int
+	}{
+		{"sigsegv", "chrome://crash", "crashed", int(syscall.SIGSEGV)},
+		{"sigterm", "chrome://kill", "killed", int(syscall.SIGTERM)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cp := ec.checkpoint()
+			targetID := cdp.call(t, ctx, "", "Target.createTarget", map[string]any{"url": stub.URL}).targetID(t)
+			ec.waitForNew(t, EventTabOpened, cp, 5*time.Second)
+
+			sessionID := cdp.call(t, ctx, "", "Target.attachToTarget", map[string]any{"targetId": targetID, "flatten": true}).sessionID(t)
+			require.Eventually(t, func() bool {
+				return cdp.evalBool(ctx, sessionID, fmt.Sprintf(`location.href === %q && document.readyState === 'complete'`, stub.URL+"/"))
+			}, 10*time.Second, 50*time.Millisecond)
+
+			crashCP := ec.checkpoint()
+			_, _ = cdp.roundtrip(ctx, sessionID, "Page.navigate", map[string]any{"url": tc.crashURL})
+
+			ev := ec.waitForNew(t, EventPageCrashed, crashCP, 10*time.Second)
+			require.Equal(t, events.Page, ev.Category)
+			require.Equal(t, "Target.targetCrashed", *ev.Source.Event)
+			require.NotNil(t, ev.Source.Metadata)
+			require.Equal(t, targetID, (*ev.Source.Metadata)[MetadataKeyTargetID])
+			require.Equal(t, "page", (*ev.Source.Metadata)[MetadataKeyTargetType])
+			require.NotEmpty(t, (*ev.Source.Metadata)[MetadataKeyCDPSessionID])
+
+			var data map[string]any
+			require.NoError(t, json.Unmarshal(ev.Data, &data))
+			require.Equal(t, targetID, data["target_id"])
+			require.Equal(t, "page", data["target_type"])
+			require.Equal(t, stub.URL+"/", data["url"])
+			require.Equal(t, tc.wantStatus, data["status"])
+			require.Equal(t, float64(tc.wantCode), data["error_code"])
+
+			// Confirm the Inspector.targetCrashed fallback does not emit a duplicate.
+			afterCrash := ec.checkpoint()
+			ec.assertNone(t, EventPageCrashed, afterCrash, crashReasonWait+50*time.Millisecond)
+		})
+	}
+}
