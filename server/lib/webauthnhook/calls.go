@@ -281,6 +281,10 @@ func (c *connection) releaseObject(s *session, objectID string) {
 	_, _ = s.cdp.Send(ctx, "Runtime.releaseObject", map[string]any{"objectId": objectID})
 }
 
+// lookupPrivateControl reads #_kp from windowObjectID's privateProperties.
+// Runtime.getProperties(ownProperties) on window returns all own descriptors
+// (~289KB / ~38ms once per document, since accessorPropertiesOnly omits
+// privateProperties), so callers cache the returned RemoteObject per context.
 func (c *connection) lookupPrivateControl(ctx context.Context, s *session, windowObjectID string) string {
 	raw, err := s.cdp.Send(ctx, "Runtime.getProperties", map[string]any{
 		"objectId":      windowObjectID,
@@ -309,36 +313,8 @@ func (c *connection) lookupPrivateControl(ctx context.Context, s *session, windo
 	return ""
 }
 
-// syncContext hooks or rebinds a document that was already open when this
-// session attached. If addScriptToEvaluateOnNewDocument already ran hook.js on
-// ec, s.bindingName is already gone from globalThis and this is a no-op.
-func (c *connection) syncContext(ctx context.Context, s *session, ec *executionContext) {
-	release, ok := c.acquireResolve(ctx, ec)
-	if !ok {
-		return
-	}
-	defer release()
-
-	raw, err := s.cdp.Send(ctx, "Runtime.evaluate", map[string]any{
-		"expression":      fmt.Sprintf("typeof globalThis[%q] === 'function' ? globalThis : null", s.bindingName),
-		"uniqueContextId": ec.uniqueID,
-		"silent":          true,
-	})
-	if err != nil {
-		return
-	}
-	var evalResp struct {
-		Result struct {
-			ObjectID string `json:"objectId"`
-		} `json:"result"`
-	}
-	if json.Unmarshal(raw, &evalResp) != nil || evalResp.Result.ObjectID == "" {
-		return
-	}
-	windowObjectID := evalResp.Result.ObjectID
-	defer c.releaseObject(s, windowObjectID)
-
-	if controlID := c.lookupPrivateControl(ctx, s, windowObjectID); controlID != "" {
+func (c *connection) rebindOrInstall(ctx context.Context, s *session, ec *executionContext, controlID string) {
+	if controlID != "" {
 		if _, err := s.cdp.Send(ctx, "Runtime.callFunctionOn", map[string]any{
 			"objectId":            controlID,
 			"functionDeclaration": "function(binding) { this('rebind', binding); }",
@@ -354,7 +330,7 @@ func (c *connection) syncContext(ctx context.Context, s *session, ec *executionC
 		return
 	}
 
-	raw, err = s.cdp.Send(ctx, "Runtime.evaluate", map[string]any{
+	raw, err := s.cdp.Send(ctx, "Runtime.evaluate", map[string]any{
 		"expression":      s.hookSource,
 		"uniqueContextId": ec.uniqueID,
 		"silent":          true,
@@ -374,6 +350,56 @@ func (c *connection) syncContext(ctx context.Context, s *session, ec *executionC
 		ec.controlObjectID = installResp.Result.ObjectID
 		c.mu.Unlock()
 	}
+}
+
+// attachExistingContext runs immediately after Runtime.addBinding on a context
+// whose #_kp handle was already pre-resolved before addBinding. Because only
+// one CDP command runs per context after addBinding, the binding's window
+// exposure stays around a single round trip.
+func (c *connection) attachExistingContext(ctx context.Context, s *session, ec *executionContext) {
+	release, ok := c.acquireResolve(ctx, ec)
+	if !ok {
+		return
+	}
+	defer release()
+
+	c.mu.Lock()
+	controlID := ec.controlObjectID
+	c.mu.Unlock()
+	c.rebindOrInstall(ctx, s, ec, controlID)
+}
+
+// syncContext hooks or rebinds a document that was already open when this
+// session attached. If addScriptToEvaluateOnNewDocument already ran hook.js on
+// ec, s.bindingName is already gone from the global object and this is a no-op.
+func (c *connection) syncContext(ctx context.Context, s *session, ec *executionContext) {
+	release, ok := c.acquireResolve(ctx, ec)
+	if !ok {
+		return
+	}
+	defer release()
+
+	// Evaluate `this` rather than `globalThis` because page JS can overwrite globalThis.
+	raw, err := s.cdp.Send(ctx, "Runtime.evaluate", map[string]any{
+		"expression":      fmt.Sprintf("typeof this[%q] === 'function' ? this : null", s.bindingName),
+		"uniqueContextId": ec.uniqueID,
+		"silent":          true,
+	})
+	if err != nil {
+		return
+	}
+	var evalResp struct {
+		Result struct {
+			ObjectID string `json:"objectId"`
+		} `json:"result"`
+	}
+	if json.Unmarshal(raw, &evalResp) != nil || evalResp.Result.ObjectID == "" {
+		return
+	}
+	windowObjectID := evalResp.Result.ObjectID
+	defer c.releaseObject(s, windowObjectID)
+
+	c.rebindOrInstall(ctx, s, ec, c.lookupPrivateControl(ctx, s, windowObjectID))
 }
 
 func (c *connection) ensureControlHandle(ctx context.Context, s *session, ec *executionContext) string {
@@ -399,8 +425,9 @@ func (c *connection) ensureControlHandle(ctx context.Context, s *session, ec *ex
 	}
 	c.mu.Unlock()
 
+	// Evaluate `this` rather than `globalThis` because page JS can overwrite globalThis.
 	raw, err := s.cdp.Send(ctx, "Runtime.evaluate", map[string]any{
-		"expression":      "globalThis",
+		"expression":      "this",
 		"uniqueContextId": ec.uniqueID,
 		"silent":          true,
 	})

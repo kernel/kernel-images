@@ -33,13 +33,17 @@ type command struct {
 
 // fakeSession records commands and answers the few whose results the hook reads.
 type fakeSession struct {
-	mu        sync.Mutex
-	commands  []command
-	replies   []map[string]any
-	suspended []string        // contexts told to suspend
-	forbidden map[string]bool // permissions-policy features reported as not allowed
-	failures  map[string]int  // method -> number of calls still to fail
-	policy    chan struct{}   // when set, holds permissions-policy lookups until closed
+	mu          sync.Mutex
+	commands    []command
+	replies     []map[string]any
+	rebinds     []string        // binding names passed to control('rebind', ...)
+	suspended   []string        // contexts told to suspend
+	forbidden   map[string]bool // permissions-policy features reported as not allowed
+	failures    map[string]int  // method -> number of calls still to fail
+	noPrivate   bool            // when true, Runtime.getProperties returns no #_kp private property
+	noBinding   bool            // when true, syncContext's typeof check returns null
+	policy      chan struct{}   // when set, holds permissions-policy lookups until closed
+	onEnable    func()          // optional hook fired during Runtime.enable
 }
 
 func (f *fakeSession) Send(_ context.Context, method string, params any) (json.RawMessage, error) {
@@ -62,6 +66,13 @@ func (f *fakeSession) Send(_ context.Context, method string, params any) (json.R
 		return nil, errors.New("injected failure")
 	}
 	switch method {
+	case "Runtime.enable":
+		if f.onEnable != nil {
+			cb := f.onEnable
+			f.mu.Unlock()
+			cb()
+			f.mu.Lock()
+		}
 	case "Page.addScriptToEvaluateOnNewDocument":
 		return json.RawMessage(`{"identifier":"script-1"}`), nil
 	case "Page.getPermissionsPolicyState":
@@ -71,11 +82,23 @@ func (f *fakeSession) Send(_ context.Context, method string, params any) (json.R
 		}
 		return json.Marshal(map[string]any{"states": states})
 	case "Runtime.evaluate":
+		expr := decoded["expression"].(string)
 		contextID := decoded["uniqueContextId"].(string)
+		if f.noBinding && strings.HasPrefix(expr, "typeof this[") {
+			return json.RawMessage(`{"result":{"type":"object","subtype":"null","value":null}}`), nil
+		}
+		if strings.Contains(expr, "(function (BINDING)") {
+			return json.Marshal(map[string]any{
+				"result": map[string]any{"type": "function", "objectId": "ctrl-" + contextID},
+			})
+		}
 		return json.Marshal(map[string]any{
 			"result": map[string]any{"type": "object", "objectId": "win-" + contextID},
 		})
 	case "Runtime.getProperties":
+		if f.noPrivate {
+			return json.RawMessage(`{"privateProperties":[]}`), nil
+		}
 		contextID := strings.TrimPrefix(decoded["objectId"].(string), "win-")
 		return json.Marshal(map[string]any{
 			"privateProperties": []map[string]any{
@@ -88,6 +111,10 @@ func (f *fakeSession) Send(_ context.Context, method string, params any) (json.R
 	case "Runtime.callFunctionOn":
 		contextID := strings.TrimPrefix(decoded["objectId"].(string), "ctrl-")
 		args := decoded["arguments"].([]any)
+		if binding, ok := args[0].(map[string]any)["value"].(string); ok {
+			f.rebinds = append(f.rebinds, binding)
+			break
+		}
 		reply, ok := args[0].(map[string]any)["value"].(map[string]any)
 		if !ok {
 			break
@@ -340,10 +367,65 @@ func TestSetInstallsAndSuspends(t *testing.T) {
 	h.context("page", 2, "https://example.com", "child")
 	require.NoError(t, h.hook.Set(context.Background(), false))
 	require.ElementsMatch(t, []string{"page-https://example.com", "page-https://example.com"}, page.suspended)
-	for _, method := range page.methods()[4:] {
-		require.NotEqual(t, "Runtime.removeBinding", method, "the closed connection removes the binding and script")
-		require.NotEqual(t, "Page.removeScriptToEvaluateOnNewDocument", method, "the closed connection removes the binding and script")
-	}
+	// Suspending resolves #_kp and invokes it via callFunctionOn for each
+	// context, without sending removeBinding/removeScript (closing the
+	// connection tears those down).
+	require.ElementsMatch(t, []string{
+		"Runtime.evaluate", "Runtime.getProperties", "Runtime.releaseObject", "Runtime.callFunctionOn",
+		"Runtime.evaluate", "Runtime.getProperties", "Runtime.releaseObject", "Runtime.callFunctionOn",
+	}, page.methods()[4:])
+}
+
+func TestInstallPreResolvesBeforeAddBindingAndSyncContext(t *testing.T) {
+	t.Run("rebinds already-hooked existing context with getProperties before addBinding", func(t *testing.T) {
+		h := newHarness(t)
+		require.NoError(t, h.hook.Set(context.Background(), true))
+		fake := &fakeSession{}
+		fake.onEnable = func() { h.context("page", 1, "https://example.com", "page") }
+		h.attachFake("page", "page", "", fake)
+
+		methods := fake.methods()
+		addBindingIdx := -1
+		getPropsIdx := -1
+		rebindIdx := -1
+		for i, m := range methods {
+			switch m {
+			case "Runtime.getProperties":
+				getPropsIdx = i
+			case "Runtime.addBinding":
+				addBindingIdx = i
+			case "Runtime.callFunctionOn":
+				rebindIdx = i
+			}
+		}
+		require.Greater(t, getPropsIdx, 0)
+		require.Greater(t, addBindingIdx, getPropsIdx, "Runtime.getProperties must complete before Runtime.addBinding")
+		require.Greater(t, rebindIdx, addBindingIdx, "rebind callFunctionOn must run right after Runtime.addBinding")
+		require.Equal(t, []string{h.conn.sessions["page"].bindingName}, fake.rebinds)
+	})
+
+	t.Run("syncContext installs hookSource when unhooked and is a no-op when binding is already gone", func(t *testing.T) {
+		h := newHarness(t)
+		require.NoError(t, h.hook.Set(context.Background(), true))
+		fake := &fakeSession{noPrivate: true}
+		h.attachFake("page", "page", "", fake)
+		h.context("page", 1, "https://example.com", "page")
+
+		sess := h.conn.sessions["page"]
+		ec := sess.contexts[1]
+		h.conn.syncContext(context.Background(), sess, ec)
+		require.Equal(t, "ctrl-page-https://example.com", ec.controlObjectID)
+
+		// When addScriptToEvaluateOnNewDocument already ran and deleted the
+		// binding, syncContext exits after one Runtime.evaluate without calling
+		// Runtime.getProperties.
+		fake2 := &fakeSession{noBinding: true}
+		h.attachFake("page2", "page", "", fake2)
+		h.context("page2", 1, "https://example.com", "page2")
+		before := len(fake2.methods())
+		h.conn.syncContext(context.Background(), h.conn.sessions["page2"], h.conn.sessions["page2"].contexts[1])
+		require.Equal(t, []string{"Runtime.evaluate"}, fake2.methods()[before:])
+	})
 }
 
 func TestSetStartsAndStopsConnectionLoop(t *testing.T) {

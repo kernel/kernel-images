@@ -317,11 +317,78 @@ func TestChromiumPageHook(t *testing.T) {
 		require.JSONEq(t, `1`, string(tab.eval(t, `window.__wrappedCreateCalls`)))
 	})
 
+	t.Run("answers replies when the page overwrites globalThis", func(t *testing.T) {
+		tab := env.open(t, login+"/page")
+		tab.eval(t, `globalThis = {}`)
+		started := time.Now()
+		res := tab.settle(t, pageGet(registered.ID))
+		require.Empty(t, res.Error)
+		requireHookCredential(t, res.Credential, "assertion")
+		require.Less(t, time.Since(started), 5*time.Second)
+	})
+
+	t.Run("keeps binding exposure minimal while polling window across reconnects", func(t *testing.T) {
+		tab := env.open(t, login+"/page")
+		tab.eval(t, `(() => {
+			const re = /^_[a-z0-9]{20,}$/;
+			const ch = new MessageChannel();
+			window.__pollStats = { running: true, hits: 0, maxSpanMs: 0, firstHitAt: 0, lastHitAt: 0 };
+			ch.port1.onmessage = () => {
+				if (!window.__pollStats.running) return;
+				const found = Object.getOwnPropertyNames(window).some(k => re.test(k));
+				const now = performance.now();
+				if (found) {
+					window.__pollStats.hits++;
+					if (!window.__pollStats.firstHitAt) window.__pollStats.firstHitAt = now;
+					window.__pollStats.lastHitAt = now;
+					const span = now - window.__pollStats.firstHitAt;
+					if (span > window.__pollStats.maxSpanMs) window.__pollStats.maxSpanMs = span;
+				} else {
+					window.__pollStats.firstHitAt = 0;
+				}
+				ch.port2.postMessage(null);
+			};
+			ch.port2.postMessage(null);
+		})()`)
+
+		for range 3 {
+			before := env.hook.currentConnection()
+			env.upstream.set(env.browser, true)
+			require.Eventually(t, func() bool {
+				conn := env.hook.currentConnection()
+				return conn != nil && conn != before
+			}, 15*time.Second, 20*time.Millisecond)
+			require.NoError(t, env.hook.waitInstalled(ctx))
+		}
+
+		var stats struct {
+			Hits      int     `json:"hits"`
+			MaxSpanMs float64 `json:"maxSpanMs"`
+			Remaining bool    `json:"remaining"`
+		}
+		require.NoError(t, json.Unmarshal(tab.eval(t, `(() => {
+			window.__pollStats.running = false;
+			return {
+				hits: window.__pollStats.hits,
+				maxSpanMs: window.__pollStats.maxSpanMs,
+				remaining: Object.getOwnPropertyNames(window).some(k => /^_[a-z0-9]{20,}$/.test(k)),
+			};
+		})()`), &stats))
+		t.Logf("reconnect poll stats across 3 reconnects: hits=%d maxSpanMs=%.2f", stats.Hits, stats.MaxSpanMs)
+		require.False(t, stats.Remaining, "binding must be removed from window after reconnect")
+		require.Less(t, stats.MaxSpanMs, 15.0, "binding exposure per reconnect must stay brief")
+
+		res := tab.settle(t, pageGet(registered.ID))
+		require.Empty(t, res.Error)
+		requireHookCredential(t, res.Credential, "assertion")
+	})
+
 	t.Run("telemetry capture on and off leaves the hook answering", func(t *testing.T) {
 		tab := env.open(t, login+"/page")
 		interaction := func(want bool) {
 			require.Eventually(t, func() bool {
-				return tab.isolatedWorldHas(ctx, "kernel-telemetry", `typeof window.__kernelEventCleanup === 'function'`) == want
+				got, err := tab.isolatedWorldHas(ctx, "kernel-telemetry", `typeof window.__kernelEventCleanup === 'function'`)
+				return err == nil && got == want
 			}, 15*time.Second, 50*time.Millisecond, "telemetry interaction capture did not reach %v", want)
 		}
 		answers := func() {
@@ -816,10 +883,10 @@ func (tb *tab) waitLoaded(t *testing.T, pageURL string) {
 	}, 15*time.Second, 50*time.Millisecond, "page %s did not load", pageURL)
 }
 
-func (tb *tab) isolatedWorldHas(ctx context.Context, worldName, expr string) bool {
+func (tb *tab) isolatedWorldHas(ctx context.Context, worldName, expr string) (bool, error) {
 	treeRaw, err := tb.env.driver.client.Send(ctx, "Page.getFrameTree", nil, tb.sessionID)
 	if err != nil {
-		return false
+		return false, err
 	}
 	var tree struct {
 		FrameTree struct {
@@ -828,21 +895,21 @@ func (tb *tab) isolatedWorldHas(ctx context.Context, worldName, expr string) boo
 			} `json:"frame"`
 		} `json:"frameTree"`
 	}
-	if json.Unmarshal(treeRaw, &tree) != nil || tree.FrameTree.Frame.ID == "" {
-		return false
+	if err := json.Unmarshal(treeRaw, &tree); err != nil || tree.FrameTree.Frame.ID == "" {
+		return false, fmt.Errorf("missing root frame: %v", err)
 	}
 	worldRaw, err := tb.env.driver.client.Send(ctx, "Page.createIsolatedWorld", map[string]any{
 		"frameId":   tree.FrameTree.Frame.ID,
 		"worldName": worldName,
 	}, tb.sessionID)
 	if err != nil {
-		return false
+		return false, err
 	}
 	var world struct {
 		ExecutionContextID int `json:"executionContextId"`
 	}
-	if json.Unmarshal(worldRaw, &world) != nil || world.ExecutionContextID == 0 {
-		return false
+	if err := json.Unmarshal(worldRaw, &world); err != nil || world.ExecutionContextID == 0 {
+		return false, fmt.Errorf("missing isolated world context: %v", err)
 	}
 	raw, err := tb.env.driver.client.Send(ctx, "Runtime.evaluate", map[string]any{
 		"expression":    expr,
@@ -850,14 +917,21 @@ func (tb *tab) isolatedWorldHas(ctx context.Context, worldName, expr string) boo
 		"returnByValue": true,
 	}, tb.sessionID)
 	if err != nil {
-		return false
+		return false, err
 	}
 	var evalResp struct {
-		Result struct {
+		ExceptionDetails json.RawMessage `json:"exceptionDetails"`
+		Result           struct {
 			Value bool `json:"value"`
 		} `json:"result"`
 	}
-	return json.Unmarshal(raw, &evalResp) == nil && evalResp.Result.Value
+	if err := json.Unmarshal(raw, &evalResp); err != nil {
+		return false, err
+	}
+	if len(evalResp.ExceptionDetails) > 0 {
+		return false, fmt.Errorf("evaluate threw: %s", string(evalResp.ExceptionDetails))
+	}
+	return evalResp.Result.Value, nil
 }
 
 func (tb *tab) waitHooked(t *testing.T) {

@@ -277,16 +277,15 @@ func (c *connection) install(s *session) error {
 	}{
 		{"Runtime.enable", nil},
 		{"Page.enable", nil},
-		{"Runtime.addBinding", map[string]any{"name": s.bindingName}},
-		{"Page.addScriptToEvaluateOnNewDocument", map[string]any{"source": s.hookSource}},
 	} {
 		if _, err := s.cdp.Send(ctx, command.method, command.params); err != nil {
 			return err
 		}
 	}
 	// On a live browser connection, wait briefly for Runtime.enable's first
-	// executionContextCreated event to drain through browsersurface before
-	// syncing existing documents, so waitInstalled covers already-open tabs.
+	// executionContextCreated event to drain through browsersurface, then
+	// pre-resolve #_kp handles on all existing contexts BEFORE adding the
+	// binding so the binding only sits on window for one command per context.
 	if c.protocol != nil {
 		select {
 		case <-s.contextArrived:
@@ -296,14 +295,58 @@ func (c *connection) install(s *session) error {
 		}
 	}
 	c.mu.Lock()
-	s.scriptInstalled = true
 	existing := make([]*executionContext, 0, len(s.contexts))
+	seen := make(map[*executionContext]struct{}, len(s.contexts))
 	for _, ec := range s.contexts {
 		existing = append(existing, ec)
+		seen[ec] = struct{}{}
 	}
 	c.mu.Unlock()
+	if len(existing) > 0 {
+		var wg sync.WaitGroup
+		for _, ec := range existing {
+			wg.Go(func() { c.ensureControlHandle(ctx, s, ec) })
+		}
+		wg.Wait()
+	}
+
+	if _, err := s.cdp.Send(ctx, "Runtime.addBinding", map[string]any{"name": s.bindingName}); err != nil {
+		return err
+	}
+
+	// Register future-document injection and rebind/install existing contexts
+	// in parallel immediately after Runtime.addBinding to minimize how long
+	// s.bindingName is visible on already-open documents.
+	var (
+		addScriptErr error
+		wg           sync.WaitGroup
+	)
+	wg.Go(func() {
+		_, addScriptErr = s.cdp.Send(ctx, "Page.addScriptToEvaluateOnNewDocument", map[string]any{"source": s.hookSource})
+	})
 	for _, ec := range existing {
-		c.syncContext(ctx, s, ec)
+		wg.Go(func() { c.attachExistingContext(ctx, s, ec) })
+	}
+	wg.Wait()
+	if addScriptErr != nil {
+		return addScriptErr
+	}
+
+	c.mu.Lock()
+	s.scriptInstalled = true
+	var late []*executionContext
+	for _, ec := range s.contexts {
+		if _, ok := seen[ec]; !ok {
+			late = append(late, ec)
+		}
+	}
+	c.mu.Unlock()
+	if len(late) > 0 {
+		var lateWG sync.WaitGroup
+		for _, ec := range late {
+			lateWG.Go(func() { c.syncContext(ctx, s, ec) })
+		}
+		lateWG.Wait()
 	}
 	return nil
 }
@@ -338,6 +381,12 @@ func (c *connection) protocolEvent(sessionID, method string, params json.RawMess
 				s.contextReady = true
 				close(s.contextArrived)
 			}
+			// Covers two races: pre-existing same-process frames whose
+			// executionContextCreated event drained through browsersurface
+			// after install snapshotted s.contexts, and navigations that
+			// created a context before addScriptToEvaluateOnNewDocument landed.
+			// For normal new documents addScript already deleted s.bindingName,
+			// so syncLateContext exits after one fast check.
 			if s.scriptInstalled && c.protocol != nil {
 				syncSession, syncEC = s, ec
 			}
