@@ -292,11 +292,13 @@ func (s *ApiService) waitBrowserLocation(ctx context.Context, bundle oapi.Browse
 	started := time.Now()
 	return s.withCDPClientTimeout(ctx, time.Until(deadline), func(cdpCtx context.Context, client *cdpclient.Client) error {
 		generation := s.chromiumGeneration(bundle)
+		notConverged := errors.New("browser location components have not converged")
+		lastErr := notConverged
 		for {
 			observed, err := client.GetBrowserLocation(cdpCtx)
 			if err != nil {
 				if cdpCtx.Err() != nil {
-					return fmt.Errorf("browser location components have not converged")
+					return lastErr
 				}
 				return err
 			}
@@ -309,24 +311,25 @@ func (s *ApiService) waitBrowserLocation(ctx context.Context, bundle oapi.Browse
 				s.browserLocation.components = components
 			}
 			s.browserLocationMu.Unlock()
+			lastErr = notConverged
 			if browserLocationConfirmed(components, time.Since(started) >= browserLocationPendingRendererWait) {
 				if !filepath.IsAbs(observed.UserDataDir) {
 					return errBrowserLocationUnsupported
 				}
 				record := locationRecord(bundle, generation)
-				if err := browserlocation.VerifyRecord(observed.UserDataDir, record); err != nil {
-					return err
+				lastErr = browserlocation.VerifyRecord(observed.UserDataDir, record)
+				if lastErr == nil {
+					s.browserLocationMu.Lock()
+					if s.browserLocation.accepted != nil && browserLocationBundlesEqual(*s.browserLocation.accepted, bundle) {
+						s.browserLocation.verified = &record
+					}
+					s.browserLocationMu.Unlock()
+					return nil
 				}
-				s.browserLocationMu.Lock()
-				if s.browserLocation.accepted != nil && browserLocationBundlesEqual(*s.browserLocation.accepted, bundle) {
-					s.browserLocation.verified = &record
-				}
-				s.browserLocationMu.Unlock()
-				return nil
 			}
 			select {
 			case <-cdpCtx.Done():
-				return fmt.Errorf("browser location components have not converged")
+				return lastErr
 			case <-time.After(25 * time.Millisecond):
 			}
 		}
