@@ -636,8 +636,10 @@ func TestBrowserLocationWithoutNativePreference(t *testing.T) {
 }
 
 func TestLocationDataDirectoryAdmission(t *testing.T) {
+	_, err := planLocationFlags("", nil, []string{"--user-data-dir=/tmp/link/../../home/kernel/user-data"}, true, false)
+	require.Error(t, err)
 	const custom = "  --user-data-dir=/tmp/other  "
-	_, err := planLocationFlags("", nil, []string{custom}, true, false)
+	_, err = planLocationFlags("", nil, []string{custom}, true, false)
 	require.Error(t, err)
 	_, err = planLocationFlags("", nil, []string{custom}, false, true)
 	require.Error(t, err)

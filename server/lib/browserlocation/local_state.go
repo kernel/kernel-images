@@ -6,7 +6,8 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
+	"strconv"
+	"strings"
 	"syscall"
 )
 
@@ -24,7 +25,13 @@ const prefKey = "browser_location"
 
 type object = map[string]json.RawMessage
 
-func readLocalState(path string) (object, object, os.FileInfo, error) {
+func localStatePath(dir string) string {
+	// Do not clean a browser-provided directory: symlink/.. is resolved by the OS.
+	return dir + string(os.PathSeparator) + "Local State"
+}
+
+func readLocalState(dir string) (object, object, os.FileInfo, error) {
+	path := localStatePath(dir)
 	root, kernel := object{}, object{}
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if errors.Is(err, os.ErrNotExist) {
@@ -56,8 +63,8 @@ func readLocalState(path string) (object, object, os.FileInfo, error) {
 	return root, kernel, info, nil
 }
 
-func VerifyRecord(path string, want Record) error {
-	_, kernel, _, err := readLocalState(path)
+func VerifyRecord(dir string, want Record) error {
+	_, kernel, _, err := readLocalState(dir)
 	if err != nil {
 		return err
 	}
@@ -70,10 +77,13 @@ func VerifyRecord(path string, want Record) error {
 
 // StageRecord runs on the extracted archive before it can replace live user-data.
 func StageRecord(dir string, record *Record) error {
-	path := filepath.Join(dir, "Local State")
-	root, kernel, info, err := readLocalState(path)
+	path := localStatePath(dir)
+	root, kernel, info, err := readLocalState(dir)
 	if err != nil {
 		return err
+	}
+	if info != nil && info.Mode().Perm()&0600 != 0600 {
+		return fmt.Errorf("staged Local State must be readable and writable by its owner")
 	}
 	if record == nil {
 		if _, ok := kernel[prefKey]; !ok {
@@ -135,7 +145,7 @@ func StartupZone(dir, bootDefault string) (string, error) {
 	if dir == "" {
 		return bootDefault, fmt.Errorf("empty Chromium user data directory")
 	}
-	_, kernel, _, err := readLocalState(filepath.Join(dir, "Local State"))
+	_, kernel, _, err := readLocalState(dir)
 	if err != nil {
 		return bootDefault, err
 	}
@@ -144,7 +154,12 @@ func StartupZone(dir, bootDefault string) (string, error) {
 		return bootDefault, nil
 	}
 	var record Record
-	if json.Unmarshal(raw, &record) != nil || record.Version != 1 || record.Timezone == "" {
+	if json.Unmarshal(raw, &record) != nil || record.Version != 1 || !Current().SupportsTimeZone(record.Timezone) {
+		return bootDefault, fmt.Errorf("invalid saved browser location")
+	}
+	generation, err := strconv.ParseUint(record.Generation, 10, 53)
+	first, _, _ := strings.Cut(record.AcceptLanguages, ",")
+	if err != nil || generation == 0 || record.Locale == "" || first != record.Locale {
 		return bootDefault, fmt.Errorf("invalid saved browser location")
 	}
 	return record.Timezone, nil

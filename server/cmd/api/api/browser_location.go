@@ -314,7 +314,7 @@ func (s *ApiService) waitBrowserLocation(ctx context.Context, bundle oapi.Browse
 					return errBrowserLocationUnsupported
 				}
 				record := locationRecord(bundle, generation)
-				if err := browserlocation.VerifyRecord(filepath.Join(observed.UserDataDir, "Local State"), record); err != nil {
+				if err := browserlocation.VerifyRecord(observed.UserDataDir, record); err != nil {
 					return err
 				}
 				s.browserLocationMu.Lock()

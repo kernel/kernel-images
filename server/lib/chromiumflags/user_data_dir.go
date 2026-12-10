@@ -1,7 +1,6 @@
 package chromiumflags
 
 import (
-	"path/filepath"
 	"strings"
 )
 
@@ -18,9 +17,6 @@ func UserDataDir(flags []string) string {
 		if key == "--user-data-dir" || key == "-user-data-dir" {
 			dir = val
 		}
-	}
-	if dir != "" {
-		return filepath.Clean(dir)
 	}
 	return dir
 }
