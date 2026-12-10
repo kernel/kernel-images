@@ -43,3 +43,15 @@ func TestStageLocationRecord(t *testing.T) {
 	_, err = os.Stat(target)
 	require.ErrorIs(t, err, os.ErrNotExist)
 }
+
+func TestRestartUsesSavedHostTimezoneBeforeReconciliation(t *testing.T) {
+	dir := t.TempDir()
+	zone, err := StartupZone(dir, "Europe/Paris")
+	require.NoError(t, err)
+	require.Equal(t, "Europe/Paris", zone)
+	saved := Record{1, "4294967297", "en-GB", "en-GB,en", "Europe/London"}
+	require.NoError(t, StageRecord(dir, &saved))
+	zone, err = StartupZone(dir, "Europe/Paris")
+	require.NoError(t, err)
+	require.Equal(t, saved.Timezone, zone)
+}

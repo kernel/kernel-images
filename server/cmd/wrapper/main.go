@@ -16,7 +16,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/kernel/kernel-images/server/lib/browserlocation"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -139,16 +138,6 @@ func main() {
 	// supervisord — start in nodaemon mode so we own its lifecycle.
 	// Without -n it forks and the parent exits with code 0, which would
 	// drop us out of supCmd.Wait() and the container would stop.
-	// Set the boot default once. A Chromium restart must retain a later live change.
-	zone := os.Getenv("KERNEL_BROWSER_TIMEZONE")
-	if zone == "" {
-		zone = os.Getenv("TZ")
-	}
-	if zone != "" {
-		if err := browserlocation.SetLocaltime(zone); err != nil {
-			fatalf("initialize browser timezone: %v", err)
-		}
-	}
 	logf("starting supervisord")
 	supCmd := exec.Command("supervisord", "-n", "-c", supervisorConf)
 	supCmd.Stdout = os.Stdout

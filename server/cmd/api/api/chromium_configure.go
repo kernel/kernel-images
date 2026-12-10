@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/kernel/kernel-images/server/lib/browserlocation"
+	"github.com/kernel/kernel-images/server/lib/chromiumflags"
 	"io"
 	"mime/multipart"
 	"net/url"
@@ -272,9 +273,22 @@ func (s *ApiService) chromiumConfigureRestart(ctx context.Context, st *chromiumC
 		}
 	}()
 
+	flagsPlan, err := chromiumValidateFlags(st.chromiumFlagsJSON)
+	if err != nil {
+		return cfgResponseFromStepError(chromiumConfigureStepFlags, err)
+	}
 	var location *browserlocation.Record
 	if st.hasProfile {
-		var err error
+		runtimeFlags, err := chromiumflags.ReadOptionalFlagFile(chromiumFlagsPath)
+		if err != nil {
+			return cfg500ConfigureStep(chromiumConfigureStepFlags, err.Error())
+		}
+		if flagsPlan != nil {
+			runtimeFlags = chromiumflags.MergeFlags(runtimeFlags, flagsPlan.flags)
+		}
+		if chromiumflags.UserDataDir(chromiumflags.MergeFlagsWithRuntimeTokens(os.Getenv("CHROMIUM_FLAGS"), runtimeFlags)) != userDataProfileDir {
+			return cfg400("profile_archive requires the managed user data directory")
+		}
 		location, err = s.locationForImport(ctx)
 		if err != nil {
 			return cfg500ConfigureStep(chromiumConfigureStepProfile, err.Error())
@@ -321,10 +335,6 @@ func (s *ApiService) chromiumConfigureRestart(ctx context.Context, st *chromiumC
 		}
 	}
 
-	flagsPlan, err := chromiumValidateFlags(st.chromiumFlagsJSON)
-	if err != nil {
-		return cfgResponseFromStepError(chromiumConfigureStepFlags, err)
-	}
 	if err := chromiumMergeFlags(ctx, s, flagsPlan); err != nil {
 		return cfgResponseFromStepError(chromiumConfigureStepFlags, err)
 	}

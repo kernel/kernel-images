@@ -70,7 +70,8 @@ func newBrowserLocationStateService(t *testing.T) *ApiService {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	service := &ApiService{lifecycleCtx: ctx, locationPrefs: filepath.Join(t.TempDir(), "Local State")}
+	t.Setenv("TEST_LOCATION_DIR", t.TempDir())
+	service := &ApiService{lifecycleCtx: ctx}
 	service.browserLocationReconcile = func(context.Context, oapi.BrowserLocationBundle) {}
 	return service
 }
@@ -296,6 +297,13 @@ func fakeChromium(t *testing.T, service *ApiService, respond func(method string,
 				return
 			}
 			response := respond(command.Method, command.Params)
+			if command.Method == "Browser.getKernelBrowserLocation" {
+				if result, ok := response["result"].(map[string]any); ok {
+					if _, ok := result["userDataDir"]; !ok {
+						result["userDataDir"] = os.Getenv("TEST_LOCATION_DIR")
+					}
+				}
+			}
 			response["id"] = command.ID
 			_ = wsjson.Write(r.Context(), conn, response)
 		}
@@ -398,7 +406,7 @@ func TestBrowserLocationMovesAboveChromiumGeneration(t *testing.T) {
 			if params["generation"].(float64) <= held["generation"].(float64) {
 				return map[string]any{"error": map[string]any{"code": -32602, "message": "generation is stale"}}
 			}
-			saveFakeLocation(t, service, params)
+			saveFakeLocation(t, params)
 			held = map[string]any{"generation": params["generation"], "locale": params["locale"], "acceptLanguages": params["acceptLanguages"], "timezone": params["timezone"]}
 			return map[string]any{"result": map[string]any{}}
 		default:
@@ -432,7 +440,7 @@ func fakeLocationChromium(t *testing.T, service *ApiService, acks func() map[str
 		defer mu.Unlock()
 		if method == "Browser.setKernelBrowserLocation" {
 			sets.Add(1)
-			saveFakeLocation(t, service, params)
+			saveFakeLocation(t, params)
 			held = map[string]any{"generation": params["generation"], "locale": params["locale"], "acceptLanguages": params["acceptLanguages"], "timezone": params["timezone"]}
 			return map[string]any{"result": map[string]any{}}
 		}
@@ -597,10 +605,10 @@ func TestValidateBrowserLocationBundleCapsGeneration(t *testing.T) {
 	assert.Error(t, validateBrowserLocationBundle(decodeLocationBundle(t, fmt.Sprintf(`{"generation":%d,"timezone":"Etc/UTC","locale":"en-US","languages":["en-US"]}`, uint64(maxBrowserLocationGeneration)+1))))
 }
 
-func saveFakeLocation(t *testing.T, s *ApiService, params map[string]any) {
+func saveFakeLocation(t *testing.T, params map[string]any) {
 	t.Helper()
 	record := browserlocation.Record{Version: 1, Generation: fmt.Sprintf("%.0f", params["generation"]), Locale: params["locale"].(string), AcceptLanguages: params["acceptLanguages"].(string), Timezone: params["timezone"].(string)}
-	err := browserlocation.StageRecord(filepath.Dir(s.locationPrefs), &record)
+	err := browserlocation.StageRecord(os.Getenv("TEST_LOCATION_DIR"), &record)
 	assert.NoError(t, err)
 }
 
@@ -608,19 +616,21 @@ func TestLocationImportRequiresCurrentNativeRecord(t *testing.T) {
 	s := newBrowserLocationStateService(t)
 	bundle := testLocationBundle(3)
 	require.NoError(t, s.acceptBrowserLocation(bundle))
-	// Simulate a live acknowledgement, but not a write by the preference store.
 	s.browserLocationReconcile = func(ctx context.Context, b oapi.BrowserLocationBundle) {
 		s.browserLocationMu.Lock()
 		defer s.browserLocationMu.Unlock()
 		s.browserLocation.applied = &b
 	}
-	require.Error(t, s.verifyLocationSaved(bundle, 3))
 	_, err := s.locationForImport(context.Background())
 	require.Error(t, err)
-	s.setChromiumGeneration(bundle, 8)
-	record := locationRecord(bundle, 8)
-	require.NoError(t, browserlocation.StageRecord(filepath.Dir(s.locationPrefs), &record))
-	got, err := s.locationForImport(context.Background())
-	require.NoError(t, err)
-	require.Equal(t, &record, got)
+}
+
+func TestBrowserLocationWithoutNativePreference(t *testing.T) {
+	s := newBrowserLocationStateService(t)
+	fakeChromium(t, s, func(_ string, _ map[string]any) map[string]any {
+		return map[string]any{"result": map[string]any{"userDataDir": ""}}
+	})
+	r := s.applyBrowserLocation(context.Background(), testLocationBundle(1))
+	require.IsType(t, oapi.SetBrowserLocation501JSONResponse{}, r)
+	require.Nil(t, s.browserLocationSnapshot().Accepted)
 }

@@ -4,9 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/kernel/kernel-images/server/lib/browserlocation"
 	"log/slog"
 	"os"
-	"path/filepath"
+
 	"sync"
 	"sync/atomic"
 	"time"
@@ -93,10 +94,10 @@ type ApiService struct {
 
 	browserLocationMu        sync.Mutex
 	browserLocationApplyMu   sync.Mutex
-	locationPrefs            string
 	browserLocationReconcile func(context.Context, oapi.BrowserLocationBundle)
 	browserLocation          struct {
 		accepted      *oapi.BrowserLocationBundle
+		verified      *browserlocation.Record
 		applied       *oapi.BrowserLocationBundle
 		components    oapi.BrowserLocationComponents
 		lastError     string
@@ -256,7 +257,6 @@ func New(
 		webmcp:            webmcpclient.NewManager(upstreamMgr),
 		browserRepl:       newBrowserReplManager(),
 		lifecycleCtx:      ctx,
-		locationPrefs:     filepath.Join(userDataProfileDir, "Local State"),
 		lifecycleCancel:   cancel,
 	}
 	s.playwrightExecutors = newPlaywrightExecutorManager(cdpPlaywrightExecutorTabs{withCDP: s.withCDPClient})

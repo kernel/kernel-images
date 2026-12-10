@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/kernel/kernel-images/server/lib/browserlocation"
 	"github.com/kernel/kernel-images/server/lib/chromiumflags"
 	"github.com/kernel/kernel-images/server/lib/x11"
 )
@@ -35,6 +36,10 @@ func main() {
 	runtimeFlagsPath := flag.String("runtime-flags", "/chromium/flags", "Path to runtime flags overlay file")
 	flag.Parse()
 
+	bootZone := os.Getenv("KERNEL_BROWSER_TIMEZONE")
+	if bootZone == "" {
+		bootZone = os.Getenv("TZ")
+	}
 	_ = os.Unsetenv("TZ")
 
 	// Clean up stale lock file from previous SIGKILL termination
@@ -91,6 +96,16 @@ func main() {
 		}
 	}
 
+	// Chromium owns the language selection. Only the host timezone needs
+	// to be established before the new browser can observe it.
+	zone, err := browserlocation.StartupZone(chromiumflags.UserDataDir(final), bootZone)
+	if err == nil && zone != "" {
+		err = browserlocation.SetLocaltime(zone)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "initialize browser timezone: %v\n", err)
+		os.Exit(1)
+	}
 	// Diagnostics for parity with previous scripts
 	fmt.Printf("BASE_FLAGS: %s\n", baseFlags)
 	fmt.Printf("RUNTIME_FLAGS: %s\n", strings.Join(runtimeTokens, " "))
@@ -100,7 +115,7 @@ func main() {
 	chromiumArgs := []string{
 		fmt.Sprintf("--remote-debugging-port=%s", internalPort),
 		"--remote-allow-origins=*",
-		"--user-data-dir=/home/kernel/user-data",
+		"--user-data-dir=" + chromiumflags.DefaultUserDataDir,
 		"--password-store=basic",
 		"--no-first-run",
 	}

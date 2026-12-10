@@ -859,6 +859,7 @@ func (c *Client) SetDeviceMetricsOverride(ctx context.Context, width, height int
 // BrowserLocation is Chromium's browser-owned location state and the
 // acknowledgements every component has returned for Generation.
 type BrowserLocation struct {
+	UserDataDir              string `json:"userDataDir"`
 	Generation               uint64 `json:"generation"`
 	Locale                   string `json:"locale"`
 	AcceptLanguages          string `json:"acceptLanguages"`

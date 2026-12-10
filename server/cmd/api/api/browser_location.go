@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -111,6 +112,7 @@ func (s *ApiService) acceptBrowserLocation(bundle oapi.BrowserLocationBundle) er
 	}
 	copy := bundle
 	s.browserLocation.accepted = &copy
+	s.browserLocation.verified = nil
 	s.browserLocation.chromiumGeneration = uint64(copy.Generation)
 	s.browserLocation.applied = nil
 	s.browserLocation.components = oapi.BrowserLocationComponents{}
@@ -266,26 +268,21 @@ func locationRecord(bundle oapi.BrowserLocationBundle, generation uint64) browse
 	}
 }
 
-func (s *ApiService) verifyLocationSaved(bundle oapi.BrowserLocationBundle, generation uint64) error {
-	return browserlocation.VerifyRecord(s.locationPrefs, locationRecord(bundle, generation))
-}
-
 // Called with chromiumConfigMu held. Reconcile a pending PUT against the outgoing
 // browser before stopping it; never transfer unvalidated intent into a profile.
 func (s *ApiService) locationForImport(ctx context.Context) (*browserlocation.Record, error) {
 	if err := s.reapplyBrowserLocation(ctx); err != nil {
 		return nil, err
 	}
-	s.browserLocationApplyMu.Lock()
-	defer s.browserLocationApplyMu.Unlock()
-	bundle := s.browserLocationSnapshot().Accepted
-	if bundle == nil {
+	s.browserLocationMu.Lock()
+	defer s.browserLocationMu.Unlock()
+	if s.browserLocation.accepted == nil {
 		return nil, nil
 	}
-	record := locationRecord(*bundle, s.chromiumGeneration(*bundle))
-	if err := browserlocation.VerifyRecord(s.locationPrefs, record); err != nil {
-		return nil, err
+	if s.browserLocation.verified == nil {
+		return nil, fmt.Errorf("no verified browser location for import")
 	}
+	record := *s.browserLocation.verified
 	return &record, nil
 }
 
@@ -315,7 +312,19 @@ func (s *ApiService) waitBrowserLocation(ctx context.Context, bundle oapi.Browse
 			}
 			s.browserLocationMu.Unlock()
 			if browserLocationConfirmed(components, time.Since(started) >= browserLocationPendingRendererWait) {
-				return s.verifyLocationSaved(bundle, generation)
+				if !filepath.IsAbs(observed.UserDataDir) {
+					return errBrowserLocationUnsupported
+				}
+				record := locationRecord(bundle, generation)
+				if err := browserlocation.VerifyRecord(filepath.Join(observed.UserDataDir, "Local State"), record); err != nil {
+					return err
+				}
+				s.browserLocationMu.Lock()
+				if s.browserLocation.accepted != nil && browserLocationBundlesEqual(*s.browserLocation.accepted, bundle) {
+					s.browserLocation.verified = &record
+				}
+				s.browserLocationMu.Unlock()
+				return nil
 			}
 			select {
 			case <-cdpCtx.Done():
@@ -373,10 +382,13 @@ func (s *ApiService) browserLocationSupported(ctx context.Context) bool {
 		return supported
 	}
 	err := s.withCDPClientTimeout(ctx, time.Second, func(cdpCtx context.Context, client *cdpclient.Client) error {
-		_, err := client.GetBrowserLocation(cdpCtx)
+		observed, err := client.GetBrowserLocation(cdpCtx)
+		if err == nil && !filepath.IsAbs(observed.UserDataDir) {
+			return errBrowserLocationUnsupported
+		}
 		return err
 	})
-	if err != nil && !isCDPMethodNotFound(err) {
+	if err != nil && !isCDPMethodNotFound(err) && !errors.Is(err, errBrowserLocationUnsupported) {
 		return true
 	}
 	s.recordBrowserLocationSupport(err == nil)
