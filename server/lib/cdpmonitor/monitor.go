@@ -70,10 +70,7 @@ type Monitor struct {
 	recentDetachedSessions map[string]detachedSession // sessionID → recently detached targetInfo for crash correlation
 	mainSessionID          atomic.Value               // string; set on first top-level frameNavigated, cleared on reconnect
 
-	crashMu                sync.Mutex
-	pendingCrashes         map[string]*pendingCrash // targetID → Inspector.targetCrashed waiting for Target.targetCrashed
-	recentTargetCrashes    map[string]time.Time     // targetID → recent Target.targetCrashed for one-shot dedup
-	recentInspectorCrashes map[string]time.Time     // targetID → recently flushed Inspector.targetCrashed for one-shot dedup
+	crashes *crashTracker
 
 	pendReqMu               sync.Mutex
 	pendingRequests         map[networkRequestKey]networkReqState
@@ -123,9 +120,6 @@ func New(upstreamMgr UpstreamProvider, publish PublishFunc, displayNum int, log 
 		sessions:               make(map[string]targetInfo),
 		targets:                make(map[string]targetInfo),
 		recentDetachedSessions: make(map[string]detachedSession),
-		pendingCrashes:         make(map[string]*pendingCrash),
-		recentTargetCrashes:    make(map[string]time.Time),
-		recentInspectorCrashes: make(map[string]time.Time),
 		computedStates:         make(map[string]*computedState),
 		pendingRequests:        make(map[networkRequestKey]networkReqState),
 		networkExchanges:       make(map[networkRequestKey]*networkExchange),
@@ -133,6 +127,7 @@ func New(upstreamMgr UpstreamProvider, publish PublishFunc, displayNum int, log 
 		proxyLastEmit:          make(map[string]time.Time),
 		lifecycleCtx:           context.Background(),
 	}
+	m.crashes = newCrashTracker(m.publishPageCrashed)
 	m.desiredTelemetry.Store(1)
 	m.appliedTelemetry.Store(1)
 	m.publish = func(ev events.Event) (events.Envelope, bool) {
@@ -313,16 +308,7 @@ func (m *Monitor) handleSurfaceEvent(conn *monitorConnection, event browsersurfa
 			}
 			if json.Unmarshal(event.Message.Params, &p) == nil && p.TargetInfo.TargetID != "" {
 				m.sessionsMu.Lock()
-				if p.TargetInfo.Type != "worker" {
-					m.targets[p.TargetInfo.TargetID] = targetInfo{
-						title:         p.TargetInfo.Title,
-						openerID:      p.TargetInfo.OpenerID,
-						targetID:      p.TargetInfo.TargetID,
-						url:           p.TargetInfo.URL,
-						targetType:    p.TargetInfo.Type,
-						parentFrameID: p.TargetInfo.ParentFrameID,
-					}
-				}
+				m.recordTargetLocked(targetInfoFromCDP(p.TargetInfo))
 				if event.Message.Method == "Target.targetInfoChanged" {
 					for id, info := range m.sessions {
 						if info.targetID == p.TargetInfo.TargetID {
@@ -384,9 +370,9 @@ func (m *Monitor) clearState() {
 	for _, cs := range prev {
 		cs.stop()
 	}
-	m.clearPendingCrashes()
 	m.computedPublishMu.Lock()
 	m.computedPublishMu.Unlock()
+	m.crashes.reset()
 	m.network.newGeneration()
 	m.mainSessionID.Store(mainSessionUnset)
 	m.pendReqMu.Lock()
