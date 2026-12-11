@@ -612,12 +612,51 @@ func TestPageCrashedReasonE2E(t *testing.T) {
 
 	cases := []struct {
 		name       string
-		crashURL   string
+		trigger    func(t *testing.T, sessionID string)
 		wantStatus string
 		wantCode   int
 	}{
-		{"sigsegv", "chrome://crash", "crashed", int(syscall.SIGSEGV)},
-		{"sigterm", "chrome://kill", "killed", int(syscall.SIGTERM)},
+		{
+			name: "sigterm",
+			trigger: func(t *testing.T, sessionID string) {
+				raw, err := cdp.roundtrip(ctx, sessionID, "Page.navigate", map[string]any{"url": "chrome://kill"})
+				if err != nil {
+					t.Logf("Page.navigate(chrome://kill) error: %v", err)
+				} else if len(raw) > 0 {
+					t.Logf("Page.navigate(chrome://kill) response: %s", raw)
+				}
+			},
+			wantStatus: "killed",
+			wantCode:   int(syscall.SIGTERM),
+		},
+		{
+			name: "sigkill",
+			trigger: func(t *testing.T, _ string) {
+				// SIGKILL bypasses Crashpad (which can hang in headless CI containers on
+				// chrome://crash) and exercises the same signal the Linux OOM killer sends.
+				raw := cdp.call(t, ctx, "", "SystemInfo.getProcessInfo", nil).raw
+				var resp struct {
+					Result struct {
+						ProcessInfo []struct {
+							Type string `json:"type"`
+							ID   int    `json:"id"`
+						} `json:"processInfo"`
+					} `json:"result"`
+				}
+				require.NoError(t, json.Unmarshal(raw, &resp))
+				killed := 0
+				for _, p := range resp.Result.ProcessInfo {
+					if p.Type == "renderer" && p.ID > 0 {
+						if err := syscall.Kill(p.ID, syscall.SIGKILL); err == nil {
+							killed++
+						}
+					}
+				}
+				require.Positive(t, killed, "expected at least one renderer process to kill")
+			},
+			wantStatus: "killed",
+			wantCode:   int(syscall.SIGKILL),
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -628,14 +667,22 @@ func TestPageCrashedReasonE2E(t *testing.T) {
 			}, 15*time.Second, 50*time.Millisecond)
 
 			crashCP := ec.checkpoint()
-			raw, err := cdp.roundtrip(ctx, sessionID, "Page.navigate", map[string]any{"url": tc.crashURL})
-			if err != nil {
-				t.Logf("Page.navigate(%s) error: %v", tc.crashURL, err)
-			} else if len(raw) > 0 {
-				t.Logf("Page.navigate(%s) response: %s", tc.crashURL, raw)
-			}
+			tc.trigger(t, sessionID)
 
-			ev := ec.waitForNew(t, EventPageCrashed, crashCP, 10*time.Second)
+			var ev events.Event
+			require.Eventually(t, func() bool {
+				ec.mu.Lock()
+				defer ec.mu.Unlock()
+				for i := crashCP; i < len(ec.events); i++ {
+					cand := ec.events[i]
+					if cand.Type == EventPageCrashed && cand.Source.Metadata != nil && (*cand.Source.Metadata)[MetadataKeyTargetID] == targetID {
+						ev = cand
+						return true
+					}
+				}
+				return false
+			}, 10*time.Second, 20*time.Millisecond, "timeout waiting for page_crashed on target %s", targetID)
+
 			require.Equal(t, events.Page, ev.Category)
 			require.Equal(t, "Target.targetCrashed", *ev.Source.Event)
 			require.NotNil(t, ev.Source.Metadata)
@@ -651,7 +698,17 @@ func TestPageCrashedReasonE2E(t *testing.T) {
 			require.Equal(t, tc.wantStatus, data["status"])
 			require.Equal(t, float64(tc.wantCode), data["error_code"])
 
-			assertSingleCrash(t, ec, crashCP, crashReasonWait+50*time.Millisecond)
+			time.Sleep(crashReasonWait + 50*time.Millisecond)
+			ec.mu.Lock()
+			count := 0
+			for i := crashCP; i < len(ec.events); i++ {
+				cand := ec.events[i]
+				if cand.Type == EventPageCrashed && cand.Source.Metadata != nil && (*cand.Source.Metadata)[MetadataKeyTargetID] == targetID {
+					count++
+				}
+			}
+			ec.mu.Unlock()
+			require.Equal(t, 1, count, "expected exactly one page_crashed event for target %s", targetID)
 		})
 	}
 }
