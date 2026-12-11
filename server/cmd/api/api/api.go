@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/kernel/kernel-images/server/lib/browserlocation"
 	"github.com/kernel/kernel-images/server/lib/cdpmonitor"
 	"github.com/kernel/kernel-images/server/lib/devtoolsproxy"
 	"github.com/kernel/kernel-images/server/lib/egresspolicy"
@@ -95,6 +96,7 @@ type ApiService struct {
 	browserLocationReconcile func(context.Context, oapi.BrowserLocationBundle)
 	browserLocation          struct {
 		accepted      *oapi.BrowserLocationBundle
+		verified      *browserlocation.Record
 		applied       *oapi.BrowserLocationBundle
 		components    oapi.BrowserLocationComponents
 		lastError     string

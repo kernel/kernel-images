@@ -16,7 +16,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/kernel/kernel-images/server/lib/browserlocation"
 	"github.com/kernel/kernel-images/server/lib/cdpclient"
+
 	"github.com/kernel/kernel-images/server/lib/extensionfetch"
 	"github.com/kernel/kernel-images/server/lib/logger"
 	"github.com/kernel/kernel-images/server/lib/nekoclient"
@@ -28,6 +30,7 @@ import (
 const userDataProfileDir = "/home/kernel/user-data"
 const maxStartURLLen = 2048
 const startURLDispatchTimeout = 3 * time.Second
+
 // maxExtensionRefBytes bounds one extensions.ref part. Its grant carries a
 // presigned URL, which with temporary credentials runs to a few KiB.
 const maxExtensionRefBytes = 16 << 10
@@ -270,6 +273,24 @@ func (s *ApiService) chromiumConfigureRestart(ctx context.Context, st *chromiumC
 		}
 	}()
 
+	flagsPlan, err := chromiumValidateFlags(st.chromiumFlagsJSON)
+	if err != nil {
+		return cfgResponseFromStepError(chromiumConfigureStepFlags, err)
+	}
+	var location *browserlocation.Record
+	if st.hasProfile {
+		var newFlags []string
+		if flagsPlan != nil {
+			newFlags = flagsPlan.flags
+		}
+		if _, err := s.planRuntimeFlags(newFlags, true); err != nil {
+			return cfgResponseFromStepError(chromiumConfigureStepFlags, err)
+		}
+		location, err = s.locationForImport(ctx)
+		if err != nil {
+			return cfg500ConfigureStep(chromiumConfigureStepProfile, err.Error())
+		}
+	}
 	logger.FromContext(ctx).Info("chromium configure (stop/start path)")
 	if err := s.stopChromium(ctx); err != nil {
 		return cfg500ConfigureStep(chromiumConfigureStepStop, err.Error())
@@ -311,10 +332,6 @@ func (s *ApiService) chromiumConfigureRestart(ctx context.Context, st *chromiumC
 		}
 	}
 
-	flagsPlan, err := chromiumValidateFlags(st.chromiumFlagsJSON)
-	if err != nil {
-		return cfgResponseFromStepError(chromiumConfigureStepFlags, err)
-	}
 	if err := chromiumMergeFlags(ctx, s, flagsPlan); err != nil {
 		return cfgResponseFromStepError(chromiumConfigureStepFlags, err)
 	}
@@ -331,6 +348,9 @@ func (s *ApiService) chromiumConfigureRestart(ctx context.Context, st *chromiumC
 			if err := stripProfileSessionRestore(preparedProfile); err != nil {
 				return cfg500ConfigureStep(chromiumConfigureStepProfile, err.Error())
 			}
+		}
+		if err := browserlocation.StageRecord(preparedProfile, location); err != nil {
+			return cfg500ConfigureStep(chromiumConfigureStepProfile, err.Error())
 		}
 		if err := chromiumInstallPreparedProfile(preparedProfile); err != nil {
 			return cfg500ConfigureStep(chromiumConfigureStepProfile, err.Error())

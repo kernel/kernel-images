@@ -36,10 +36,9 @@ func main() {
 	runtimeFlagsPath := flag.String("runtime-flags", "/chromium/flags", "Path to runtime flags overlay file")
 	flag.Parse()
 
-	accepted := acceptedLocation(os.ReadFile)
-	if err := applyStartupTimezone(startupTimezone(os.Getenv, accepted)); err != nil {
-		fmt.Fprintf(os.Stderr, "failed to initialize browser timezone: %v\n", err)
-		os.Exit(1)
+	bootZone := os.Getenv("KERNEL_BROWSER_TIMEZONE")
+	if bootZone == "" {
+		bootZone = os.Getenv("TZ")
 	}
 	_ = os.Unsetenv("TZ")
 
@@ -91,13 +90,24 @@ func main() {
 	final := chromiumflags.MergeFlagsWithRuntimeTokens(baseFlags, runtimeTokens)
 	final = chromiumflags.TranslateKernelDisableFeatures(final)
 	final = withDefaultPrivateNetworkBypass(final)
-	final = withAcceptedLanguages(final, accepted)
 	if !*headless {
 		if w, h, ok := x11.RootSize(":1", 2*time.Second); ok {
 			final = withSeededRestoreBounds(final, w, h)
 		}
 	}
 
+	// Chromium owns the language selection. Only the host timezone needs
+	// to be established before the new browser can observe it.
+	zone, err := browserlocation.StartupZone(chromiumflags.UserDataDir(final), bootZone)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "cannot read saved location, using boot timezone: %v\n", err)
+	}
+	if zone != "" {
+		if err := browserlocation.SetLocaltime(zone); err != nil {
+			fmt.Fprintf(os.Stderr, "initialize browser timezone: %v\n", err)
+			os.Exit(1)
+		}
+	}
 	// Diagnostics for parity with previous scripts
 	fmt.Printf("BASE_FLAGS: %s\n", baseFlags)
 	fmt.Printf("RUNTIME_FLAGS: %s\n", strings.Join(runtimeTokens, " "))
@@ -107,7 +117,7 @@ func main() {
 	chromiumArgs := []string{
 		fmt.Sprintf("--remote-debugging-port=%s", internalPort),
 		"--remote-allow-origins=*",
-		"--user-data-dir=/home/kernel/user-data",
+		"--user-data-dir=" + chromiumflags.DefaultUserDataDir,
 		"--password-store=basic",
 		"--no-first-run",
 	}
@@ -274,14 +284,6 @@ func killExistingChromium() {
 	fmt.Fprintf(os.Stderr, "warning: chromium processes may still be running after kill attempt\n")
 }
 
-func applyStartupTimezone(timezone string) error {
-	timezone = strings.TrimSpace(timezone)
-	if timezone == "" {
-		return nil
-	}
-	return browserlocation.SetLocaltime(timezone)
-}
-
 func withoutEnvironmentVariable(env []string, key string) []string {
 	prefix := key + "="
 	out := make([]string, 0, len(env))
@@ -291,45 +293,4 @@ func withoutEnvironmentVariable(env []string, key string) []string {
 		}
 	}
 	return out
-}
-
-// acceptedLocation is the location the image API accepted, or nil before the
-// first.
-func acceptedLocation(readFile func(string) ([]byte, error)) *browserlocation.AcceptedLocation {
-	data, err := readFile(browserlocation.StatePath())
-	if err != nil {
-		return nil
-	}
-	return browserlocation.ReadAccepted(data)
-}
-
-// startupTimezone prefers the bundle the image API accepted, so a restarted
-// Chromium starts in the session's current timezone rather than the VM's.
-func startupTimezone(getenv func(string) string, accepted *browserlocation.AcceptedLocation) string {
-	if accepted != nil && accepted.TimeZone != "" {
-		return accepted.TimeZone
-	}
-	if timezone := getenv("KERNEL_BROWSER_TIMEZONE"); timezone != "" {
-		return timezone
-	}
-	return getenv("TZ")
-}
-
-// withAcceptedLanguages replaces the languages flag with the accepted
-// location's, so a restarted Chromium sends the session's Accept-Language and
-// navigator.languages from its first request. Its Intl locale isn't set here:
-// on Linux Chromium ignores --lang and resolves its locale from the
-// environment to one it ships translations for, so the image applies the
-// locale once Chromium is up.
-func withAcceptedLanguages(flags []string, accepted *browserlocation.AcceptedLocation) []string {
-	if accepted == nil || len(accepted.Languages) == 0 {
-		return flags
-	}
-	out := make([]string, 0, len(flags)+1)
-	for _, flag := range flags {
-		if !strings.HasPrefix(flag, "--accept-lang=") {
-			out = append(out, flag)
-		}
-	}
-	return append(out, "--accept-lang="+strings.Join(accepted.Languages, ","))
 }

@@ -17,6 +17,7 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
+	"github.com/kernel/kernel-images/server/lib/browserlocation"
 	"github.com/kernel/kernel-images/server/lib/devtoolsproxy"
 	"github.com/kernel/kernel-images/server/lib/oapi"
 	"github.com/stretchr/testify/assert"
@@ -66,9 +67,10 @@ func TestBrowserLocationBundlesEqual(t *testing.T) {
 
 func newBrowserLocationStateService(t *testing.T) *ApiService {
 	t.Helper()
-	t.Setenv("KERNEL_BROWSER_LOCATION_STATE_PATH", filepath.Join(t.TempDir(), "state.json"))
+
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
+	t.Setenv("TEST_LOCATION_DIR", t.TempDir())
 	service := &ApiService{lifecycleCtx: ctx}
 	service.browserLocationReconcile = func(context.Context, oapi.BrowserLocationBundle) {}
 	return service
@@ -92,19 +94,6 @@ func TestBrowserLocationGenerationOrdering(t *testing.T) {
 	conflict.Languages = []string{"de-DE", "de"}
 	assert.ErrorIs(t, service.acceptBrowserLocation(conflict), errConflictBrowserLocation)
 	assert.Equal(t, g2, *service.browserLocationSnapshot().Accepted)
-}
-
-func TestBrowserLocationStateSurvivesAPIRestart(t *testing.T) {
-	service := newBrowserLocationStateService(t)
-	bundle := testLocationBundle(1)
-	require.NoError(t, service.acceptBrowserLocation(bundle))
-
-	restored := &ApiService{lifecycleCtx: service.lifecycleCtx}
-	restored.browserLocationReconcile = func(context.Context, oapi.BrowserLocationBundle) {}
-	require.NoError(t, restored.initializeBrowserLocation())
-	status := restored.browserLocationSnapshot()
-	require.NotNil(t, status.Accepted)
-	assert.Equal(t, bundle, *status.Accepted)
 }
 
 func TestBrowserLocationReconcilesAfterChromiumRestart(t *testing.T) {
@@ -149,25 +138,6 @@ func TestBrowserLocationReconcilesAfterChromiumRestart(t *testing.T) {
 	status := service.browserLocationSnapshot()
 	assert.Nil(t, status.Applied, "a restarted Chromium must acknowledge the bundle again")
 	assert.Equal(t, oapi.BrowserLocationComponents{}, status.Components)
-}
-
-func TestBrowserLocationPersistenceFailureAcceptsNothing(t *testing.T) {
-	service := newBrowserLocationStateService(t)
-	t.Setenv("KERNEL_BROWSER_LOCATION_STATE_PATH", "/proc/kernel-browser-location-state")
-	err := service.acceptBrowserLocation(testLocationBundle(1))
-	require.Error(t, err)
-	assert.Nil(t, service.browserLocationSnapshot().Accepted)
-}
-
-func TestSetBrowserLocationPersistenceFailure(t *testing.T) {
-	service := newBrowserLocationStateService(t)
-	require.NoError(t, service.acceptBrowserLocation(testLocationBundle(1)))
-	t.Setenv("KERNEL_BROWSER_LOCATION_STATE_PATH", "/proc/kernel-browser-location-state")
-	bundle := testLocationBundle(2)
-
-	resp := service.applyBrowserLocation(context.Background(), bundle)
-
-	require.IsType(t, oapi.SetBrowserLocation500JSONResponse{}, resp)
 }
 
 // The API retries after a 409, so stale and conflicting bundles must report it.
@@ -327,6 +297,13 @@ func fakeChromium(t *testing.T, service *ApiService, respond func(method string,
 				return
 			}
 			response := respond(command.Method, command.Params)
+			if command.Method == "Browser.getKernelBrowserLocation" {
+				if result, ok := response["result"].(map[string]any); ok {
+					if _, ok := result["userDataDir"]; !ok {
+						result["userDataDir"] = os.Getenv("TEST_LOCATION_DIR")
+					}
+				}
+			}
 			response["id"] = command.ID
 			_ = wsjson.Write(r.Context(), conn, response)
 		}
@@ -429,6 +406,7 @@ func TestBrowserLocationMovesAboveChromiumGeneration(t *testing.T) {
 			if params["generation"].(float64) <= held["generation"].(float64) {
 				return map[string]any{"error": map[string]any{"code": -32602, "message": "generation is stale"}}
 			}
+			saveFakeLocation(t, params)
 			held = map[string]any{"generation": params["generation"], "locale": params["locale"], "acceptLanguages": params["acceptLanguages"], "timezone": params["timezone"]}
 			return map[string]any{"result": map[string]any{}}
 		default:
@@ -462,6 +440,7 @@ func fakeLocationChromium(t *testing.T, service *ApiService, acks func() map[str
 		defer mu.Unlock()
 		if method == "Browser.setKernelBrowserLocation" {
 			sets.Add(1)
+			saveFakeLocation(t, params)
 			held = map[string]any{"generation": params["generation"], "locale": params["locale"], "acceptLanguages": params["acceptLanguages"], "timezone": params["timezone"]}
 			return map[string]any{"result": map[string]any{}}
 		}
@@ -476,6 +455,46 @@ func fakeLocationChromium(t *testing.T, service *ApiService, acks func() map[str
 	})
 	service.browserLocationReconcile = nil
 	return &sets
+}
+
+func TestSetBrowserLocationWaitsForDelayedPreference(t *testing.T) {
+	stubLocaltime(t)
+	s := newBrowserLocationStateService(t)
+	s.browserLocationReconcile = nil
+	bundle := testLocationBundle(1)
+	var sets, reads atomic.Int32
+	fakeChromium(t, s, func(method string, _ map[string]any) map[string]any {
+		if method == "Browser.setKernelBrowserLocation" {
+			sets.Add(1)
+			return map[string]any{"result": map[string]any{}}
+		}
+		if sets.Load() != 0 {
+			reads.Add(1)
+		}
+		return map[string]any{"result": map[string]any{
+			"generation": 1, "locale": "en-US", "acceptLanguages": "en-US,en", "timezone": "UTC",
+			"renderersConverged": true, "timezoneConverged": true, "networkContextsConverged": true,
+		}}
+	})
+	response := make(chan oapi.SetBrowserLocationResponseObject, 1)
+	go func() { response <- s.applyBrowserLocation(s.lifecycleCtx, bundle) }()
+	// A second read means the first confirmed read already missed the disk write.
+	require.Eventually(t, func() bool { return reads.Load() >= 2 }, time.Second, 5*time.Millisecond)
+	select {
+	case r := <-response:
+		t.Fatalf("PUT returned before the preference was written: %T", r)
+	default:
+	}
+	require.Nil(t, s.browserLocationSnapshot().Applied)
+	record := locationRecord(bundle, 1)
+	require.NoError(t, browserlocation.StageRecord(os.Getenv("TEST_LOCATION_DIR"), &record))
+	select {
+	case r := <-response:
+		require.IsType(t, oapi.SetBrowserLocation200JSONResponse{}, r)
+	case <-time.After(2 * time.Second):
+		t.Fatal("PUT did not confirm the saved preference")
+	}
+	require.EqualValues(t, 1, sets.Load())
 }
 
 // A renderer blocked by a dialog or a long task has the location queued and
@@ -624,4 +643,49 @@ func TestValidateBrowserLocationBundleCapsGeneration(t *testing.T) {
 	}
 	require.NoError(t, validateBrowserLocationBundle(decodeLocationBundle(t, fmt.Sprintf(`{"generation":%d,"timezone":"Etc/UTC","locale":"en-US","languages":["en-US"]}`, uint64(maxBrowserLocationGeneration)))))
 	assert.Error(t, validateBrowserLocationBundle(decodeLocationBundle(t, fmt.Sprintf(`{"generation":%d,"timezone":"Etc/UTC","locale":"en-US","languages":["en-US"]}`, uint64(maxBrowserLocationGeneration)+1))))
+}
+
+func saveFakeLocation(t *testing.T, params map[string]any) {
+	t.Helper()
+	record := browserlocation.Record{Version: 1, Generation: fmt.Sprintf("%.0f", params["generation"]), Locale: params["locale"].(string), AcceptLanguages: params["acceptLanguages"].(string), Timezone: params["timezone"].(string)}
+	err := browserlocation.StageRecord(os.Getenv("TEST_LOCATION_DIR"), &record)
+	assert.NoError(t, err)
+}
+
+func TestLocationImportRequiresCurrentNativeRecord(t *testing.T) {
+	s := newBrowserLocationStateService(t)
+	bundle := testLocationBundle(3)
+	require.NoError(t, s.acceptBrowserLocation(bundle))
+	s.browserLocationReconcile = func(ctx context.Context, b oapi.BrowserLocationBundle) {
+		s.browserLocationMu.Lock()
+		defer s.browserLocationMu.Unlock()
+		s.browserLocation.applied = &b
+	}
+	_, err := s.locationForImport(context.Background())
+	require.Error(t, err)
+}
+
+func TestBrowserLocationWithoutNativePreference(t *testing.T) {
+	s := newBrowserLocationStateService(t)
+	fakeChromium(t, s, func(_ string, _ map[string]any) map[string]any {
+		return map[string]any{"result": map[string]any{"userDataDir": ""}}
+	})
+	r := s.applyBrowserLocation(context.Background(), testLocationBundle(1))
+	require.IsType(t, oapi.SetBrowserLocation501JSONResponse{}, r)
+	require.Nil(t, s.browserLocationSnapshot().Accepted)
+}
+
+func TestLocationDataDirectoryAdmission(t *testing.T) {
+	_, err := planLocationFlags("", nil, []string{"--user-data-dir=/tmp/link/../../home/kernel/user-data"}, true, false)
+	require.Error(t, err)
+	const custom = "  --user-data-dir=/tmp/other  "
+	_, err = planLocationFlags("", nil, []string{custom}, true, false)
+	require.Error(t, err)
+	_, err = planLocationFlags("", nil, []string{custom}, false, true)
+	require.Error(t, err)
+	flags, err := planLocationFlags("", nil, []string{custom}, false, false)
+	require.NoError(t, err)
+	require.Equal(t, []string{"--user-data-dir=/tmp/other"}, flags)
+	_, err = planLocationFlags("", flags, []string{"--hide-scrollbars"}, false, true)
+	require.NoError(t, err)
 }
