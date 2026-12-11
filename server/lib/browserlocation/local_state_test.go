@@ -46,12 +46,12 @@ func TestStageLocationRecord(t *testing.T) {
 
 func TestRestartUsesSavedHostTimezoneBeforeReconciliation(t *testing.T) {
 	dir := t.TempDir()
-	zone, err := StartupZone(dir, "Europe/Paris")
+	zone, err := StartupZone(dir, "  Europe/Paris\n")
 	require.NoError(t, err)
 	require.Equal(t, "Europe/Paris", zone)
 	saved := Record{1, "4294967297", "en-GB", "en-GB,en", "Europe/London"}
 	require.NoError(t, StageRecord(dir, &saved))
-	zone, err = StartupZone(dir, "Europe/Paris")
+	zone, err = StartupZone(dir, "  Europe/Paris\n")
 	require.NoError(t, err)
 	require.Equal(t, saved.Timezone, zone)
 }
@@ -59,7 +59,7 @@ func TestRestartUsesSavedHostTimezoneBeforeReconciliation(t *testing.T) {
 func TestUnreadableLivePreferenceDoesNotPreventChromiumRecovery(t *testing.T) {
 	dir := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "Local State"), []byte("not JSON"), 0600))
-	zone, err := StartupZone(dir, "Europe/London")
+	zone, err := StartupZone(dir, "Europe/London\n")
 	require.Error(t, err)
 	require.Equal(t, "Europe/London", zone)
 	require.Error(t, StageRecord(dir, nil))
@@ -78,7 +78,7 @@ func TestStageRejectsUnreadableArchivedPrefs(t *testing.T) {
 func TestInvalidSavedZoneUsesBootDefault(t *testing.T) {
 	dir := t.TempDir()
 	require.NoError(t, StageRecord(dir, &Record{1, "2", "en-GB", "en-GB,en", "Unknown/Zone"}))
-	zone, err := StartupZone(dir, "Europe/London")
+	zone, err := StartupZone(dir, "Europe/London\n")
 	require.Error(t, err)
 	require.Equal(t, "Europe/London", zone)
 }

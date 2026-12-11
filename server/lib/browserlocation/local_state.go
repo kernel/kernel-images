@@ -142,6 +142,7 @@ func StageRecord(dir string, record *Record) error {
 // StartupZone recovers the OS half of the saved selection even when the old
 // process died between writing Local State and the live /etc/localtime change.
 func StartupZone(dir, bootDefault string) (string, error) {
+	bootDefault = strings.TrimSpace(bootDefault)
 	if dir == "" {
 		return bootDefault, fmt.Errorf("empty Chromium user data directory")
 	}
