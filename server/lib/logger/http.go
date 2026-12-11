@@ -32,7 +32,7 @@ func RequestLogger(log *slog.Logger) func(http.Handler) http.Handler {
 			completed := false
 			defer func() {
 				status := ww.Status()
-				if status == 0 && completed {
+				if status == 0 {
 					status = http.StatusOK
 				}
 				level := slog.LevelInfo
@@ -51,10 +51,11 @@ func RequestLogger(log *slog.Logger) func(http.Handler) http.Handler {
 					"http.request.method", r.Method,
 					"duration_ms", elapsed.Milliseconds(),
 				}
-				if status != 0 {
+				// An aborted response may never have reached the client, so it
+				// gets no status even if one was written.
+				if completed {
 					attrs = append(attrs, "http.response.status_code", status)
-				}
-				if !completed {
+				} else {
 					attrs = append(attrs, "error.type", "aborted")
 				}
 				if rctx := chi.RouteContext(r.Context()); rctx != nil && rctx.RoutePattern() != "" {

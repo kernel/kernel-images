@@ -90,21 +90,28 @@ func TestRequestLoggerDefaultsToOK(t *testing.T) {
 }
 
 func TestRequestLoggerAborted(t *testing.T) {
-	var buf bytes.Buffer
-	log := slog.New(slog.NewJSONHandler(&buf, nil))
-	h := RequestLogger(log)(Recoverer(log)(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
-		panic(http.ErrAbortHandler)
-	})))
-	assert.PanicsWithValue(t, http.ErrAbortHandler, func() {
-		h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil))
-	})
+	for name, wroteHeader := range map[string]bool{"before headers": false, "after headers": true} {
+		t.Run(name, func(t *testing.T) {
+			var buf bytes.Buffer
+			log := slog.New(slog.NewJSONHandler(&buf, nil))
+			h := RequestLogger(log)(Recoverer(log)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if wroteHeader {
+					w.WriteHeader(http.StatusOK)
+				}
+				panic(http.ErrAbortHandler)
+			})))
+			assert.PanicsWithValue(t, http.ErrAbortHandler, func() {
+				h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil))
+			})
 
-	lines := decodeLines(t, &buf)
-	require.Len(t, lines, 1)
-	assert.Equal(t, "ERROR", lines[0]["level"])
-	attrs := lines[0][AttrsKey].(map[string]any)
-	assert.Equal(t, "aborted", attrs["error.type"])
-	assert.NotContains(t, attrs, "http.response.status_code")
+			lines := decodeLines(t, &buf)
+			require.Len(t, lines, 1)
+			assert.Equal(t, "ERROR", lines[0]["level"])
+			attrs := lines[0][AttrsKey].(map[string]any)
+			assert.Equal(t, "aborted", attrs["error.type"])
+			assert.NotContains(t, attrs, "http.response.status_code")
+		})
+	}
 }
 
 func TestRecoverer(t *testing.T) {
