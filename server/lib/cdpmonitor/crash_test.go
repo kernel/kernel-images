@@ -48,6 +48,20 @@ func decodeCrashData(t *testing.T, ev events.Event) map[string]any {
 	return data
 }
 
+func assertSingleCrash(t *testing.T, ec *eventCollector, since int, wait time.Duration) {
+	t.Helper()
+	time.Sleep(wait)
+	ec.mu.Lock()
+	defer ec.mu.Unlock()
+	count := 0
+	for i := since; i < len(ec.events); i++ {
+		if ec.events[i].Type == EventPageCrashed {
+			count++
+		}
+	}
+	assert.Equal(t, 1, count, "expected exactly one page_crashed event")
+}
+
 func TestTargetCrashed(t *testing.T) {
 	srv := newTestServer(t)
 	defer srv.close()
@@ -89,6 +103,7 @@ func TestTargetCrashedWithReason(t *testing.T) {
 	data := decodeCrashData(t, ev)
 	assert.Equal(t, "crashed", data["status"])
 	assert.Equal(t, float64(11), data["error_code"])
+	assertSingleCrash(t, ec, cp, settleWait)
 
 	// Reverse order with errorCode 0 (must serialize 0, not omit, and not duplicate).
 	cp = ec.checkpoint()
@@ -98,25 +113,23 @@ func TestTargetCrashedWithReason(t *testing.T) {
 	data = decodeCrashData(t, ev)
 	assert.Equal(t, "killed", data["status"])
 	assert.Equal(t, float64(0), data["error_code"])
-	ec.assertNone(t, EventPageCrashed, ec.checkpoint(), settleWait)
+	assertSingleCrash(t, ec, cp, settleWait)
 
 	// Late Target.targetCrashed after Inspector fallback flushed must not duplicate.
 	cp = ec.checkpoint()
 	sendInspectorCrash(t, srv, "sess-crash")
 	ev = ec.waitForNew(t, EventPageCrashed, cp, 2*time.Second)
 	assert.Equal(t, "Inspector.targetCrashed", *ev.Source.Event)
-	afterFallback := ec.checkpoint()
 	sendTargetCrash(t, srv, "target-crash", "crashed", 11)
-	ec.assertNone(t, EventPageCrashed, afterFallback, settleWait)
+	assertSingleCrash(t, ec, cp, settleWait)
 
 	// Target.targetDestroyed between Target.targetCrashed and trailing Inspector.targetCrashed must still dedup.
 	cp = ec.checkpoint()
 	sendTargetCrash(t, srv, "target-crash", "killed", 9)
 	ec.waitForNew(t, EventPageCrashed, cp, 2*time.Second)
-	afterReverse := ec.checkpoint()
 	srv.sendToMonitor(t, map[string]any{"method": "Target.targetDestroyed", "params": map[string]any{"targetId": "target-crash"}})
 	sendInspectorCrash(t, srv, "sess-crash")
-	ec.assertNone(t, EventPageCrashed, afterReverse, settleWait)
+	assertSingleCrash(t, ec, cp, settleWait)
 
 	// Detach -> Inspector -> Target recovers target identity and emits once.
 	attachCrashTarget(t, srv, m, "sess-oopif-1", "target-oopif-1", "iframe", "https://frame1.example.com")
@@ -131,7 +144,7 @@ func TestTargetCrashedWithReason(t *testing.T) {
 	assert.Equal(t, "https://frame1.example.com", data["url"])
 	assert.Equal(t, float64(0), data["error_code"])
 	assert.Equal(t, "sess-oopif-1", (*ev.Source.Metadata)[MetadataKeyCDPSessionID])
-	ec.assertNone(t, EventPageCrashed, ec.checkpoint(), settleWait)
+	assertSingleCrash(t, ec, cp, settleWait)
 
 	// Detach -> TargetDestroyed -> Target -> Inspector recovers cdp_session_id, target metadata, and deduplicates.
 	attachCrashTarget(t, srv, m, "sess-oopif-2", "target-oopif-2", "iframe", "https://frame2.example.com")
@@ -148,25 +161,40 @@ func TestTargetCrashedWithReason(t *testing.T) {
 	assert.Equal(t, "crashed", data["status"])
 	assert.Equal(t, float64(11), data["error_code"])
 	assert.Equal(t, "sess-oopif-2", (*ev.Source.Metadata)[MetadataKeyCDPSessionID])
-	ec.assertNone(t, EventPageCrashed, ec.checkpoint(), settleWait)
+	assertSingleCrash(t, ec, cp, settleWait)
 
-	// Unattached discovered target crashing via Target.targetCrashed alone.
-	cp = ec.checkpoint()
-	srv.sendToMonitor(t, map[string]any{
-		"method": "Target.targetCreated",
-		"params": map[string]any{"targetInfo": map[string]any{"targetId": "target-unattached", "type": "page", "url": "https://unattached.example.com", "attached": false}},
+	// Unattached discovered target crashing while Target.attachToTarget is still in flight.
+	t.Run("unattached_target", func(t *testing.T) {
+		unattachedSrv := newTestServer(t)
+		defer unattachedSrv.close()
+		holdAttach := make(chan struct{})
+		_, unattachedEC, unattachedCleanup := startMonitor(t, unattachedSrv, func(msg cdpMessage) any {
+			if msg.Method == "Target.attachToTarget" {
+				<-holdAttach
+			}
+			return nil
+		})
+		defer unattachedCleanup()
+		defer close(holdAttach)
+
+		cp := unattachedEC.checkpoint()
+		unattachedSrv.sendToMonitor(t, map[string]any{
+			"method": "Target.targetCreated",
+			"params": map[string]any{"targetInfo": map[string]any{"targetId": "target-unattached", "type": "page", "url": "https://unattached.example.com", "attached": false}},
+		})
+		sendTargetCrash(t, unattachedSrv, "target-unattached", "oom", 9)
+		ev := unattachedEC.waitForNew(t, EventPageCrashed, cp, 2*time.Second)
+		data := decodeCrashData(t, ev)
+		assert.Equal(t, "target-unattached", data["target_id"])
+		assert.Equal(t, "page", data["target_type"])
+		assert.Equal(t, "https://unattached.example.com", data["url"])
+		assert.Equal(t, "oom", data["status"])
+		assert.Equal(t, float64(9), data["error_code"])
+		assert.Equal(t, "target-unattached", (*ev.Source.Metadata)[MetadataKeyTargetID])
+		assert.Equal(t, "page", (*ev.Source.Metadata)[MetadataKeyTargetType])
+		assert.NotContains(t, *ev.Source.Metadata, MetadataKeyCDPSessionID)
+		assertSingleCrash(t, unattachedEC, cp, settleWait)
 	})
-	sendTargetCrash(t, srv, "target-unattached", "oom", 9)
-	ev = ec.waitForNew(t, EventPageCrashed, cp, 2*time.Second)
-	data = decodeCrashData(t, ev)
-	assert.Equal(t, "target-unattached", data["target_id"])
-	assert.Equal(t, "page", data["target_type"])
-	assert.Equal(t, "https://unattached.example.com", data["url"])
-	assert.Equal(t, "oom", data["status"])
-	assert.Equal(t, float64(9), data["error_code"])
-	assert.Equal(t, "target-unattached", (*ev.Source.Metadata)[MetadataKeyTargetID])
-	assert.Equal(t, "page", (*ev.Source.Metadata)[MetadataKeyTargetType])
-	assert.NotContains(t, *ev.Source.Metadata, MetadataKeyCDPSessionID)
 }
 
 func TestTargetCrashedCanceledOnTelemetryDisable(t *testing.T) {

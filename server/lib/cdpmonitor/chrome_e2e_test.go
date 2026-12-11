@@ -624,7 +624,7 @@ func TestPageCrashedReasonE2E(t *testing.T) {
 			targetID := cdp.call(t, ctx, "", "Target.createTarget", map[string]any{"url": stub.URL}).targetID(t)
 			sessionID := cdp.call(t, ctx, "", "Target.attachToTarget", map[string]any{"targetId": targetID, "flatten": true}).sessionID(t)
 			require.Eventually(t, func() bool {
-				return m.NetworkSnapshot().Up && cdp.evalBool(ctx, sessionID, fmt.Sprintf(`location.href === %q && document.readyState === 'complete' && window.__kernelEventInjected === true`, stub.URL+"/"))
+				return m.NetworkSnapshot().Up && cdp.evalBool(ctx, sessionID, fmt.Sprintf(`location.href === %q && document.readyState === 'complete'`, stub.URL+"/")) && cdp.interactionInjected(ctx, sessionID)
 			}, 15*time.Second, 50*time.Millisecond)
 
 			crashCP := ec.checkpoint()
@@ -651,9 +651,7 @@ func TestPageCrashedReasonE2E(t *testing.T) {
 			require.Equal(t, tc.wantStatus, data["status"])
 			require.Equal(t, float64(tc.wantCode), data["error_code"])
 
-			// Confirm the Inspector.targetCrashed fallback does not emit a duplicate.
-			afterCrash := ec.checkpoint()
-			ec.assertNone(t, EventPageCrashed, afterCrash, crashReasonWait+50*time.Millisecond)
+			assertSingleCrash(t, ec, crashCP, crashReasonWait+50*time.Millisecond)
 		})
 	}
 }
