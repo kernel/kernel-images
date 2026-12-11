@@ -64,9 +64,13 @@ type Monitor struct {
 	lifeMu sync.Mutex
 	conn   *monitorConnection
 
-	sessionsMu    sync.RWMutex
-	sessions      map[string]targetInfo // sessionID → targetInfo
-	mainSessionID atomic.Value          // string; set on first top-level frameNavigated, cleared on reconnect
+	sessionsMu             sync.RWMutex
+	sessions               map[string]targetInfo      // sessionID → targetInfo
+	targets                map[string]targetInfo      // targetID → latest discovered/attached targetInfo (excludes dedicated workers)
+	recentDetachedSessions map[string]detachedSession // sessionID → recently detached targetInfo for crash correlation
+	mainSessionID          atomic.Value               // string; set on first top-level frameNavigated, cleared on reconnect
+
+	crashes *crashTracker
 
 	pendReqMu               sync.Mutex
 	pendingRequests         map[networkRequestKey]networkReqState
@@ -101,26 +105,29 @@ type Monitor struct {
 // screenshotEnabled gates screenshot capture; a nil predicate always captures.
 func New(upstreamMgr UpstreamProvider, publish PublishFunc, displayNum int, log *slog.Logger, screenshotEnabled func() bool) *Monitor {
 	m := &Monitor{
-		telemetryEnabled:   true,
-		telemetryCtx:       context.Background(),
-		optionalSessions:   make(map[string]string),
-		interactionTargets: make(map[string]struct{}),
-		pendingInjections:  make(map[*interactionInjection]struct{}),
-		telemetryChanged:   make(chan struct{}, 1),
-		network:            newNetworkCounters(),
-		networkReady:       make(map[string]bool),
-		upstreamMgr:        upstreamMgr,
-		displayNum:         displayNum,
-		log:                log,
-		screenshotEnabled:  screenshotEnabled,
-		sessions:           make(map[string]targetInfo),
-		computedStates:     make(map[string]*computedState),
-		pendingRequests:    make(map[networkRequestKey]networkReqState),
-		networkExchanges:   make(map[networkRequestKey]*networkExchange),
-		bindingLastSeen:    make(map[string]time.Time),
-		proxyLastEmit:      make(map[string]time.Time),
-		lifecycleCtx:       context.Background(),
+		telemetryEnabled:       true,
+		telemetryCtx:           context.Background(),
+		optionalSessions:       make(map[string]string),
+		interactionTargets:     make(map[string]struct{}),
+		pendingInjections:      make(map[*interactionInjection]struct{}),
+		telemetryChanged:       make(chan struct{}, 1),
+		network:                newNetworkCounters(),
+		networkReady:           make(map[string]bool),
+		upstreamMgr:            upstreamMgr,
+		displayNum:             displayNum,
+		log:                    log,
+		screenshotEnabled:      screenshotEnabled,
+		sessions:               make(map[string]targetInfo),
+		targets:                make(map[string]targetInfo),
+		recentDetachedSessions: make(map[string]detachedSession),
+		computedStates:         make(map[string]*computedState),
+		pendingRequests:        make(map[networkRequestKey]networkReqState),
+		networkExchanges:       make(map[networkRequestKey]*networkExchange),
+		bindingLastSeen:        make(map[string]time.Time),
+		proxyLastEmit:          make(map[string]time.Time),
+		lifecycleCtx:           context.Background(),
 	}
+	m.crashes = newCrashTracker(m.publishPageCrashed)
 	m.desiredTelemetry.Store(1)
 	m.appliedTelemetry.Store(1)
 	m.publish = func(ev events.Event) (events.Envelope, bool) {
@@ -295,16 +302,19 @@ func (m *Monitor) handleSurfaceEvent(conn *monitorConnection, event browsersurfa
 	case browsersurface.EventSessionRemoved:
 		m.handleDetachedFromTarget(cdpTargetDetachedFromTargetParams{SessionID: event.SessionID})
 	case browsersurface.EventProtocol:
-		if event.Message.Method == "Target.targetInfoChanged" {
+		if event.Message.Method == "Target.targetCreated" || event.Message.Method == "Target.targetInfoChanged" {
 			var p struct {
 				TargetInfo cdpTargetTargetInfo `json:"targetInfo"`
 			}
-			if json.Unmarshal(event.Message.Params, &p) == nil {
+			if json.Unmarshal(event.Message.Params, &p) == nil && p.TargetInfo.TargetID != "" {
 				m.sessionsMu.Lock()
-				for id, info := range m.sessions {
-					if info.targetID == p.TargetInfo.TargetID {
-						info.url, info.title = p.TargetInfo.URL, p.TargetInfo.Title
-						m.sessions[id] = info
+				m.recordTargetLocked(targetInfoFromCDP(p.TargetInfo))
+				if event.Message.Method == "Target.targetInfoChanged" {
+					for id, info := range m.sessions {
+						if info.targetID == p.TargetInfo.TargetID {
+							info.url, info.title = p.TargetInfo.URL, p.TargetInfo.Title
+							m.sessions[id] = info
+						}
 					}
 				}
 				m.sessionsMu.Unlock()
@@ -316,6 +326,7 @@ func (m *Monitor) handleSurfaceEvent(conn *monitorConnection, event browsersurfa
 			}
 			if json.Unmarshal(event.Message.Params, &p) == nil {
 				m.sessionsMu.Lock()
+				delete(m.targets, p.TargetID)
 				delete(m.interactionTargets, p.TargetID)
 				for injection := range m.pendingInjections {
 					if injection.targetID == p.TargetID {
@@ -350,6 +361,8 @@ func (m *Monitor) clearState() {
 	m.sessionsMu.Lock()
 	prev := m.computedStates
 	m.sessions = make(map[string]targetInfo)
+	m.targets = make(map[string]targetInfo)
+	m.recentDetachedSessions = make(map[string]detachedSession)
 	m.networkReady = make(map[string]bool)
 	m.computedStates = make(map[string]*computedState)
 	clear(m.optionalSessions)
@@ -359,6 +372,7 @@ func (m *Monitor) clearState() {
 	}
 	m.computedPublishMu.Lock()
 	m.computedPublishMu.Unlock()
+	m.crashes.reset()
 	m.network.newGeneration()
 	m.mainSessionID.Store(mainSessionUnset)
 	m.pendReqMu.Lock()

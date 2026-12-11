@@ -82,6 +82,7 @@ func (m *Monitor) applyTelemetry(state uint64) error {
 	m.sessionsMu.Lock()
 	states := m.computedStates
 	m.computedStates = make(map[string]*computedState)
+	clear(m.recentDetachedSessions)
 	scripts := make(map[string]string, len(m.optionalSessions))
 	for id, script := range m.optionalSessions {
 		scripts[id] = script
@@ -92,6 +93,7 @@ func (m *Monitor) applyTelemetry(state uint64) error {
 	}
 	m.computedPublishMu.Lock()
 	m.computedPublishMu.Unlock()
+	m.crashes.reset()
 	m.pendReqMu.Lock()
 	clear(m.pendingRequests)
 	clear(m.networkExchanges)

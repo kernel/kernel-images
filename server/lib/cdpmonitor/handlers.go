@@ -193,36 +193,14 @@ func (m *Monitor) dispatchEvent(msg cdpMessage) {
 			m.handleTimelineEvent(p, msg.SessionID)
 		}
 	case "Inspector.targetCrashed":
-		// No params; the crashed page is identified by the session it fires on.
-		m.handleTargetCrashed(msg.SessionID)
+		// No params; the crashed target is identified by the session it fires on.
+		m.handleTargetCrashed(ctx, msg.SessionID)
+	case "Target.targetCrashed":
+		var p cdpTargetTargetCrashedParams
+		if m.decodeParams(msg.Method, msg.Params, &p) {
+			m.handleTargetDomainCrashed(p)
+		}
 	}
-}
-
-// handleTargetCrashed publishes a page_crashed event for a renderer crash on
-// sessionID. The URL comes from the tracked target info; target id and type are
-// stamped into source metadata by publishEvent.
-func (m *Monitor) handleTargetCrashed(sessionID string) {
-	m.sessionsMu.RLock()
-	info, tracked := m.sessions[sessionID]
-	m.sessionsMu.RUnlock()
-
-	// A crash on a session we never attached to shouldn't happen, but if it
-	// does, still emit the event (the crash is real) rather than dropping it.
-	// The tracked target info is empty in that case; fall back to "other" so
-	// target_type stays a valid BrowserTargetType rather than an empty string.
-	if !tracked {
-		m.log.Warn("cdpmonitor: target crashed on untracked session", "session", sessionID)
-	}
-	targetType := oapi.BrowserTargetType(info.targetType)
-	if targetType == "" {
-		targetType = oapi.BrowserTargetTypeOther
-	}
-	data, _ := json.Marshal(oapi.BrowserPageCrashedEventData{
-		TargetId:   info.targetID,
-		TargetType: targetType,
-		Url:        info.url,
-	})
-	m.publishEvent(EventPageCrashed, events.Page, oapi.BrowserEventSource{Kind: oapi.Cdp}, "Inspector.targetCrashed", data, sessionID)
 }
 
 func (m *Monitor) handleConsole(p cdpRuntimeConsoleAPICalledParams, sessionID string) {
@@ -806,6 +784,7 @@ func (m *Monitor) handleFrameNavigated(p cdpPageFrameNavigatedParams, sessionID 
 	if tracked && (p.Frame.ParentID == "" || p.Frame.ID == info.targetID) {
 		info.url = p.Frame.URL
 		m.sessions[sessionID] = info
+		m.recordTargetLocked(info)
 	}
 	m.sessionsMu.Unlock()
 
@@ -914,15 +893,9 @@ func (m *Monitor) handleAttachedToTarget(ctx context.Context, p cdpTargetAttache
 		m.sessionsMu.Unlock()
 		return
 	}
-	m.sessions[p.SessionID] = targetInfo{
-		title:         p.TargetInfo.Title,
-		openerID:      p.TargetInfo.OpenerID,
-		targetID:      p.TargetInfo.TargetID,
-		url:           p.TargetInfo.URL,
-		targetType:    p.TargetInfo.Type,
-		parentFrameID: p.TargetInfo.ParentFrameID,
-	}
-	info := m.sessions[p.SessionID]
+	info := targetInfoFromCDP(p.TargetInfo)
+	m.sessions[p.SessionID] = info
+	m.recordTargetLocked(info)
 	m.sessionsMu.Unlock()
 	if !m.telemetryChanging.Load() && m.telemetryMu.TryRLock() {
 		m.preparePageCapture(p.SessionID, info)
@@ -968,8 +941,17 @@ func (m *Monitor) handleDetachedFromTarget(p cdpTargetDetachedFromTargetParams) 
 	if p.SessionID == "" {
 		return
 	}
+	now := time.Now()
 	m.sessionsMu.Lock()
 	cs := m.computedStates[p.SessionID]
+	if info, ok := m.sessions[p.SessionID]; ok && info.targetID != "" {
+		for id, detached := range m.recentDetachedSessions {
+			if now.Sub(detached.detachedAt) > recentCrashDedupWindow {
+				delete(m.recentDetachedSessions, id)
+			}
+		}
+		m.recentDetachedSessions[p.SessionID] = detachedSession{info: info, detachedAt: now}
+	}
 	delete(m.sessions, p.SessionID)
 	delete(m.networkReady, p.SessionID)
 	delete(m.optionalSessions, p.SessionID)

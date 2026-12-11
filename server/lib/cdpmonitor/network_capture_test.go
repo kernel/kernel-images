@@ -432,7 +432,7 @@ func TestExtensionSourceTracksTargetAndRootFrameNavigation(t *testing.T) {
 	extension := "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/page.html"
 	m.handleFrameNavigated(cdpPageFrameNavigatedParams{Frame: cdpPageFrame{ID: "f1", URL: extension}}, "s1")
 	m.handleFrameNavigated(cdpPageFrameNavigatedParams{Frame: cdpPageFrame{ID: "child", ParentID: "f1", URL: "https://example.com/"}}, "s1")
-	m.handleTargetCrashed("s1")
+	m.handleTargetCrashed(context.Background(), "s1")
 	event := ec.waitFor(t, EventPageCrashed, time.Second)
 	require.Equal(t, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", (*event.Source.Metadata)["extension_id"], "a child frame must not change the target origin")
 
@@ -440,7 +440,7 @@ func TestExtensionSourceTracksTargetAndRootFrameNavigation(t *testing.T) {
 	require.NoError(t, err)
 	m.handleSurfaceEvent(nil, browsersurface.Event{Kind: browsersurface.EventProtocol, Message: cdpclient.Message{Method: "Target.targetInfoChanged", Params: params}})
 	checkpoint := ec.checkpoint()
-	m.handleTargetCrashed("s1")
+	m.handleTargetCrashed(context.Background(), "s1")
 	event = ec.waitForNew(t, EventPageCrashed, checkpoint, time.Second)
 	require.NotContains(t, *event.Source.Metadata, "extension_id")
 }
@@ -451,7 +451,7 @@ func TestExtensionSourceTracksOOPIFRootNavigation(t *testing.T) {
 	m.sessions["s1"] = targetInfo{targetID: "child", targetType: "iframe", parentFrameID: "parent"}
 	m.handleFrameNavigated(cdpPageFrameNavigatedParams{Frame: cdpPageFrame{ID: "child", ParentID: "parent", URL: "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/page.html"}}, "s1")
 	m.handleFrameNavigated(cdpPageFrameNavigatedParams{Frame: cdpPageFrame{ID: "nested", ParentID: "child", URL: "https://example.com/"}}, "s1")
-	m.handleTargetCrashed("s1")
+	m.handleTargetCrashed(context.Background(), "s1")
 	event := ec.waitFor(t, EventPageCrashed, time.Second)
 	require.Equal(t, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", (*event.Source.Metadata)["extension_id"])
 }

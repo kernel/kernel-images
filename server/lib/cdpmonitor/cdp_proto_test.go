@@ -39,6 +39,7 @@ func TestLayer1Roundtrip(t *testing.T) {
 		{"PerformanceTimeline.timelineEventAdded", "PerformanceTimeline_timelineEventAdded.json", func() any { return new(cdpPerformanceTimelineEventAddedParams) }},
 		{"Target.attachedToTarget", "Target_attachedToTarget.json", func() any { return new(cdpTargetAttachedToTargetParams) }},
 		{"Target.detachedFromTarget", "Target_detachedFromTarget.json", func() any { return new(cdpTargetDetachedFromTargetParams) }},
+		{"Target.targetCrashed", "Target_targetCrashed.json", func() any { return new(cdpTargetTargetCrashedParams) }},
 	}
 
 	for _, tc := range cases {
