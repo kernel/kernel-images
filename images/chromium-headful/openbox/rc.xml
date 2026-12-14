@@ -33,6 +33,13 @@
     <noStrut>yes</noStrut>
   </dock>
 
+  <margins>
+    <top>32</top>
+    <bottom>0</bottom>
+    <left>66</left>
+    <right>0</right>
+  </margins>
+
   <!-- This file replaces the distro rc.xml, so keep the input bindings needed
        for focus, titlebar movement, resizing, and popup close actions here. -->
   <mouse>

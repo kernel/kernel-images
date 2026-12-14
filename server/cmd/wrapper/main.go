@@ -187,6 +187,7 @@ func main() {
 	startAll(xServer, "dbus", "chromedriver", "pulseaudio")
 	waitForX(defaultDisplay, 20*time.Second)
 	if prof == profileHeadful {
+		configureInitialOpenboxMargins(webrtc)
 		setDesktopBackground()
 		startAll("openbox")
 	}

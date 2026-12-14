@@ -12,6 +12,7 @@ import (
 	"time"
 
 	instanceoapi "github.com/kernel/kernel-images/server/lib/oapi"
+	"github.com/kernel/kernel-images/server/lib/x11"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -244,7 +245,11 @@ func makeHeadfulMaximizedPredicate(tolerance int) viewportPredicate {
 		if v.ScreenWidth != wantW || v.ScreenHght != wantH {
 			return false
 		}
-		return abs(v.OuterWidth-wantW) <= tolerance && abs(v.OuterHeight-wantH) <= tolerance
+		wantOuterW, wantOuterH := wantW, wantH
+		if tolerance > 0 {
+			_, _, wantOuterW, wantOuterH = x11.DesktopMarginsForEnv(wantW, wantH, "").WorkArea(wantW, wantH)
+		}
+		return abs(v.OuterWidth-wantOuterW) <= tolerance && abs(v.OuterHeight-wantOuterH) <= tolerance
 	}
 }
 

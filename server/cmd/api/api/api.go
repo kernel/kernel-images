@@ -24,6 +24,7 @@ import (
 	"github.com/kernel/kernel-images/server/lib/telemetry"
 	"github.com/kernel/kernel-images/server/lib/webauthnhook"
 	"github.com/kernel/kernel-images/server/lib/webmcpclient"
+	"github.com/kernel/kernel-images/server/lib/x11"
 )
 
 type cdpMonitorController interface {
@@ -181,6 +182,19 @@ type ApiService struct {
 	// extensionFetcher downloads the extensions a configure request names
 	// instead of carrying; nil fails such requests.
 	extensionFetcher *extensionfetch.Fetcher
+
+	// Desktop margin management and background repaint state (Xorg headful).
+	openboxConfigPath        string
+	applyOpenboxMarginsFn    func(ctx context.Context, display, configPath string, m x11.Margins, rootW, rootH int) (bool, error)
+	convergeWindowWorkAreaFn func(ctx context.Context, prevWorkArea [4]int, wantX, wantY, wantW, wantH int, workAreaChanged, forceMaximize bool) error
+	repaintBackgroundFn      func(display string) error
+	convergedWorkArea        [4]int
+	pendingWorkAreaSeed      bool
+	pendingForceMaximize     bool
+	pendingRefreshRestart    bool
+	bgRepaintMu              sync.Mutex
+	bgRepaintGen             atomic.Uint64
+	bgRepaintFailed          atomic.Bool
 
 	lifecycleCtx    context.Context
 	lifecycleCancel context.CancelFunc

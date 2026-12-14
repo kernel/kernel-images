@@ -739,6 +739,8 @@ func (c *Client) SetWindowBoundsMaximized(ctx context.Context) error {
 // root); for normal-state windows they reflect the saved-restore bounds.
 type WindowBounds struct {
 	WindowID    int
+	Left        int
+	Top         int
 	Width       int
 	Height      int
 	WindowState string
@@ -752,7 +754,10 @@ func (c *Client) GetWindowBounds(ctx context.Context) (WindowBounds, error) {
 	if err != nil {
 		return WindowBounds{}, err
 	}
+	return c.getWindowBoundsForTarget(ctx, pageTargetID)
+}
 
+func (c *Client) getWindowBoundsForTarget(ctx context.Context, pageTargetID string) (WindowBounds, error) {
 	winRaw, err := c.Send(ctx, "Browser.getWindowForTarget", map[string]any{"targetId": pageTargetID}, "")
 	if err != nil {
 		return WindowBounds{}, fmt.Errorf("Browser.getWindowForTarget: %w", err)
@@ -760,6 +765,8 @@ func (c *Client) GetWindowBounds(ctx context.Context) (WindowBounds, error) {
 	var winResp struct {
 		WindowID int `json:"windowId"`
 		Bounds   struct {
+			Left        int    `json:"left"`
+			Top         int    `json:"top"`
 			Width       int    `json:"width"`
 			Height      int    `json:"height"`
 			WindowState string `json:"windowState"`
@@ -770,10 +777,131 @@ func (c *Client) GetWindowBounds(ctx context.Context) (WindowBounds, error) {
 	}
 	return WindowBounds{
 		WindowID:    winResp.WindowID,
+		Left:        winResp.Bounds.Left,
+		Top:         winResp.Bounds.Top,
 		Width:       winResp.Bounds.Width,
 		Height:      winResp.Bounds.Height,
 		WindowState: winResp.Bounds.WindowState,
 	}, nil
+}
+
+var (
+	windowWorkAreaConvergenceTimeout = 3 * time.Second
+	windowWorkAreaPollInterval       = 10 * time.Millisecond
+)
+
+// ConvergeWindowWorkArea ensures the OS window matches the desktop work area
+// (wantX, wantY, wantW, wantH) for the same page target and window throughout
+// the operation.
+func (c *Client) ConvergeWindowWorkArea(ctx context.Context, prevWorkArea [4]int, wantX, wantY, wantW, wantH int, workAreaChanged, forceMaximize bool) error {
+	if wantW <= 0 || wantH <= 0 {
+		return nil
+	}
+	pageTargetID, err := c.firstPageTargetID(ctx)
+	if err != nil {
+		return err
+	}
+	bounds, err := c.getWindowBoundsForTarget(ctx, pageTargetID)
+	if err != nil {
+		return err
+	}
+	if bounds.WindowState == "fullscreen" || bounds.WindowState == "minimized" {
+		return nil
+	}
+	if bounds.WindowState == "normal" && !forceMaximize {
+		if !workAreaChanged {
+			return nil
+		}
+		var nx, ny, nw, nh int
+		curRect := [4]int{bounds.Left, bounds.Top, bounds.Width, bounds.Height}
+		if prevWorkArea[2] > 0 && prevWorkArea[3] > 0 && curRect == prevWorkArea {
+			nx, ny, nw, nh = wantX, wantY, wantW, wantH
+		} else {
+			nx, ny, nw, nh = clampRectToWorkArea(bounds.Left, bounds.Top, bounds.Width, bounds.Height, wantX, wantY, wantW, wantH)
+		}
+		if nx == bounds.Left && ny == bounds.Top && nw == bounds.Width && nh == bounds.Height {
+			return nil
+		}
+		if _, err := c.Send(ctx, "Browser.setWindowBounds", map[string]any{
+			"windowId": bounds.WindowID,
+			"bounds": map[string]any{
+				"windowState": "normal",
+				"left":        nx,
+				"top":         ny,
+				"width":       nw,
+				"height":      nh,
+			},
+		}, ""); err != nil {
+			return fmt.Errorf("Browser.setWindowBounds normal clamp: %w", err)
+		}
+		return c.waitWindowBounds(ctx, pageTargetID, "normal", nx, ny, nw, nh)
+	}
+
+	if bounds.WindowState != "maximized" {
+		if _, err := c.Send(ctx, "Browser.setWindowBounds", map[string]any{
+			"windowId": bounds.WindowID,
+			"bounds":   map[string]any{"windowState": "maximized"},
+		}, ""); err != nil {
+			return fmt.Errorf("Browser.setWindowBounds maximized: %w", err)
+		}
+	} else if !workAreaChanged &&
+		bounds.Left == wantX && bounds.Top == wantY &&
+		bounds.Width == wantW && bounds.Height == wantH {
+		return nil
+	}
+
+	return c.waitWindowBounds(ctx, pageTargetID, "maximized", wantX, wantY, wantW, wantH)
+}
+
+func (c *Client) waitWindowBounds(ctx context.Context, pageTargetID, wantState string, wantX, wantY, wantW, wantH int) error {
+	deadline := time.Now().Add(windowWorkAreaConvergenceTimeout)
+	var last WindowBounds
+	for {
+		b, err := c.getWindowBoundsForTarget(ctx, pageTargetID)
+		if err != nil {
+			return err
+		}
+		last = b
+		if b.WindowState == "fullscreen" || b.WindowState == "minimized" {
+			return nil
+		}
+		if b.WindowState == wantState &&
+			b.Left == wantX && b.Top == wantY &&
+			b.Width == wantW && b.Height == wantH {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("window bounds did not converge to %s %d,%d,%d,%d (last state=%q bounds=%d,%d,%d,%d)",
+				wantState, wantX, wantY, wantW, wantH, last.WindowState, last.Left, last.Top, last.Width, last.Height)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(min(windowWorkAreaPollInterval, time.Until(deadline))):
+		}
+	}
+}
+
+func clampRectToWorkArea(x, y, w, h, wantX, wantY, wantW, wantH int) (int, int, int, int) {
+	if w <= 0 || w > wantW {
+		w = wantW
+	}
+	if h <= 0 || h > wantH {
+		h = wantH
+	}
+	if x < wantX {
+		x = wantX
+	}
+	if y < wantY {
+		y = wantY
+	}
+	if x+w > wantX+wantW {
+		x = wantX + wantW - w
+	}
+	if y+h > wantY+wantH {
+		y = wantY + wantH - h
+	}
+	return x, y, w, h
 }
 
 // ErrWindowFullscreen is returned by SetContentsSize when the window is

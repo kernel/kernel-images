@@ -939,3 +939,81 @@ func TestBrowserLocation(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, BrowserLocation{Generation: 7, Locale: "de-DE", AcceptLanguages: "de-DE,de", TimeZone: "Europe/Berlin", RenderersConverged: true, TimeZoneConverged: true, NetworkContextsConverged: true}, location)
 }
+
+func TestConvergeWindowWorkArea(t *testing.T) {
+	t.Run("preserves caller normal window when forceMaximize=false and margins unchanged", func(t *testing.T) {
+		f := &fakeCDP{
+			pageTargetID: "page-1",
+			windowID:     1,
+			windowState:  "normal",
+		}
+		srv := httptest.NewServer(http.HandlerFunc(f.handler))
+		defer srv.Close()
+		wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+
+		c, err := Dial(context.Background(), wsURL)
+		require.NoError(t, err)
+		defer c.Close()
+
+		require.NoError(t, c.ConvergeWindowWorkArea(context.Background(), [4]int{66, 32, 1854, 1048}, 66, 32, 1854, 1048, false, false))
+		assert.Equal(t, []string{"Browser.getWindowForTarget"}, f.browserCalls)
+	})
+
+	t.Run("waits for native Openbox maximized reflow without unmaximizing", func(t *testing.T) {
+		var mu sync.Mutex
+		getBoundsCalls := 0
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{OriginPatterns: []string{"*"}})
+			if err != nil {
+				return
+			}
+			defer conn.CloseNow()
+			for {
+				_, msg, err := conn.Read(r.Context())
+				if err != nil {
+					return
+				}
+				var req cdpRequest
+				if err := json.Unmarshal(msg, &req); err != nil {
+					continue
+				}
+				var result any
+				mu.Lock()
+				switch req.Method {
+				case "Target.getTargets":
+					result = map[string]any{"targetInfos": []map[string]string{{"targetId": "page-1", "type": "page"}}}
+				case "Browser.getWindowForTarget":
+					getBoundsCalls++
+					left, top, width, height := 0, 32, 1440, 868
+					if getBoundsCalls == 1 {
+						left, top, width, height = 66, 32, 1854, 1048
+					}
+					result = map[string]any{
+						"windowId": 1,
+						"bounds": map[string]any{
+							"left":        left,
+							"top":         top,
+							"width":       width,
+							"height":      height,
+							"windowState": "maximized",
+						},
+					}
+				}
+				mu.Unlock()
+				b, _ := json.Marshal(map[string]any{"id": req.ID, "result": result})
+				_ = conn.Write(r.Context(), websocket.MessageText, b)
+			}
+		}))
+		defer srv.Close()
+		wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+
+		c, err := Dial(context.Background(), wsURL)
+		require.NoError(t, err)
+		defer c.Close()
+
+		require.NoError(t, c.ConvergeWindowWorkArea(context.Background(), [4]int{66, 32, 1854, 1048}, 0, 32, 1440, 868, true, true))
+		mu.Lock()
+		defer mu.Unlock()
+		assert.GreaterOrEqual(t, getBoundsCalls, 2)
+	})
+}

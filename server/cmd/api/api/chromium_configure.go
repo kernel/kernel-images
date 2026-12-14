@@ -912,11 +912,14 @@ func chromiumDisplayApplyWhileStopped(ctx context.Context, s *ApiService, plan *
 		}
 		return nil
 	}
-	_, _, err := s.applyResolutionAndConverge(ctx, w, h, rr, s.isNekoEnabled())
+	realizedW, realizedH, err := s.applyResolutionAndConverge(ctx, w, h, rr, s.isNekoEnabled())
 	if errors.Is(err, nekoclient.ErrScreenConfigurationRejected) {
 		return cfg400(unsupportedDisplayMessage(w, h, rr))
 	}
 	if err != nil {
+		return cfg500ConfigureStep(chromiumConfigureStepDisplay, err.Error())
+	}
+	if _, _, _, _, _, err := s.syncDesktopMargins(ctx, realizedW, realizedH, true); err != nil {
 		return cfg500ConfigureStep(chromiumConfigureStepDisplay, err.Error())
 	}
 	return nil
