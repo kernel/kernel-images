@@ -12,7 +12,8 @@ $(RECORDING_DIR):
 
 # Generate Go code from the OpenAPI spec
 # 1. Convert 3.1 → 3.0 since oapi-codegen doesn't support 3.1 yet (https://github.com/oapi-codegen/oapi-codegen/issues/373)
-# 2. Run oapi-codegen with our config (version pinned via go.mod tool directive)
+# 2. Run oapi-codegen with our config. `go run pkg@version` pins the version and builds it
+#    with its own dependencies, not this module's kin-openapi, which v2.6.0 can't compile against.
 # 3. go mod tidy to pull deps
 runtime-typecheck:
 	npm ci --ignore-scripts --no-audit --no-fund --prefix ./runtime
@@ -27,7 +28,7 @@ repl-help-check:
 oapi-generate: repl-help-generate
 	pnpm i -g @apiture/openapi-down-convert
 	openapi-down-convert --input openapi.yaml --output openapi-3.0.yaml --allOf
-	go tool oapi-codegen -config ./oapi-codegen.yaml ./openapi-3.0.yaml
+	go run github.com/oapi-codegen/oapi-codegen/v2/cmd/oapi-codegen@v2.6.0 -config ./oapi-codegen.yaml ./openapi-3.0.yaml
 	@echo "Fixing oapi-codegen issue https://github.com/oapi-codegen/oapi-codegen/issues/1764..."
 	go run ./scripts/oapi/patch_sse_methods -file ./lib/oapi/oapi.go -expected-replacements 4
 	go fmt ./lib/oapi/oapi.go
