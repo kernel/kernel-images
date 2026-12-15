@@ -80,7 +80,6 @@ const out = await page.evaluate(async (secs) => {
     temporalNoiseSd: +tsd.toFixed(3),
     spatialNoiseSd: +ssd.toFixed(3),
     meanLuma: +m.toFixed(1),
-    settings: t ? undefined : undefined,
   };
 }, secs);
 console.log(JSON.stringify(out, null, 1));

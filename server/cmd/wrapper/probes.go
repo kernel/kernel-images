@@ -21,6 +21,14 @@ func tcpOK(host, port string) bool {
 var probeClient = &http.Client{Timeout: time.Second}
 
 func httpProbeOK(url string) bool {
+	return httpBodyContainsOK(url, `"Browser"`)
+}
+
+func httpHealthOK(url string) bool {
+	return httpBodyContainsOK(url, "")
+}
+
+func httpBodyContainsOK(url, want string) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
@@ -36,5 +44,5 @@ func httpProbeOK(url string) bool {
 		return false
 	}
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	return strings.Contains(string(body), `"Browser"`)
+	return want == "" || strings.Contains(string(body), want)
 }

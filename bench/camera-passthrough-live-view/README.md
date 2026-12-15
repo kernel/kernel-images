@@ -53,9 +53,9 @@ liveness check.
    (which remains out of scope and is exactly what those checks exist for).
 
 4. **Orientation (known limitation).** Capture is pinned to 1280×720 landscape
-   end to end, so rotating a phone does not change the camera aspect. The client
-   controller re-requests `getUserMedia` on `orientationchange`; native
-   per-orientation device caps (reloading the loopback) remain a follow-up.
+   end to end, so rotating a phone does not change the camera aspect. Rotation
+   changes the source's shape without re-acquiring it; native per-orientation
+   device caps (reloading the loopback) remain a follow-up.
 
 ## Reproduce against a running browser (no image build)
 

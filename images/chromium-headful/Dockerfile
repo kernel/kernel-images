@@ -104,6 +104,7 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked,id=$CACHEIDPREFIX-ap
 # it drifts, camerad's finit_module fails at session start (camera unusable,
 # live view unaffected), which is the signal to bump it.
 FROM docker.io/debian:bookworm-slim AS camera-modules
+ARG TARGETARCH
 ARG CAMERA_KERNEL_TAG=ch-6.12.8-kernel-3.3-202611131
 RUN apt-get update -qq \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
@@ -111,7 +112,12 @@ RUN apt-get update -qq \
     kmod cpio python3 pahole dwarves \
     && rm -rf /var/lib/apt/lists/*
 COPY images/chromium-headful/camera/ /src/
-RUN /src/build-modules.sh "$CAMERA_KERNEL_TAG" /out
+RUN if [ "${TARGETARCH:-amd64}" = "amd64" ]; then \
+    /src/build-modules.sh "$CAMERA_KERNEL_TAG" /out; \
+    else \
+    echo "camera passthrough modules are currently amd64-only"; \
+    mkdir -p /out; \
+    fi
 
 FROM docker.io/ubuntu:22.04 AS ffmpeg-downloader
 

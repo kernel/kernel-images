@@ -214,6 +214,12 @@ func main() {
 		startAll("openbox")
 	}
 	waitForSocket(pulseSocket, 10*time.Second)
+	if cameraEnabled {
+		// camerad owns the browser-facing device, so it must exist and have
+		// its boot format before Chromium can open it.
+		startAll("camerad")
+		waitForHTTPHealthProbe("camerad", "http://127.0.0.1:10004/healthz", 15*time.Second)
+	}
 	startAll("chromium")
 	if forkIdentityWait {
 		waitForHTTPProbe("chromium devtools", "http://127.0.0.1:"+os.Getenv("INTERNAL_PORT")+"/json/version", 30*time.Second)
@@ -231,14 +237,6 @@ func main() {
 		startAll("kernel-images-api")
 	}
 	waitForSocket(dbusSocket, 10*time.Second)
-	if cameraEnabled {
-		// Start camerad before neko so the browser-facing device and its
-		// placeholder feed exist before neko opens the ingest device. startAll
-		// only queues the start, so wait on camerad's health endpoint, which it
-		// serves once the devices and mixer are up.
-		startAll("camerad")
-		waitForHTTPProbe("camerad", "http://127.0.0.1:10004/healthz", 15*time.Second)
-	}
 	if prof == profileHeadful && webrtc {
 		startAll("neko")
 	}
@@ -362,10 +360,18 @@ func waitProbesReady(t0 time.Time, probes []probe, timeout time.Duration) (map[s
 }
 
 func waitForHTTPProbe(name, url string, timeout time.Duration) {
+	waitForProbe(name, timeout, func() bool { return httpProbeOK(url) })
+}
+
+func waitForHTTPHealthProbe(name, url string, timeout time.Duration) {
+	waitForProbe(name, timeout, func() bool { return httpHealthOK(url) })
+}
+
+func waitForProbe(name string, timeout time.Duration, probe func() bool) {
 	start := time.Now()
 	deadline := start.Add(timeout)
 	for time.Now().Before(deadline) {
-		if httpProbeOK(url) {
+		if probe() {
 			logf("%s ready in %s", name, since(start))
 			return
 		}

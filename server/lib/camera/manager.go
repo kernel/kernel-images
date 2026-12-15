@@ -308,7 +308,10 @@ func (m *Manager) readIngest(parent context.Context, vf string) {
 		m.log.Error("ingest start", "err", err)
 		return
 	}
-	defer func() { _ = cmd.Wait() }() // runs after cancel below (LIFO)
+	defer func() {
+		cancel()
+		_ = cmd.Wait()
+	}()
 	stall := time.AfterFunc(ingestStallTimeout, cancel)
 	defer stall.Stop()
 	r := bufio.NewReaderSize(stdout, m.frameSize()*2)
@@ -580,6 +583,15 @@ func (m *Manager) ensureDevices(ctx context.Context) error {
 		}
 	}
 	for i := 0; i < 50; i++ {
+		// Docker has no udev to turn the kernel's video4linux registration
+		// into device nodes. Create them from the canonical V4L2 major when
+		// that has happened; on a normal browser VM this is a no-op.
+		if err := ensureVideoNode(m.cfg.OutputDevice, outNr); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		if err := ensureVideoNode(kernelNode, ingestNr); err != nil && !os.IsNotExist(err) {
+			return err
+		}
 		_, outErr = os.Stat(m.cfg.OutputDevice)
 		_, ingestErr = os.Stat(m.cfg.IngestDevice)
 		if outErr == nil && ingestErr == nil {
@@ -600,6 +612,23 @@ func (m *Manager) ensureDevices(ctx context.Context) error {
 func fileExists(p string) bool {
 	_, err := os.Stat(p)
 	return err == nil
+}
+
+const video4LinuxMajor = 81
+
+// ensureVideoNode creates a video device node after the kernel registers it.
+// Browser VMs do this through udev; a plain Docker container needs mknod.
+func ensureVideoNode(path string, nr int) error {
+	if fileExists(path) {
+		return nil
+	}
+	if !fileExists(filepath.Join(sysfsVideo, fmt.Sprintf("video%d", nr), "dev")) {
+		return os.ErrNotExist
+	}
+	if err := unix.Mknod(path, unix.S_IFCHR|0o600, int(unix.Mkdev(video4LinuxMajor, uint32(nr)))); err != nil {
+		return fmt.Errorf("mknod %s: %w", path, err)
+	}
+	return nil
 }
 
 // chromiumHoldsDevice reports whether any chromium process has dev open.
