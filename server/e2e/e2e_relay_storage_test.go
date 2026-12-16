@@ -118,9 +118,8 @@ func requireEnvelopes(t *testing.T, records []relayMockRecord) {
 }
 
 // TestRelayStorage runs a headless container with a relay path and verifies
-// stored events reach the relay with the instance JWT as a bearer token. Direct
-// S2 credentials are also set, to show the relay wins. Skips when docker is
-// unavailable.
+// stored events reach the relay with the instance JWT as a bearer token. Skips
+// when docker is unavailable.
 func TestRelayStorage(t *testing.T) {
 	if _, err := exec.LookPath("docker"); err != nil {
 		t.Skipf("docker not available: %v", err)
@@ -137,8 +136,6 @@ func TestRelayStorage(t *testing.T) {
 			"BTEL_OTLP_ENDPOINT":  relay.hostEndpoint(),
 			"BTEL_OTLP_INSECURE":  "true",
 			"BTEL_STORAGE_PATH":   relayStoragePath,
-			"S2_BASIN":            "unused-basin",
-			"S2_ACCESS_TOKEN":     "unused-token",
 			"S2_STREAM":           "browser-e2e-1",
 			"INST_NAME":           "browser-e2e-1",
 			"KERNEL_INSTANCE_JWT": "e2e-jwt-token",

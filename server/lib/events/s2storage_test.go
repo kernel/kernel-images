@@ -13,13 +13,19 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func newRelayController(t *testing.T, streamFn func() string, log *slog.Logger) *S2StorageController {
+	t.Helper()
+	relay := newFakeRelay(t)
+	return NewRelayStorageController(newTestStream(t, 64), testRelayConfig(relay.srv.URL), streamFn, log)
+}
+
 func newTestController(t *testing.T, stream string) (*S2StorageController, *atomic.Int32) {
 	t.Helper()
 	var resolved atomic.Int32
-	c := NewS2StorageController(newTestStream(t, 64), "test-basin", "test-token", func() string {
+	c := newRelayController(t, func() string {
 		resolved.Add(1)
 		return stream
-	}, S2Config{}, slog.Default())
+	}, slog.Default())
 	return c, &resolved
 }
 
@@ -80,11 +86,11 @@ func TestS2StorageController_ConcurrentStartOpensOneWriter(t *testing.T) {
 func TestS2StorageController_ConcurrentStartReturnsFailure(t *testing.T) {
 	entered := make(chan struct{})
 	release := make(chan struct{})
-	c := NewS2StorageController(newTestStream(t, 64), "test-basin", "test-token", func() string {
+	c := newRelayController(t, func() string {
 		close(entered)
 		<-release
 		return "test-stream"
-	}, S2Config{}, slog.Default())
+	}, slog.Default())
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
@@ -127,9 +133,9 @@ func TestS2StorageController_StartFailureRollsBack(t *testing.T) {
 
 func TestS2StorageController_FailedStartDoesNotLogEnabled(t *testing.T) {
 	var logs bytes.Buffer
-	c := NewS2StorageController(newTestStream(t, 64), "test-basin", "test-token", func() string {
+	c := newRelayController(t, func() string {
 		return "test-stream"
-	}, S2Config{}, slog.New(slog.NewTextHandler(&logs, nil)))
+	}, slog.New(slog.NewTextHandler(&logs, nil)))
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
@@ -139,9 +145,9 @@ func TestS2StorageController_FailedStartDoesNotLogEnabled(t *testing.T) {
 
 func TestS2StorageController_SuccessfulStartLogsEnabled(t *testing.T) {
 	var logs bytes.Buffer
-	c := NewS2StorageController(newTestStream(t, 64), "test-basin", "test-token", func() string {
+	c := newRelayController(t, func() string {
 		return "test-stream"
-	}, S2Config{}, slog.New(slog.NewTextHandler(&logs, nil)))
+	}, slog.New(slog.NewTextHandler(&logs, nil)))
 
 	require.NoError(t, c.Start(context.Background(), 0))
 	assert.Contains(t, logs.String(), "S2 storage enabled")
@@ -154,19 +160,6 @@ func TestS2StorageController_EmptyStreamDoesNotStart(t *testing.T) {
 
 	require.NoError(t, c.Start(context.Background(), 0))
 	assert.Equal(t, int32(1), resolved.Load())
-	assert.False(t, c.Running())
-	assert.False(t, c.EverStarted())
-}
-
-func TestS2StorageController_MissingCredentialsDoesNotResolveStream(t *testing.T) {
-	var resolved atomic.Int32
-	c := NewS2StorageController(newTestStream(t, 64), "", "", func() string {
-		resolved.Add(1)
-		return "test-stream"
-	}, S2Config{}, slog.Default())
-
-	require.NoError(t, c.Start(context.Background(), 0))
-	assert.Zero(t, resolved.Load())
 	assert.False(t, c.Running())
 	assert.False(t, c.EverStarted())
 }
@@ -199,11 +192,11 @@ func TestS2StorageController_StopHonorsContextDuringStart(t *testing.T) {
 	var releaseOnce sync.Once
 	releaseStart := func() { releaseOnce.Do(func() { close(release) }) }
 	defer releaseStart()
-	c := NewS2StorageController(newTestStream(t, 64), "test-basin", "test-token", func() string {
+	c := newRelayController(t, func() string {
 		close(entered)
 		<-release
 		return "test-stream"
-	}, S2Config{}, slog.Default())
+	}, slog.Default())
 	parent, cancelParent := context.WithCancel(context.Background())
 	cancelParent()
 
@@ -318,7 +311,8 @@ func TestS2StorageController_StartSkipsEventsAtOrBeforeAfterSeq(t *testing.T) {
 	for range 10 {
 		es.Publish(Envelope{Event: makeEvent("captured with storage off")})
 	}
-	c := NewS2StorageController(es, "test-basin", "test-token", func() string { return "test-stream" }, S2Config{}, slog.Default())
+	relay := newFakeRelay(t)
+	c := NewRelayStorageController(es, testRelayConfig(relay.srv.URL), func() string { return "test-stream" }, slog.Default())
 
 	require.NoError(t, c.Start(context.Background(), 10))
 	require.True(t, c.Running())
@@ -335,7 +329,7 @@ func TestS2StorageWriter_ForwardsFromAfterSeq(t *testing.T) {
 		es.Publish(Envelope{Event: makeEvent("ev")})
 	}
 	backend := &mockBackend{}
-	w := NewS2StorageWriter(es, "", "", "", 7, S2Config{}, slog.Default())
+	w := &S2StorageWriter{es: es, afterSeq: 7, log: slog.Default()}
 	ctx, cancel := context.WithCancel(context.Background())
 	w.mu.Lock()
 	w.startLocked(ctx, backend)
