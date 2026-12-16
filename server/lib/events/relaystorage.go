@@ -135,7 +135,8 @@ func newRelayStorage(ctx context.Context, cfg RelayConfig, log *slog.Logger) (*r
 	return s, nil
 }
 
-// Append marshals env exactly as the direct S2 sink does and queues it.
+// Append marshals env, which the relay stores unchanged as the record body,
+// and queues it.
 func (s *relayStorage) Append(ctx context.Context, env Envelope) error {
 	if err := ctx.Err(); err != nil {
 		return err

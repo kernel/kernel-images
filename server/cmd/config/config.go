@@ -54,10 +54,9 @@ type Config struct {
 	// If empty, it is derived from DevToolsProxyPort as 127.0.0.1:<port>.
 	DevToolsProxyAddr string `envconfig:"DEVTOOLS_PROXY_ADDR" default:""`
 
-	// S2 durable event storage. All three fields must be set to enable the S2 sink.
-	S2Basin       string `envconfig:"S2_BASIN"        default:""`
-	S2AccessToken string `envconfig:"S2_ACCESS_TOKEN" default:""`
-	S2Stream      string `envconfig:"S2_STREAM"       default:""`
+	// The instance's S2 stream. Storage stays closed until it (or the fork
+	// identity's stream) is known.
+	S2Stream string `envconfig:"S2_STREAM" default:""`
 
 	// Browser-telemetry OTLP export. OTLPEndpoint (host[:port]) must be set to
 	// enable the OTLP sink. The BTEL_ prefix avoids collision with the standard
@@ -76,7 +75,7 @@ type Config struct {
 	OTLPExportTimeout  time.Duration `envconfig:"BTEL_OTLP_EXPORT_TIMEOUT"  default:"30s"`
 	// Browser-telemetry storage through the metro-api relay. When StoragePath is
 	// set, storage posts event envelopes to the relay, which appends them to the
-	// instance's S2 stream, and the S2_* credentials are not used. The relay host
+	// instance's S2 stream; otherwise storage is disabled. The relay host
 	// is KERNEL_METRO_API_BASE_URL (or the fork identity's), falling back to
 	// BTEL_OTLP_ENDPOINT. MaxBytes is in S2 metered bytes.
 	StoragePath       string        `envconfig:"BTEL_STORAGE_PATH"        default:""`
@@ -100,10 +99,6 @@ type Config struct {
 
 // LogValue implements slog.LogValuer, redacting secret fields.
 func (c *Config) LogValue() slog.Value {
-	s2AccessToken := ""
-	if c.S2AccessToken != "" {
-		s2AccessToken = "[redacted]"
-	}
 	otlpJWT := ""
 	if c.InstanceJWT != "" {
 		otlpJWT = "[redacted]"
@@ -127,8 +122,6 @@ func (c *Config) LogValue() slog.Value {
 		slog.Int("chromedriver_proxy_port", c.ChromeDriverProxyPort),
 		slog.String("chromedriver_upstream_addr", c.ChromeDriverUpstreamAddr),
 		slog.String("devtools_proxy_addr", c.DevToolsProxyAddr),
-		slog.String("s2_basin", c.S2Basin),
-		slog.String("s2_access_token", s2AccessToken),
 		slog.String("s2_stream", c.S2Stream),
 		slog.String("otlp_endpoint", c.OTLPEndpoint),
 		slog.String("otlp_path", c.OTLPPath),

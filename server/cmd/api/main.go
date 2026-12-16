@@ -160,10 +160,9 @@ func main() {
 		metroAPIURL:  config.MetroAPIBaseURL,
 	}, slogger)
 
-	// With a relay path the VM holds no S2 credential: storage posts to the
-	// metro-api relay with the instance JWT, and the relay appends to this
-	// instance's stream. The relay wins when direct S2 credentials are also set.
-	s2Storage := events.NewS2StorageController(eventStream, config.S2Basin, config.S2AccessToken, s2Streams.Resolve, events.S2Config{}, slogger)
+	// Storage posts to the metro-api relay with the instance JWT, and the relay
+	// appends to this instance's stream. Without a relay path storage is off.
+	var s2Storage api.S2Storage
 	var relayMetrics *events.RelayMetrics
 	if config.StoragePath != "" {
 		relayMetrics = &events.RelayMetrics{}
@@ -506,10 +505,12 @@ func main() {
 	// S2 storage shuts down after the servers above, since they might produce
 	// events we want to capture into the stream; we must let them finish before
 	// closing the writer. A no-op when no session ever opened it.
-	s2StopCtx, s2StopCancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer s2StopCancel()
-	if err := s2Storage.Stop(s2StopCtx); err != nil {
-		slogger.Error("s2 storage writer stop failed", "err", err)
+	if s2Storage != nil {
+		s2StopCtx, s2StopCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer s2StopCancel()
+		if err := s2Storage.Stop(s2StopCtx); err != nil {
+			slogger.Error("s2 storage writer stop failed", "err", err)
+		}
 	}
 
 	// Likewise stop OTLP export after the servers drain (a no-op if the toggle

@@ -46,8 +46,8 @@ type OTLPExporter interface {
 
 var _ OTLPExporter = (*events.OTLPExportController)(nil)
 
-// S2Storage controls the optional S2 storage sink, which no-ops when the VM
-// has no S2 credentials. Implemented by *events.S2StorageController.
+// S2Storage controls the optional storage sink, which writes to the VM's S2
+// stream through the metro-api relay. Implemented by *events.S2StorageController.
 type S2Storage interface {
 	Start(ctx context.Context, afterSeq uint64) error
 	Stop(ctx context.Context) error

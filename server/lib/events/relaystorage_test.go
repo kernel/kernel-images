@@ -131,7 +131,7 @@ func TestRelayStorage_SendsEnvelopesInOrderUnchanged(t *testing.T) {
 	for i, env := range envs {
 		want, err := json.Marshal(env)
 		require.NoError(t, err)
-		assert.Equal(t, string(want), string(got[i].Body), "body must match the direct S2 sink's record byte for byte")
+		assert.Equal(t, string(want), string(got[i].Body), "body must be the marshaled envelope byte for byte")
 	}
 	for _, req := range relay.requests() {
 		var wire struct {

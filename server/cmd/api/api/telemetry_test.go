@@ -944,11 +944,10 @@ func TestTelemetryStorageToggle(t *testing.T) {
 	})
 }
 
-// TestTelemetryStorageWithRealControllers runs the storage toggle against both
-// real storage controllers, direct S2 and the metro-api relay, rather than a
-// stub: storage opens once and refuses to turn off, and stays closed while the
-// fork gate resolves no stream.
-func TestTelemetryStorageWithRealControllers(t *testing.T) {
+// TestTelemetryStorageWithRealController runs the storage toggle against the
+// real relay storage controller rather than a stub: storage opens once and
+// refuses to turn off, and stays closed while the fork gate resolves no stream.
+func TestTelemetryStorageWithRealController(t *testing.T) {
 	ctx := context.Background()
 	tr := true
 	networkOn := func(storage bool) *oapi.BrowserTelemetryConfig {
@@ -957,45 +956,38 @@ func TestTelemetryStorageWithRealControllers(t *testing.T) {
 			Storage: &oapi.BrowserTelemetryStorageConfig{Enabled: &storage},
 		}
 	}
-	controllers := map[string]func(es *events.EventStream, stream func() string) *events.S2StorageController{
-		"s2": func(es *events.EventStream, stream func() string) *events.S2StorageController {
-			return events.NewS2StorageController(es, "test-basin", "test-token", stream, events.S2Config{}, slog.Default())
-		},
-		"relay": func(es *events.EventStream, stream func() string) *events.S2StorageController {
-			return events.NewRelayStorageController(es, events.RelayConfig{
-				BaseURLFunc: func() string { return "http://127.0.0.1:1" },
-				Path:        "/btel-relay/v1/records",
-				TokenFunc:   func() string { return "jwt" },
-			}, stream, slog.Default())
-		},
+	build := func(es *events.EventStream, stream func() string) *events.S2StorageController {
+		return events.NewRelayStorageController(es, events.RelayConfig{
+			BaseURLFunc: func() string { return "http://127.0.0.1:1" },
+			Path:        "/btel-relay/v1/records",
+			TokenFunc:   func() string { return "jwt" },
+		}, stream, slog.Default())
 	}
-	for name, build := range controllers {
-		t.Run(name, func(t *testing.T) {
-			svc := newTestService(t, newMockRecordManager())
-			c := build(svc.eventStream, func() string { return "instance-stream" })
-			svc.s2Storage = c
-			t.Cleanup(func() { _ = c.Stop(context.Background()) })
+	t.Run("opens once", func(t *testing.T) {
+		svc := newTestService(t, newMockRecordManager())
+		c := build(svc.eventStream, func() string { return "instance-stream" })
+		svc.s2Storage = c
+		t.Cleanup(func() { _ = c.Stop(context.Background()) })
 
-			resp, err := svc.PutTelemetry(ctx, oapi.PutTelemetryRequestObject{Body: networkOn(true)})
-			require.NoError(t, err)
-			require.IsType(t, oapi.PutTelemetry201JSONResponse{}, resp)
-			assert.True(t, c.Running())
+		resp, err := svc.PutTelemetry(ctx, oapi.PutTelemetryRequestObject{Body: networkOn(true)})
+		require.NoError(t, err)
+		require.IsType(t, oapi.PutTelemetry201JSONResponse{}, resp)
+		assert.True(t, c.Running())
 
-			resp, err = svc.PutTelemetry(ctx, oapi.PutTelemetryRequestObject{Body: networkOn(false)})
-			require.NoError(t, err)
-			require.IsType(t, oapi.PutTelemetry409JSONResponse{}, resp)
-			assert.True(t, c.Running())
-		})
-		t.Run(name+" fork gate", func(t *testing.T) {
-			svc := newTestService(t, newMockRecordManager())
-			c := build(svc.eventStream, func() string { return "" })
-			svc.s2Storage = c
+		resp, err = svc.PutTelemetry(ctx, oapi.PutTelemetryRequestObject{Body: networkOn(false)})
+		require.NoError(t, err)
+		require.IsType(t, oapi.PutTelemetry409JSONResponse{}, resp)
+		assert.True(t, c.Running())
+	})
+	t.Run("fork gate", func(t *testing.T) {
+		svc := newTestService(t, newMockRecordManager())
+		c := build(svc.eventStream, func() string { return "" })
+		svc.s2Storage = c
 
-			_, err := svc.PutTelemetry(ctx, oapi.PutTelemetryRequestObject{Body: networkOn(true)})
-			require.NoError(t, err)
-			assert.False(t, c.EverStarted(), "no stream resolved, so nothing opens")
-		})
-	}
+		_, err := svc.PutTelemetry(ctx, oapi.PutTelemetryRequestObject{Body: networkOn(true)})
+		require.NoError(t, err)
+		assert.False(t, c.EverStarted(), "no stream resolved, so nothing opens")
+	})
 }
 
 // stubS2Storage records starts for storage-toggle tests. Locked because
