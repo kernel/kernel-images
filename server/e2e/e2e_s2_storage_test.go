@@ -51,12 +51,14 @@ func TestS2StorageWriter(t *testing.T) {
 
 	// Note the current S2 stream tail seq before we write anything so we only
 	// read records produced by this test run.
-	s2Client := s2.New(accessToken, nil)
+	s2Client, err := s2.New(accessToken, nil)
+	require.NoError(t, err)
+	defer s2Client.Close()
 	streamClient := s2Client.Basin(basin).Stream(s2.StreamName(stream))
 
 	checkResp, err := streamClient.CheckTail(ctx)
 	require.NoError(t, err, "check tail before test")
-	startSeq := checkResp.Tail.SeqNum
+	startSeq := checkResp.SeqNum
 
 	// Start a telemetry session.
 	startResp, err := client.PutTelemetryWithResponse(ctx, instanceoapi.PutTelemetryJSONRequestBody{})
@@ -91,7 +93,7 @@ func TestS2StorageWriter(t *testing.T) {
 	defer readCancel()
 
 	readSession, err := streamClient.ReadSession(readCtx, &s2.ReadOptions{
-		SeqNum: s2.Uint64(startSeq),
+		Start: s2.ReadFromSeqNum(startSeq),
 	})
 	require.NoError(t, err, "open S2 read session")
 	defer readSession.Close()

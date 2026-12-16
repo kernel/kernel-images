@@ -50,6 +50,7 @@ func (sp *s2Producer) close(ctx context.Context) error {
 
 // s2Storage appends all events to a single fixed stream set at construction time.
 type s2Storage struct {
+	client         *s2.Client
 	producer       s2Producer
 	sessionCancel  context.CancelFunc
 	shutdownCtx    context.Context
@@ -71,18 +72,11 @@ func newS2Storage(ctx context.Context, basin, accessToken, streamName string, cf
 		return nil, fmt.Errorf("s2storage: context already cancelled: %w", err)
 	}
 
-	client := s2.New(accessToken, nil)
-	stream := client.Basin(basin).Stream(s2.StreamName(streamName))
-
-	// sessionCtx is independent of the signal context so SIGTERM does not kill
-	// the session before the batcher has been flushed. Close cancels it after
-	// the producer drains.
-	sessionCtx, sessionCancel := context.WithCancel(context.Background())
-	session, err := stream.AppendSession(sessionCtx, nil)
+	client, err := s2.New(accessToken, nil)
 	if err != nil {
-		sessionCancel()
-		return nil, fmt.Errorf("s2storage: open append session: %w", err)
+		return nil, fmt.Errorf("s2storage: create client: %w", err)
 	}
+	stream := client.Basin(basin).Stream(s2.StreamName(streamName))
 
 	if cfg.BatcherLinger == 0 {
 		cfg.BatcherLinger = 100 * time.Millisecond
@@ -90,14 +84,24 @@ func newS2Storage(ctx context.Context, basin, accessToken, streamName string, cf
 	if cfg.BatcherMaxRecords == 0 {
 		cfg.BatcherMaxRecords = 50
 	}
-	batcher := s2.NewBatcher(context.Background(), &s2.BatchingOptions{
-		Linger:     cfg.BatcherLinger,
-		MaxRecords: cfg.BatcherMaxRecords,
+
+	// sessionCtx is independent of the signal context so SIGTERM does not kill
+	// the session before the batcher has been flushed. Close cancels it after
+	// the producer drains.
+	sessionCtx, sessionCancel := context.WithCancel(context.Background())
+	producer, err := stream.Producer(sessionCtx, &s2.ProducerOptions{
+		Linger:          new(cfg.BatcherLinger),
+		MaxBatchRecords: new(cfg.BatcherMaxRecords),
 	})
-	producer := s2.NewProducer(context.Background(), batcher, session)
+	if err != nil {
+		sessionCancel()
+		_ = client.Close()
+		return nil, fmt.Errorf("s2storage: open producer: %w", err)
+	}
 
 	shutdownCtx, shutdownCancel := context.WithCancel(context.Background())
 	return &s2Storage{
+		client:         client,
 		producer:       s2Producer{p: producer},
 		sessionCancel:  sessionCancel,
 		shutdownCtx:    shutdownCtx,
@@ -117,7 +121,7 @@ func (s *s2Storage) Append(ctx context.Context, env Envelope) error {
 	}
 
 	s.producer.wg.Add(1)
-	future, err := s.producer.p.Submit(s2.AppendRecord{Body: data})
+	ticket, err := s.producer.p.Submit(ctx, s2.AppendRecord{Body: data})
 	if err != nil {
 		s.producer.wg.Done()
 		return fmt.Errorf("s2storage: submit seq=%d: %w", env.Seq, err)
@@ -126,15 +130,6 @@ func (s *s2Storage) Append(ctx context.Context, env Envelope) error {
 	go func() {
 		defer s.producer.wg.Done()
 
-		ticket, err := future.Wait(s.shutdownCtx)
-		if err != nil {
-			total := s.ackErrors.Add(1)
-			s.log.Error("s2storage: wait for submit failed", "seq", env.Seq, "err", err, "total_ack_errors", total)
-			return
-		}
-		if ticket == nil {
-			return
-		}
 		if _, err := ticket.Ack(s.shutdownCtx); err != nil {
 			total := s.ackErrors.Add(1)
 			s.log.Error("s2storage: ack failed", "seq", env.Seq, "err", err, "total_ack_errors", total)
@@ -150,7 +145,7 @@ func (s *s2Storage) Close(ctx context.Context) error {
 	s.closeOnce.Do(s.shutdownCancel)
 	err := s.producer.close(ctx)
 	s.sessionCancel()
-	return err
+	return errors.Join(err, s.client.Close())
 }
 
 // S2StorageWriter reads from an EventStream and forwards each event after
