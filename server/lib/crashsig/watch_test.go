@@ -208,3 +208,17 @@ func BenchmarkParse(b *testing.B) {
 		}
 	}
 }
+
+func TestWatcherWatchesEveryExistingDirectory(t *testing.T) {
+	t.Parallel()
+	first, second := t.TempDir(), t.TempDir()
+	for _, dir := range []string{first, second} {
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, "pending"), 0o700))
+	}
+	sink := startWatcher(t, []string{first, second})
+	waitFor(t, sink, "crash signatures: watching crash reports", 2)
+
+	writeReport(t, second, "in-second", fixture(t, "renderer-segv"))
+	rec := waitFor(t, sink, "browser crash signature", 1)[0]
+	assert.Equal(t, "in-second", rec["report_id"])
+}

@@ -23,6 +23,9 @@ const (
 
 	contextAMD64 = 0x00100000
 
+	// crashpadInfoVersion is MinidumpCrashpadInfo's only version.
+	crashpadInfoVersion = 1
+
 	maxFrames  = 32
 	maxStreams = 256
 	maxEntries = 4096
@@ -245,9 +248,12 @@ func parse(b []byte, budget *int) (*Signature, error) {
 		if err != nil {
 			return nil, err
 		}
-		_, rva, err := r.location(off + 4)
+		size, rva, err := r.location(off + 4)
 		if err != nil {
 			return nil, err
+		}
+		if size == 0 || rva == 0 {
+			continue
 		}
 		streams[typ] = rva
 	}
@@ -299,12 +305,12 @@ func parse(b []byte, budget *int) (*Signature, error) {
 	}
 
 	if rva, ok := streams[streamCrashpadInfo]; ok {
+		// Annotations are best effort: a bad section keeps the signal and
+		// stack already read and leaves the annotation fields it couldn't
+		// read empty.
 		ann, err := r.annotations(rva)
-		if err != nil {
-			return nil, fmt.Errorf("crashpad annotations: %w", err)
-		}
 		out.ProcessType = ann["ptype"]
-		if out.ProcessType == "" {
+		if out.ProcessType == "" && err == nil {
 			// Crashpad leaves ptype unset for the browser process.
 			out.ProcessType = "browser"
 		}
@@ -478,6 +484,13 @@ func (r reader) walk(ctxRVA uint64, t thread, modules []module) ([]Frame, error)
 // annotation objects, keeping only keptAnnotations.
 func (r reader) annotations(rva uint64) (map[string]string, error) {
 	out := make(map[string]string)
+	version, err := r.u32(rva)
+	if err != nil {
+		return out, err
+	}
+	if version != crashpadInfoVersion {
+		return out, fmt.Errorf("unsupported crashpad info version %d", version)
+	}
 	keep := func(k, v string) {
 		if _, ok := keptAnnotations[k]; ok && out[k] == "" {
 			out[k] = strings.TrimRight(v, "\x00")
@@ -486,44 +499,44 @@ func (r reader) annotations(rva uint64) (map[string]string, error) {
 
 	_, simpleRVA, err := r.location(rva + 36)
 	if err != nil {
-		return nil, err
+		return out, err
 	}
 	if err := r.simpleDict(simpleRVA, keep); err != nil {
-		return nil, err
+		return out, err
 	}
 
 	_, listRVA, err := r.location(rva + 44)
 	if err != nil {
-		return nil, err
+		return out, err
 	}
 	if listRVA == 0 {
 		return out, nil
 	}
 	n, err := r.count(listRVA)
 	if err != nil {
-		return nil, err
+		return out, err
 	}
 	for i := uint64(0); i < n; i++ {
 		infoSize, infoRVA, err := r.location(listRVA + 4 + i*12 + 4)
 		if err != nil {
-			return nil, err
+			return out, err
 		}
 		if infoSize == 0 || infoRVA == 0 {
 			continue
 		}
 		_, modSimpleRVA, err := r.location(infoRVA + 12)
 		if err != nil {
-			return nil, err
+			return out, err
 		}
 		if err := r.simpleDict(modSimpleRVA, keep); err != nil {
-			return nil, err
+			return out, err
 		}
 		_, objRVA, err := r.location(infoRVA + 20)
 		if err != nil {
-			return nil, err
+			return out, err
 		}
 		if err := r.annotationObjects(objRVA, keep); err != nil {
-			return nil, err
+			return out, err
 		}
 	}
 	return out, nil

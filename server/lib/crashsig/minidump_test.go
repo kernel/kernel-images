@@ -131,6 +131,7 @@ func TestAnnotationsSkipEmptyModuleEntries(t *testing.T) {
 	// as if it pointed at offset 0 would take 0x7fffffff, at offset 24, as an
 	// annotation list address.
 	b := make([]byte, 128)
+	binary.LittleEndian.PutUint32(b, crashpadInfoVersion)
 	binary.LittleEndian.PutUint32(b[24:], 0x7fffffff)
 	binary.LittleEndian.PutUint32(b[48:], 64)
 	binary.LittleEndian.PutUint32(b[64:], 1)
@@ -192,4 +193,48 @@ func TestModulesIgnoreOversizedCodeView(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, mods, 1)
 	assert.Empty(t, mods[0].buildID)
+}
+
+// streamRVA returns where a stream starts in a dump.
+func streamRVA(t *testing.T, b []byte, typ uint32) uint32 {
+	t.Helper()
+	n := binary.LittleEndian.Uint32(b[8:])
+	dir := binary.LittleEndian.Uint32(b[12:])
+	for i := range n {
+		off := dir + i*12
+		if binary.LittleEndian.Uint32(b[off:]) == typ {
+			return binary.LittleEndian.Uint32(b[off+8:])
+		}
+	}
+	t.Fatalf("stream %#x not found", typ)
+	return 0
+}
+
+func TestParseKeepsStackWhenAnnotationsAreBad(t *testing.T) {
+	t.Parallel()
+	b := bytes.Clone(fixture(t, "renderer-segv"))
+	binary.LittleEndian.PutUint32(b[streamRVA(t, b, streamCrashpadInfo):], 99)
+	s, err := Parse(b)
+	require.NoError(t, err)
+	assert.EqualValues(t, 11, s.Signal)
+	assert.Equal(t, "chromium+0x87c22c0", s.FrameStrings()[0])
+	assert.Empty(t, s.ProcessType, "an unread ptype is not reported as the browser")
+	assert.Empty(t, s.OriginHost)
+}
+
+func TestParseSkipsEmptyStreams(t *testing.T) {
+	t.Parallel()
+	b := bytes.Clone(fixture(t, "renderer-segv"))
+	n := binary.LittleEndian.Uint32(b[8:])
+	dir := binary.LittleEndian.Uint32(b[12:])
+	for i := range n {
+		off := dir + i*12
+		if binary.LittleEndian.Uint32(b[off:]) == streamCrashpadInfo {
+			binary.LittleEndian.PutUint64(b[off+4:], 0)
+		}
+	}
+	s, err := Parse(b)
+	require.NoError(t, err)
+	assert.EqualValues(t, 11, s.Signal)
+	assert.Empty(t, s.ProcessType)
 }

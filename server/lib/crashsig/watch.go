@@ -15,12 +15,15 @@ import (
 	"github.com/fsnotify/fsnotify"
 )
 
-// DefaultDirs are the crashpad databases Chromium uses in the images: the
-// Chromium build's and Chrome for Testing's. Uploads are off, so every report
-// stays in <dir>/pending until the VM is gone.
+// DefaultDirs are the crashpad databases Chromium can use in the images: the
+// Chromium build's and Chrome for Testing's, for a browser run as kernel or as
+// root. Uploads are off, so every report stays in <dir>/pending until the VM is
+// gone.
 var DefaultDirs = []string{
 	"/home/kernel/.config/chromium/Crash Reports",
 	"/home/kernel/.config/google-chrome-for-testing/Crash Reports",
+	"/root/.config/chromium/Crash Reports",
+	"/root/.config/google-chrome-for-testing/Crash Reports",
 }
 
 const (
@@ -37,8 +40,8 @@ const (
 	// maxAttempts retries a dump that fails to parse, in case it was still
 	// being written.
 	maxAttempts = 3
-	// pollInterval is how often a crash directory that doesn't exist yet is
-	// looked for. Polling stops once one is watched.
+	// pollInterval is how often the crash directories are looked for until one
+	// exists. A VM runs one browser, so polling stops once one is watched.
 	pollInterval = 5 * time.Second
 )
 
@@ -93,17 +96,20 @@ func (w *Watcher) Run(ctx context.Context) error {
 	}
 	defer fsw.Close()
 
-	watched := ""
+	watched := make(map[string]bool, len(w.dirs))
 	baselined := make(map[string]bool, len(w.dirs))
 	queue := make(map[string]*queued)
 
-	// tryWatch starts watching the first crash directory that exists. At
-	// startup its existing reports are baselined; a directory that appears
-	// later was created by a Chromium launched after this process, so its
-	// reports are all new.
+	// tryWatch watches every crash directory that exists and isn't watched
+	// yet. At startup its existing reports are baselined; a directory that
+	// appears later was created by a Chromium launched after this process, so
+	// its reports are all new.
 	tryWatch := func(startup bool) {
 		for _, dir := range w.dirs {
 			pending := filepath.Join(dir, "pending")
+			if watched[pending] {
+				continue
+			}
 			if fi, err := os.Stat(pending); err != nil || !fi.IsDir() {
 				continue
 			}
@@ -111,24 +117,28 @@ func (w *Watcher) Run(ctx context.Context) error {
 				w.log.Warn("crash signatures: watch crash reports", "dir", pending, "err", err)
 				continue
 			}
-			watched = pending
+			watched[pending] = true
 			names, err := dumpNames(pending)
 			if err != nil {
 				w.log.Warn("crash signatures: list crash reports", "dir", pending, "err", err)
 			}
+			baseline := startup && !baselined[pending]
 			for _, name := range names {
-				if startup && !baselined[pending] {
+				if baseline {
 					w.seen[reportID(name)] = struct{}{}
 					continue
 				}
 				queue[filepath.Join(pending, name)] = &queued{lastEvent: w.now()}
 			}
 			baselined[pending] = true
-			return
+			w.log.Info("crash signatures: watching crash reports", "dir", pending, "existing_reports", len(names), "baselined", baseline)
 		}
 	}
 
 	tryWatch(true)
+	if len(watched) == 0 {
+		w.log.Info("crash signatures: no crash report directory yet, checking periodically", "dirs", w.dirs)
+	}
 	poll := time.NewTicker(w.pollEvery)
 	defer poll.Stop()
 	var drain <-chan time.Time
@@ -138,7 +148,7 @@ func (w *Watcher) Run(ctx context.Context) error {
 			drain = time.After(settle)
 		}
 		var pollC <-chan time.Time
-		if watched == "" {
+		if len(watched) == 0 {
 			pollC = poll.C
 		}
 		select {
@@ -150,9 +160,9 @@ func (w *Watcher) Run(ctx context.Context) error {
 			if !ok {
 				return nil
 			}
-			if ev.Name == watched && ev.Has(fsnotify.Remove|fsnotify.Rename) {
-				_ = fsw.Remove(watched)
-				watched = ""
+			if watched[ev.Name] && ev.Has(fsnotify.Remove|fsnotify.Rename) {
+				_ = fsw.Remove(ev.Name)
+				delete(watched, ev.Name)
 				continue
 			}
 			if ev.Has(fsnotify.Create|fsnotify.Write) && strings.HasSuffix(ev.Name, ".dmp") {
