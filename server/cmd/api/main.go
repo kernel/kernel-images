@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -28,6 +29,7 @@ import (
 	"github.com/kernel/kernel-images/server/cmd/api/api"
 	"github.com/kernel/kernel-images/server/cmd/config"
 	"github.com/kernel/kernel-images/server/lib/chromedriverproxy"
+	"github.com/kernel/kernel-images/server/lib/crashsig"
 	"github.com/kernel/kernel-images/server/lib/devtoolsproxy"
 	"github.com/kernel/kernel-images/server/lib/egresspolicy"
 	"github.com/kernel/kernel-images/server/lib/events"
@@ -159,6 +161,16 @@ func main() {
 		metro:        config.MetroName,
 		metroAPIURL:  config.MetroAPIBaseURL,
 	}, slogger)
+
+	// Chrome crash signatures go to this server's log, which reaches the VM
+	// log stream. The parser reads x86-64 Linux minidumps only.
+	if config.CrashSignatures && runtime.GOOS == "linux" && runtime.GOARCH == "amd64" {
+		go func() {
+			if err := crashsig.NewWatcher(crashsig.DefaultDirs, identity, slogger).Run(ctx); err != nil {
+				slogger.Error("crash signatures disabled", "err", err)
+			}
+		}()
+	}
 
 	// Storage posts to the metro-api relay with the instance JWT, and the relay
 	// appends to this instance's stream. Without a relay path storage is off.

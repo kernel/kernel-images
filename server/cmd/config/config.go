@@ -43,6 +43,10 @@ type Config struct {
 	DevToolsProxyPort int  `envconfig:"DEVTOOLS_PROXY_PORT" default:"9222"`
 	LogCDPMessages    bool `envconfig:"LOG_CDP_MESSAGES" default:"false"`
 
+	// Log a content-free signature line for each Chrome crash report written
+	// while the server runs. Idle until a crash; set false to turn it off.
+	CrashSignatures bool `envconfig:"CRASH_SIGNATURES" default:"true"`
+
 	// How long to wait after the last active request before re-enabling scale-to-zero.
 	ScaleToZeroCooldown time.Duration `envconfig:"SCALE_TO_ZERO_COOLDOWN" default:"1s"`
 
@@ -118,6 +122,7 @@ func (c *Config) LogValue() slog.Value {
 		slog.String("ffmpeg_path", c.PathToFFmpeg),
 		slog.Int("devtools_proxy_port", c.DevToolsProxyPort),
 		slog.Bool("log_cdp_messages", c.LogCDPMessages),
+		slog.Bool("crash_signatures", c.CrashSignatures),
 		slog.Duration("scale_to_zero_cooldown", c.ScaleToZeroCooldown),
 		slog.Int("chromedriver_proxy_port", c.ChromeDriverProxyPort),
 		slog.String("chromedriver_upstream_addr", c.ChromeDriverUpstreamAddr),
