@@ -222,3 +222,22 @@ func TestWatcherWatchesEveryExistingDirectory(t *testing.T) {
 	rec := waitFor(t, sink, "browser crash signature", 1)[0]
 	assert.Equal(t, "in-second", rec["report_id"])
 }
+
+func TestWatcherRewatchesRecreatedDirectory(t *testing.T) {
+	t.Parallel()
+	first, second := t.TempDir(), t.TempDir()
+	for _, dir := range []string{first, second} {
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, "pending"), 0o700))
+	}
+	sink := startWatcher(t, []string{first, second})
+	waitFor(t, sink, "crash signatures: watching crash reports", 2)
+
+	require.NoError(t, os.RemoveAll(filepath.Join(second, "pending")))
+	time.Sleep(100 * time.Millisecond)
+	require.NoError(t, os.MkdirAll(filepath.Join(second, "pending"), 0o700))
+	waitFor(t, sink, "crash signatures: watching crash reports", 3)
+
+	writeReport(t, second, "after-recreate", fixture(t, "gpu-segv"))
+	rec := waitFor(t, sink, "browser crash signature", 1)[0]
+	assert.Equal(t, "after-recreate", rec["report_id"])
+}

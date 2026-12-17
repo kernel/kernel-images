@@ -41,7 +41,8 @@ const (
 	// being written.
 	maxAttempts = 3
 	// pollInterval is how often the crash directories are looked for until one
-	// exists. A VM runs one browser, so polling stops once one is watched.
+	// exists, or while a watched one is missing. A VM runs one browser, so
+	// otherwise polling stops once one is watched.
 	pollInterval = 5 * time.Second
 )
 
@@ -97,6 +98,9 @@ func (w *Watcher) Run(ctx context.Context) error {
 	defer fsw.Close()
 
 	watched := make(map[string]bool, len(w.dirs))
+	// lost holds watched directories that were removed, looked for again
+	// until they come back.
+	lost := make(map[string]bool, len(w.dirs))
 	baselined := make(map[string]bool, len(w.dirs))
 	queue := make(map[string]*queued)
 
@@ -118,6 +122,7 @@ func (w *Watcher) Run(ctx context.Context) error {
 				continue
 			}
 			watched[pending] = true
+			delete(lost, pending)
 			names, err := dumpNames(pending)
 			if err != nil {
 				w.log.Warn("crash signatures: list crash reports", "dir", pending, "err", err)
@@ -148,7 +153,7 @@ func (w *Watcher) Run(ctx context.Context) error {
 			drain = time.After(settle)
 		}
 		var pollC <-chan time.Time
-		if len(watched) == 0 {
+		if len(watched) == 0 || len(lost) > 0 {
 			pollC = poll.C
 		}
 		select {
@@ -163,6 +168,7 @@ func (w *Watcher) Run(ctx context.Context) error {
 			if watched[ev.Name] && ev.Has(fsnotify.Remove|fsnotify.Rename) {
 				_ = fsw.Remove(ev.Name)
 				delete(watched, ev.Name)
+				lost[ev.Name] = true
 				continue
 			}
 			if ev.Has(fsnotify.Create|fsnotify.Write) && strings.HasSuffix(ev.Name, ".dmp") {
