@@ -636,6 +636,9 @@ func (s *ApiService) restartChromiumAndWait(ctx context.Context, operation strin
 	log := logger.FromContext(ctx)
 	start := time.Now()
 
+	s.pauseLocationForChromiumRestart()
+	defer s.resumeLocationAfterChromiumRestart()
+
 	log.Info("restarting chromium via supervisorctl", "operation", operation)
 	if err := s.stopChromium(ctx); err != nil {
 		return err

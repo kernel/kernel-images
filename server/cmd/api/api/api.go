@@ -94,10 +94,12 @@ type ApiService struct {
 	browserLocationApplyMu   sync.Mutex
 	browserLocationReconcile func(context.Context, oapi.BrowserLocationBundle)
 	browserLocation          struct {
+		paused        bool // managed stop/start; accept requests but defer live reconciliation
 		accepted      *oapi.BrowserLocationBundle
 		applied       *oapi.BrowserLocationBundle
 		components    oapi.BrowserLocationComponents
 		lastError     string
+		rejected      bool // invalid parameters after native generation recovery
 		cancel        context.CancelFunc
 		acceptedCount atomic.Uint64
 		appliedCount  atomic.Uint64
@@ -257,10 +259,7 @@ func New(
 		lifecycleCancel:   cancel,
 	}
 	s.playwrightExecutors = newPlaywrightExecutorManager(cdpPlaywrightExecutorTabs{withCDP: s.withCDPClient})
-	if err := s.initializeBrowserLocation(); err != nil {
-		cancel()
-		return nil, err
-	}
+	s.initializeBrowserLocation()
 	return s, nil
 }
 

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"flag"
 	"fmt"
 	"net"
@@ -35,13 +36,6 @@ func main() {
 	chromiumPath := flag.String("chromium", "chromium", "Chromium binary path (default: chromium)")
 	runtimeFlagsPath := flag.String("runtime-flags", "/chromium/flags", "Path to runtime flags overlay file")
 	flag.Parse()
-
-	accepted := acceptedLocation(os.ReadFile)
-	if err := applyStartupTimezone(startupTimezone(os.Getenv, accepted)); err != nil {
-		fmt.Fprintf(os.Stderr, "failed to initialize browser timezone: %v\n", err)
-		os.Exit(1)
-	}
-	_ = os.Unsetenv("TZ")
 
 	// Clean up stale lock file from previous SIGKILL termination
 	// Chromium creates this lock and doesn't clean it up when killed
@@ -91,6 +85,11 @@ func main() {
 	final := chromiumflags.MergeFlagsWithRuntimeTokens(baseFlags, runtimeTokens)
 	final = chromiumflags.TranslateKernelDisableFeatures(final)
 	final = withDefaultPrivateNetworkBypass(final)
+	accepted := browserlocation.LoadState(os.ReadFile).StartupLocation()
+	if err := applyStartupTimezone(startupTimezone(os.Getenv, accepted)); err != nil {
+		fmt.Fprintf(os.Stderr, "failed to initialize browser timezone: %v\n", err)
+		os.Exit(1)
+	}
 	final = withAcceptedLanguages(final, accepted)
 	if !*headless {
 		if w, h, ok := x11.RootSize(":1", 2*time.Second); ok {
@@ -121,7 +120,15 @@ func main() {
 	// Prepare environment. PULSE_SERVER/PULSE_SINK route chromium's audio into the
 	// recorder's sink; the root path below relies on this inherited env, while the
 	// non-root path re-asserts them in its runuser env allowlist.
-	env := withoutEnvironmentVariable(os.Environ(), "TZ")
+	env := withoutEnvironmentVariable(withoutEnvironmentVariable(os.Environ(), "TZ"), locationSeedEnv)
+	seed, err := locationSeed(accepted)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	if seed != "" {
+		env = append(env, seed)
+	}
 	env = append(env,
 		"DISPLAY=:1",
 		"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket",
@@ -166,8 +173,11 @@ func main() {
 		"XDG_CONFIG_HOME=/home/kernel/.config",
 		"XDG_CACHE_HOME=/home/kernel/.cache",
 		"HOME=/home/kernel",
-		*chromiumPath,
 	}
+	if seed != "" {
+		inner = append(inner, seed)
+	}
+	inner = append(inner, *chromiumPath)
 	inner = append(inner, chromiumArgs...)
 	argv := append([]string{filepath.Base(runuserPath), "-u", "kernel", "--"}, inner...)
 	if err := syscall.Exec(runuserPath, argv, env); err != nil {
@@ -293,14 +303,19 @@ func withoutEnvironmentVariable(env []string, key string) []string {
 	return out
 }
 
-// acceptedLocation is the location the image API accepted, or nil before the
-// first.
-func acceptedLocation(readFile func(string) ([]byte, error)) *browserlocation.AcceptedLocation {
-	data, err := readFile(browserlocation.StatePath())
-	if err != nil {
-		return nil
+const locationSeedEnv = "KERNEL_SESSION_LOCATION"
+
+func locationSeed(location *browserlocation.AcceptedLocation) (string, error) {
+	if location == nil {
+		return "", nil
 	}
-	return browserlocation.ReadAccepted(data)
+	data, err := json.Marshal(struct {
+		Generation      int64  `json:"generation"`
+		Locale          string `json:"locale"`
+		AcceptLanguages string `json:"acceptLanguages"`
+		Timezone        string `json:"timezone"`
+	}{location.Generation, location.Locale, strings.Join(location.Languages, ","), browserlocation.HostTimeZone(location.TimeZone)})
+	return locationSeedEnv + "=" + string(data), err
 }
 
 // startupTimezone prefers the bundle the image API accepted, so a restarted
@@ -317,10 +332,7 @@ func startupTimezone(getenv func(string) string, accepted *browserlocation.Accep
 
 // withAcceptedLanguages replaces the languages flag with the accepted
 // location's, so a restarted Chromium sends the session's Accept-Language and
-// navigator.languages from its first request. Its Intl locale isn't set here:
-// on Linux Chromium ignores --lang and resolves its locale from the
-// environment to one it ships translations for, so the image applies the
-// locale once Chromium is up.
+// navigator.languages from its first request.
 func withAcceptedLanguages(flags []string, accepted *browserlocation.AcceptedLocation) []string {
 	if accepted == nil || len(accepted.Languages) == 0 {
 		return flags

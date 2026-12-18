@@ -239,6 +239,9 @@ type chromiumConfigureExtensionInstaller func() (string, error)
 type chromiumConfigurePostRestartCheck func() oapi.ChromiumConfigureResponseObject
 
 func (s *ApiService) chromiumConfigureRestart(ctx context.Context, st *chromiumConfigureState, spec startURLParsed, installExtensions chromiumConfigureExtensionInstaller, postRestartCheck chromiumConfigurePostRestartCheck) (resp oapi.ChromiumConfigureResponseObject) {
+	s.pauseLocationForChromiumRestart()
+	defer s.resumeLocationAfterChromiumRestart()
+
 	var stoppedRecordings []stoppedRecordingInfo
 	chromiumStopped := false
 	restartAfterStop := func() error {
@@ -252,6 +255,7 @@ func (s *ApiService) chromiumConfigureRestart(ctx context.Context, st *chromiumC
 		// Running without its location is still running: recovery must not
 		// start it again, and the request fails before navigating.
 		chromiumStopped = false
+		s.resumeLocationAfterChromiumRestart()
 		return err
 	}
 	defer func() {
