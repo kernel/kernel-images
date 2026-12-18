@@ -93,7 +93,9 @@ func main() {
 	final = withDefaultPrivateNetworkBypass(final)
 	final = withAcceptedLanguages(final, accepted)
 	if !*headless {
-		if w, h, ok := x11.RootSize(":1", 2*time.Second); ok {
+		if x, y, w, h, ok := x11.WorkArea(":1", 2*time.Second); ok {
+			final = withSeededRestoreWorkArea(final, x, y, w, h)
+		} else if w, h, ok := x11.RootSize(":1", 2*time.Second); ok {
 			final = withSeededRestoreBounds(final, w, h)
 		}
 	}
@@ -199,6 +201,10 @@ func withDefaultPrivateNetworkBypass(flags []string) []string {
 // geometry, and --kiosk is left alone: kiosk runs fullscreen and must never
 // receive normal-state bounds.
 func withSeededRestoreBounds(flags []string, width, height int) []string {
+	return withSeededRestoreWorkArea(flags, 0, 0, width, height)
+}
+
+func withSeededRestoreWorkArea(flags []string, x, y, width, height int) []string {
 	if width <= 0 || height <= 0 {
 		return flags
 	}
@@ -219,7 +225,7 @@ func withSeededRestoreBounds(flags []string, width, height int) []string {
 	}
 	return append(flags,
 		fmt.Sprintf("--window-size=%d,%d", width, height),
-		"--window-position=0,0",
+		fmt.Sprintf("--window-position=%d,%d", x, y),
 	)
 }
 
