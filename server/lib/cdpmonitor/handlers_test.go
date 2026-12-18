@@ -407,6 +407,27 @@ func TestNetworkEvents(t *testing.T) {
 	})
 }
 
+func TestProxyErrorOriginStreamReset(t *testing.T) {
+	collector := newEventCollector()
+	monitor := New(newTestUpstream(""), collector.publishFn(), 0, discardLogger, nil)
+	monitor.handleResponseReceived(cdpNetworkResponseReceivedParams{
+		RequestID: "req-reset",
+		Type:      "Document",
+		Response: cdpNetworkResponse{
+			Status:  502,
+			Headers: json.RawMessage(`{"X-Kernel-Proxy-Error":"origin_stream_reset"}`),
+		},
+	}, "sess")
+
+	require.Len(t, collector.events, 1)
+	event := collector.events[0]
+	require.Equal(t, EventProxyError, event.Type)
+	var data map[string]any
+	require.NoError(t, json.Unmarshal(event.Data, &data))
+	assert.Equal(t, "origin_stream_reset", data["code"])
+	assert.NotContains(t, data, "raw_code")
+}
+
 func TestProxyErrorUnknownCodesShareRateLimit(t *testing.T) {
 	collector := newEventCollector()
 	monitor := New(newTestUpstream(""), collector.publishFn(), 0, discardLogger, nil)
