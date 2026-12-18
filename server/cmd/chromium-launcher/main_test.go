@@ -216,3 +216,47 @@ func TestLaunchSeedUsesConfirmedRecordOnly(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildKernelExecEnv(t *testing.T) {
+	base := []string{
+		"PATH=/usr/bin",
+		"HOME=/root",
+		"USER=root",
+		"DISPLAY=:0",
+	}
+	seed := `KERNEL_SESSION_LOCATION={"generation":1,"locale":"en-GB"}`
+	got := buildKernelExecEnv(base, seed)
+
+	wantContains := []string{
+		"PATH=/usr/bin",
+		"HOME=/home/kernel",
+		"USER=kernel",
+		"LOGNAME=kernel",
+		"DISPLAY=:1",
+		"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket",
+		"PULSE_SERVER=" + pulseServer,
+		"PULSE_SINK=" + pulseSink,
+		"XDG_CONFIG_HOME=/home/kernel/.config",
+		"XDG_CACHE_HOME=/home/kernel/.cache",
+		seed,
+	}
+	for _, want := range wantContains {
+		found := false
+		for _, entry := range got {
+			if entry == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("expected env to contain %q, got %v", want, got)
+		}
+	}
+	for _, stale := range []string{"HOME=/root", "USER=root", "DISPLAY=:0"} {
+		for _, entry := range got {
+			if entry == stale {
+				t.Errorf("expected stale env %q to be overwritten, got %v", stale, got)
+			}
+		}
+	}
+}
