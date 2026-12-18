@@ -201,6 +201,19 @@ func TestLocationPutExcludesManagedRestartUntilSaved(t *testing.T) {
 	require.FileExists(t, service.browserLocationStatePath())
 }
 
+func TestLocationPutCannotOutliveDeadlineWaitingForRestart(t *testing.T) {
+	service := newBrowserLocationStateService(t)
+	service.chromiumConfigMu.Lock()
+	defer service.chromiumConfigMu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	b := testLocationBundle(1)
+	resp, err := service.SetBrowserLocation(ctx, oapi.SetBrowserLocationRequestObject{Body: &b})
+	require.NoError(t, err)
+	require.IsType(t, oapi.SetBrowserLocation500JSONResponse{}, resp)
+	require.Nil(t, service.browserLocationSnapshot().Accepted)
+}
+
 func TestSetBrowserLocationPersistenceFailure(t *testing.T) {
 	stubLocaltime(t)
 	service := newBrowserLocationStateService(t)

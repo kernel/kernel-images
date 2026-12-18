@@ -544,7 +544,19 @@ func (s *ApiService) SetBrowserLocation(ctx context.Context, request oapi.SetBro
 	}
 	// A managed restart must not read the previous seed halfway through a PUT.
 	// Concurrent PUTs still supersede one another through generation ordering.
-	s.chromiumConfigMu.RLock()
+	ctx, cancel := context.WithTimeout(ctx, browserLocationApplyTimeout+time.Second)
+	defer cancel()
+	if !s.chromiumConfigMu.TryRLock() {
+		tick := time.NewTicker(25 * time.Millisecond)
+		defer tick.Stop()
+		for !s.chromiumConfigMu.TryRLock() {
+			select {
+			case <-ctx.Done():
+				return oapi.SetBrowserLocation500JSONResponse{Message: "location not accepted while browser configuration is busy; retry"}, nil
+			case <-tick.C:
+			}
+		}
+	}
 	defer s.chromiumConfigMu.RUnlock()
 	if err := ctx.Err(); err != nil {
 		return nil, err
