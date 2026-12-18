@@ -779,9 +779,8 @@ func (s *ApiService) startChromiumAndWait(ctx context.Context, operation string)
 	log := logger.FromContext(ctx)
 	start := time.Now()
 
-	prevUpstream := s.upstreamMgr.Current()
-	updates, cancelSub := s.upstreamMgr.Subscribe()
-	defer cancelSub()
+	restart := s.upstreamMgr.BeginRestart()
+	defer restart.Close()
 
 	errCh := make(chan error, 1)
 	doneCh := make(chan struct{})
@@ -804,7 +803,6 @@ func (s *ApiService) startChromiumAndWait(ctx context.Context, operation string)
 
 	for {
 		select {
-		case <-updates:
 		case <-ticker.C:
 		case err := <-errCh:
 			return err
@@ -816,7 +814,7 @@ func (s *ApiService) startChromiumAndWait(ctx context.Context, operation string)
 			log.Info("devtools not ready in time", "operation", operation, "elapsed", time.Since(start).String(), "supervisor_status", statusOut)
 			return fmt.Errorf("devtools not ready in time (chromium status: %s)", status)
 		}
-		if s.upstreamMgr.ProbeRestart(context.WithoutCancel(ctx), prevUpstream) {
+		if restart.Probe(context.WithoutCancel(ctx)) {
 			log.Info("devtools ready", "operation", operation, "elapsed", time.Since(start).String())
 			return s.afterChromiumStart(ctx)
 		}

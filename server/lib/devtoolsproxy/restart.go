@@ -9,16 +9,44 @@ import (
 	"github.com/kernel/kernel-images/server/lib/cdpclient"
 )
 
-// ProbeRestart verifies the new browser before publishing a directly discovered
-// URL to the proxy and its subscribers. The log watcher still handles initial
-// startup and restarts that weren't initiated by the API.
-func (u *UpstreamManager) ProbeRestart(ctx context.Context, previous string) bool {
-	current := u.Current()
-	candidate := current
-	if current == previous {
-		candidate = browserURL(ctx, previous)
+// Restart holds log announcements until the new browser answers CDP.
+// The API serializes managed restarts under chromiumConfigMu.
+type Restart struct {
+	manager  *UpstreamManager
+	previous string
+	hint     string // protected by manager.subsMu
+}
+
+// BeginRestart must be called before starting Chromium.
+func (u *UpstreamManager) BeginRestart() *Restart {
+	u.subsMu.Lock()
+	defer u.subsMu.Unlock()
+	u.restart = &Restart{manager: u, previous: u.Current()}
+	return u.restart
+}
+
+// Close restores log discovery if the start failed or timed out.
+func (r *Restart) Close() {
+	u := r.manager
+	u.subsMu.Lock()
+	defer u.subsMu.Unlock()
+	if u.restart == r {
+		u.restart = nil
 	}
-	if candidate == "" || candidate == previous {
+}
+
+// Probe keeps polling the browser port even if an intermediate log URL
+// disappeared before it could serve a command.
+func (r *Restart) Probe(ctx context.Context) bool {
+	u := r.manager
+	u.subsMu.Lock()
+	hint := r.hint
+	u.subsMu.Unlock()
+	candidate := browserURL(ctx, r.previous)
+	if candidate == "" {
+		candidate = hint
+	}
+	if candidate == "" || candidate == r.previous {
 		return false
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
@@ -32,7 +60,15 @@ func (u *UpstreamManager) ProbeRestart(ctx context.Context, previous string) boo
 		u.logger.Debug("browser version probe failed", "err", err)
 		return false
 	}
-	return u.publish(current, candidate)
+	u.subsMu.Lock()
+	defer u.subsMu.Unlock()
+	// A newer announcement during the round trip invalidates this probe.
+	if u.restart != r || (r.hint != hint && r.hint != candidate) {
+		return false
+	}
+	u.restart = nil
+	u.setCurrentLocked(candidate)
+	return true
 }
 
 func browserURL(ctx context.Context, previous string) string {

@@ -106,8 +106,9 @@ type UpstreamManager struct {
 	stopOnce   sync.Once
 	cancelTail context.CancelFunc
 
-	subsMu sync.Mutex
-	subs   map[chan string]struct{}
+	subsMu  sync.Mutex
+	restart *Restart
+	subs    map[chan string]struct{}
 }
 
 func NewUpstreamManager(logFilePath string, logger *slog.Logger) *UpstreamManager {
@@ -154,14 +155,23 @@ func (u *UpstreamManager) Current() string {
 	return val
 }
 
-// A probe can finish after a newer log notification. Never roll back the proxy.
 func (u *UpstreamManager) publish(prev, url string) bool {
 	u.subsMu.Lock()
 	defer u.subsMu.Unlock()
 	if current := u.Current(); current != prev {
 		return current == url
 	}
-	if url != "" && url != prev {
+	if u.restart != nil {
+		// A log line alone does not establish readiness during a managed restart.
+		u.restart.hint = url
+		return false
+	}
+	u.setCurrentLocked(url)
+	return true
+}
+
+func (u *UpstreamManager) setCurrentLocked(url string) {
+	if url != "" && url != u.Current() {
 		u.logger.Info("devtools upstream updated", slog.String("url", url))
 		u.currentURL.Store(url)
 		// Broadcast update to subscribers without blocking. If a subscriber's
@@ -185,7 +195,6 @@ func (u *UpstreamManager) publish(prev, url string) bool {
 			}
 		}
 	}
-	return true
 }
 
 // Subscribe returns a channel that receives new upstream URLs as they are discovered.
