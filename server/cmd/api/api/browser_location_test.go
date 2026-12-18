@@ -17,6 +17,7 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
+	"github.com/kernel/kernel-images/server/lib/browserlocation"
 	"github.com/kernel/kernel-images/server/lib/devtoolsproxy"
 	"github.com/kernel/kernel-images/server/lib/oapi"
 	"github.com/stretchr/testify/assert"
@@ -103,7 +104,7 @@ func TestBrowserLocationStateSurvivesAPIRestart(t *testing.T) {
 
 	restored := &ApiService{lifecycleCtx: service.lifecycleCtx}
 	restored.browserLocationReconcile = func(context.Context, oapi.BrowserLocationBundle) {}
-	require.NoError(t, restored.initializeBrowserLocation())
+	restored.initializeBrowserLocation()
 	status := restored.browserLocationSnapshot()
 	require.NotNil(t, status.Accepted)
 	assert.Equal(t, bundle, *status.Accepted)
@@ -160,20 +161,21 @@ func TestOnlyCurrentConfirmationChangesLocationFile(t *testing.T) {
 	_, err := os.Stat(service.browserLocationStatePath())
 	require.ErrorIs(t, err, os.ErrNotExist)
 	service.confirmBrowserLocation(context.Background(), one, time.Now())
-	read := func() browserLocationDurableState {
+	read := func() browserlocation.State {
 		t.Helper()
 		data, err := os.ReadFile(service.browserLocationStatePath())
 		require.NoError(t, err)
-		var saved browserLocationDurableState
+		var saved browserlocation.State
 		require.NoError(t, json.Unmarshal(data, &saved))
 		return saved
 	}
-	require.Equal(t, browserLocationDurableState{Accepted: &one, Confirmed: true}, read())
+	require.True(t, read().Confirmed)
+	require.Equal(t, &one, locationBundle(read().Accepted))
 	require.NoError(t, service.acceptBrowserLocation(two))
-	require.Equal(t, &one, read().Accepted)
+	require.Equal(t, &one, locationBundle(read().Accepted))
 	service.confirmBrowserLocation(context.Background(), two, time.Now())
 	service.confirmBrowserLocation(context.Background(), one, time.Now())
-	require.Equal(t, &two, read().Accepted)
+	require.Equal(t, &two, locationBundle(read().Accepted))
 }
 
 func TestLocationPutExcludesManagedRestartUntilSaved(t *testing.T) {
@@ -584,12 +586,8 @@ func TestReapplyBrowserLocationAfterRestart(t *testing.T) {
 	assert.Zero(t, sets.Load(), "nothing to apply before a location is accepted")
 
 	bundle := testLocationBundle(1)
-	require.NoError(t, service.acceptBrowserLocation(bundle))
-	service.browserLocationMu.Lock()
-	service.browserLocation.cancel()
-	previous := bundle
-	service.browserLocation.applied = &previous
-	service.browserLocationMu.Unlock()
+	require.IsType(t, oapi.SetBrowserLocation200JSONResponse{}, service.applyBrowserLocation(context.Background(), bundle))
+	service.pauseLocationForChromiumStart()
 	sent := sets.Load()
 
 	require.NoError(t, service.reapplyBrowserLocation(context.Background()))
@@ -609,7 +607,9 @@ func TestReapplyBrowserLocationAfterRestart(t *testing.T) {
 // navigate: Chromium alone starts with the region's Intl locale.
 func TestReapplyBrowserLocationReportsFailure(t *testing.T) {
 	service := newBrowserLocationStateService(t)
-	require.NoError(t, service.acceptBrowserLocation(testLocationBundle(1)))
+	bundle := testLocationBundle(1)
+	require.NoError(t, service.acceptBrowserLocation(bundle))
+	service.confirmBrowserLocation(context.Background(), bundle, time.Now())
 	service.browserLocationReconcile = func(context.Context, oapi.BrowserLocationBundle) {
 		service.browserLocationMu.Lock()
 		defer service.browserLocationMu.Unlock()
@@ -676,6 +676,39 @@ func TestValidateBrowserLocationBundleCapsGeneration(t *testing.T) {
 	if _, err := os.Stat("/usr/share/zoneinfo/Etc/UTC"); err != nil {
 		t.Skip("zoneinfo unavailable")
 	}
-	require.NoError(t, validateBrowserLocationBundle(decodeLocationBundle(t, fmt.Sprintf(`{"generation":%d,"timezone":"Etc/UTC","locale":"en-US","languages":["en-US"]}`, uint64(maxBrowserLocationGeneration)))))
-	assert.Error(t, validateBrowserLocationBundle(decodeLocationBundle(t, fmt.Sprintf(`{"generation":%d,"timezone":"Etc/UTC","locale":"en-US","languages":["en-US"]}`, uint64(maxBrowserLocationGeneration)+1))))
+	require.NoError(t, validateBrowserLocationBundle(decodeLocationBundle(t, fmt.Sprintf(`{"generation":%d,"timezone":"Etc/UTC","locale":"en-US","languages":["en-US"]}`, uint64(browserlocation.MaxGeneration)))))
+	assert.Error(t, validateBrowserLocationBundle(decodeLocationBundle(t, fmt.Sprintf(`{"generation":%d,"timezone":"Etc/UTC","locale":"en-US","languages":["en-US"]}`, uint64(browserlocation.MaxGeneration)+1))))
+}
+
+func TestInvalidLocationRecordDoesNotPreventAPIStartup(t *testing.T) {
+	for _, data := range []string{`{"confirmed":`, `{"confirmed":true,"accepted":{"generation":1,"locale":"en-GB","languages":[],"timezone":"UTC"}}`} {
+		service := newBrowserLocationStateService(t)
+		require.NoError(t, os.WriteFile(service.browserLocationStatePath(), []byte(data), 0600))
+		service.initializeBrowserLocation()
+		require.Nil(t, service.browserLocationSnapshot().Accepted)
+		require.NoError(t, service.reapplyBrowserLocation(context.Background()))
+	}
+}
+
+func TestRestartConfirmsSavedLocationWithoutCompletingPendingPUT(t *testing.T) {
+	stubLocaltime(t)
+	service := newBrowserLocationStateService(t)
+	saved, pending := testLocationBundle(1), testLocationBundle(2)
+	fakeLocationChromium(t, service, func() map[string]any { return map[string]any{"renderersConverged": true} })
+	require.IsType(t, oapi.SetBrowserLocation200JSONResponse{}, service.applyBrowserLocation(context.Background(), saved))
+	service.browserLocationReconcile = func(context.Context, oapi.BrowserLocationBundle) {}
+	require.NoError(t, service.acceptBrowserLocation(pending))
+	service.chromiumConfigMu.Lock()
+	service.pauseLocationForChromiumStart()
+	service.observeChromiumUpstream(service.upstreamMgr.Current())
+	err := service.reapplyBrowserLocation(context.Background())
+	service.chromiumConfigMu.Unlock()
+	require.NoError(t, err)
+	status := service.browserLocationSnapshot()
+	require.Equal(t, &pending, status.Accepted)
+	require.Nil(t, status.Applied)
+	require.Equal(t, &saved, locationBundle(browserlocation.LoadState(os.ReadFile).StartupLocation()))
+	service.browserLocationReconcile = nil
+	require.IsType(t, oapi.SetBrowserLocation200JSONResponse{}, service.applyBrowserLocation(context.Background(), pending))
+	require.Equal(t, &pending, locationBundle(browserlocation.LoadState(os.ReadFile).StartupLocation()))
 }
