@@ -124,6 +124,10 @@ func TestDisplayResolutionChange(t *testing.T) {
 	client, err := c.APIClient()
 	require.NoError(t, err, "failed to create API client")
 
+	code, out, err := c.Exec(ctx, []string{"test", "-S", "/tmp/.X11-unix/X1"})
+	require.NoError(t, err)
+	require.Zero(t, code, "Xvfb must expose a filesystem socket across network namespaces: %s", out)
+
 	// Get initial Xvfb resolution
 	t.Log("getting initial Xvfb resolution")
 	initialWidth, initialHeight, err := getXvfbResolution(ctx, c)
