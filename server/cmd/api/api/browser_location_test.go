@@ -82,16 +82,16 @@ func testLocationBundle(generation int64) oapi.BrowserLocationBundle {
 func TestBrowserLocationGenerationOrdering(t *testing.T) {
 	service := newBrowserLocationStateService(t)
 	g1 := testLocationBundle(1)
-	require.NoError(t, service.acceptBrowserLocation(g1))
+	require.NoError(t, service.acceptBrowserLocation(context.Background(), g1))
 	g2 := testLocationBundle(2)
-	require.NoError(t, service.acceptBrowserLocation(g2))
+	require.NoError(t, service.acceptBrowserLocation(context.Background(), g2))
 
-	assert.ErrorIs(t, service.acceptBrowserLocation(g1), errStaleBrowserLocation)
-	require.NoError(t, service.acceptBrowserLocation(g2), "the accepted bundle can be resent to retry convergence")
+	assert.ErrorIs(t, service.acceptBrowserLocation(context.Background(), g1), errStaleBrowserLocation)
+	require.NoError(t, service.acceptBrowserLocation(context.Background(), g2), "the accepted bundle can be resent to retry convergence")
 	conflict := g2
 	conflict.Locale = "de-DE"
 	conflict.Languages = []string{"de-DE", "de"}
-	assert.ErrorIs(t, service.acceptBrowserLocation(conflict), errConflictBrowserLocation)
+	assert.ErrorIs(t, service.acceptBrowserLocation(context.Background(), conflict), errConflictBrowserLocation)
 	assert.Equal(t, g2, *service.browserLocationSnapshot().Accepted)
 }
 
@@ -121,7 +121,7 @@ func TestBrowserLocationReconcilesAfterChromiumRestart(t *testing.T) {
 	reconciled := make(chan oapi.BrowserLocationBundle, 4)
 	service.browserLocationReconcile = func(_ context.Context, bundle oapi.BrowserLocationBundle) { reconciled <- bundle }
 	bundle := testLocationBundle(1)
-	require.NoError(t, service.acceptBrowserLocation(bundle))
+	require.NoError(t, service.acceptBrowserLocation(context.Background(), bundle))
 	<-reconciled
 	go service.browserLocationLifecycleLoop()
 
@@ -157,7 +157,7 @@ func TestBrowserLocationReconcilesAfterChromiumRestart(t *testing.T) {
 func TestOnlyCurrentConfirmationChangesLocationFile(t *testing.T) {
 	service := newBrowserLocationStateService(t)
 	one, two := testLocationBundle(1), testLocationBundle(2)
-	require.NoError(t, service.acceptBrowserLocation(one))
+	require.NoError(t, service.acceptBrowserLocation(context.Background(), one))
 	_, err := os.Stat(service.browserLocationStatePath())
 	require.ErrorIs(t, err, os.ErrNotExist)
 	service.confirmBrowserLocation(context.Background(), one, time.Now())
@@ -171,7 +171,7 @@ func TestOnlyCurrentConfirmationChangesLocationFile(t *testing.T) {
 	}
 	require.True(t, read().Confirmed)
 	require.Equal(t, &one, locationBundle(read().Accepted))
-	require.NoError(t, service.acceptBrowserLocation(two))
+	require.NoError(t, service.acceptBrowserLocation(context.Background(), two))
 	require.Equal(t, &one, locationBundle(read().Accepted))
 	service.confirmBrowserLocation(context.Background(), two, time.Now())
 	service.confirmBrowserLocation(context.Background(), one, time.Now())
@@ -229,7 +229,7 @@ func TestSetBrowserLocationPersistenceFailure(t *testing.T) {
 // The API retries after a 409, so stale and conflicting bundles must report it.
 func TestSetBrowserLocationRejectsStaleGeneration(t *testing.T) {
 	service := newBrowserLocationStateService(t)
-	require.NoError(t, service.acceptBrowserLocation(testLocationBundle(2)))
+	require.NoError(t, service.acceptBrowserLocation(context.Background(), testLocationBundle(2)))
 	stale := testLocationBundle(1)
 
 	resp := service.applyBrowserLocation(context.Background(), stale)
@@ -323,7 +323,7 @@ func TestSetBrowserLocationReportsReplacedLocation(t *testing.T) {
 	newer := testLocationBundle(2)
 	service.browserLocationReconcile = func(_ context.Context, bundle oapi.BrowserLocationBundle) {
 		if bundle.Generation == 1 {
-			go func() { _ = service.acceptBrowserLocation(newer) }()
+			go func() { _ = service.acceptBrowserLocation(context.Background(), newer) }()
 		}
 	}
 	bundle := testLocationBundle(1)
@@ -336,7 +336,7 @@ func TestSetBrowserLocationReportsReplacedLocation(t *testing.T) {
 func TestGetBrowserLocationConfirmsAppliedWithChromium(t *testing.T) {
 	service := newBrowserLocationStateService(t)
 	bundle := testLocationBundle(1)
-	require.NoError(t, service.acceptBrowserLocation(bundle))
+	require.NoError(t, service.acceptBrowserLocation(context.Background(), bundle))
 	service.browserLocationMu.Lock()
 	applied := bundle
 	service.browserLocation.applied = &applied
@@ -447,7 +447,7 @@ func TestBrowserLocationReportsChromiumWithoutLocationCommands(t *testing.T) {
 	// state, fails once without retrying.
 	service.browserLocation.probedUpstream = ""
 	service.browserLocationReconcile = nil
-	require.NoError(t, service.acceptBrowserLocation(bundle))
+	require.NoError(t, service.acceptBrowserLocation(context.Background(), bundle))
 	require.Eventually(t, func() bool { return snapshotError(service) != "" }, 3*time.Second, 10*time.Millisecond)
 	assert.Equal(t, errBrowserLocationUnsupported.Error(), snapshotError(service))
 	attempts := commands.Load()
@@ -460,12 +460,12 @@ func TestBrowserLocationReportsChromiumWithoutLocationCommands(t *testing.T) {
 func TestBrowserLocationRetryClearsPreviousError(t *testing.T) {
 	service := newBrowserLocationStateService(t)
 	bundle := testLocationBundle(1)
-	require.NoError(t, service.acceptBrowserLocation(bundle))
+	require.NoError(t, service.acceptBrowserLocation(context.Background(), bundle))
 	service.browserLocationMu.Lock()
 	service.browserLocation.lastError = "browser location components have not converged"
 	service.browserLocationMu.Unlock()
 
-	require.NoError(t, service.acceptBrowserLocation(bundle))
+	require.NoError(t, service.acceptBrowserLocation(context.Background(), bundle))
 	assert.Empty(t, snapshotError(service))
 }
 
@@ -498,7 +498,7 @@ func TestBrowserLocationMovesAboveChromiumGeneration(t *testing.T) {
 	service.browserLocationReconcile = nil
 
 	bundle := testLocationBundle(2)
-	require.NoError(t, service.acceptBrowserLocation(bundle))
+	require.NoError(t, service.acceptBrowserLocation(context.Background(), bundle))
 	require.Eventually(t, func() bool { return getBrowserLocationStatus(t, service).Applied != nil }, 3*time.Second, 10*time.Millisecond)
 	mu.Lock()
 	assert.Equal(t, float64(8), held["generation"])
@@ -588,10 +588,15 @@ func TestReapplyBrowserLocationAfterRestart(t *testing.T) {
 	bundle := testLocationBundle(1)
 	require.IsType(t, oapi.SetBrowserLocation200JSONResponse{}, service.applyBrowserLocation(context.Background(), bundle))
 	service.pauseLocationForChromiumStart()
+	before, err := os.Stat(service.browserLocationStatePath())
+	require.NoError(t, err)
 	sent := sets.Load()
 
 	require.NoError(t, service.reapplyBrowserLocation(context.Background()))
 
+	after, err := os.Stat(service.browserLocationStatePath())
+	require.NoError(t, err)
+	require.True(t, os.SameFile(before, after), "restart must not replace the confirmed record")
 	assert.Greater(t, sets.Load(), sent, "the new Chromium must be sent the location")
 	assert.Equal(t, &bundle, service.browserLocationSnapshot().Applied)
 
@@ -608,15 +613,13 @@ func TestReapplyBrowserLocationAfterRestart(t *testing.T) {
 func TestReapplyBrowserLocationReportsFailure(t *testing.T) {
 	service := newBrowserLocationStateService(t)
 	bundle := testLocationBundle(1)
-	require.NoError(t, service.acceptBrowserLocation(bundle))
+	require.NoError(t, service.acceptBrowserLocation(context.Background(), bundle))
 	service.confirmBrowserLocation(context.Background(), bundle, time.Now())
-	service.browserLocationReconcile = func(context.Context, oapi.BrowserLocationBundle) {
-		service.browserLocationMu.Lock()
-		defer service.browserLocationMu.Unlock()
-		service.browserLocation.lastError = "browser location components have not converged"
-	}
-
-	require.ErrorIs(t, service.reapplyBrowserLocation(context.Background()), errBrowserLocationNotRestored)
+	stubLocaltime(t)
+	fakeLocationChromium(t, service, func() map[string]any { return map[string]any{"renderersConverged": false} })
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	require.ErrorIs(t, service.reapplyBrowserLocation(ctx), errBrowserLocationNotRestored)
 }
 
 // A renderer pending when the location applied that then reports it didn't
@@ -694,16 +697,25 @@ func TestRestartConfirmsSavedLocationWithoutCompletingPendingPUT(t *testing.T) {
 	stubLocaltime(t)
 	service := newBrowserLocationStateService(t)
 	saved, pending := testLocationBundle(1), testLocationBundle(2)
-	fakeLocationChromium(t, service, func() map[string]any { return map[string]any{"renderersConverged": true} })
+	var loseGeneration atomic.Bool
+	sets := fakeLocationChromium(t, service, func() map[string]any {
+		if loseGeneration.Swap(false) {
+			return map[string]any{"generation": 0}
+		}
+		return map[string]any{"renderersConverged": true}
+	})
 	require.IsType(t, oapi.SetBrowserLocation200JSONResponse{}, service.applyBrowserLocation(context.Background(), saved))
 	service.browserLocationReconcile = func(context.Context, oapi.BrowserLocationBundle) {}
-	require.NoError(t, service.acceptBrowserLocation(pending))
+	require.NoError(t, service.acceptBrowserLocation(context.Background(), pending))
 	service.chromiumConfigMu.Lock()
 	service.pauseLocationForChromiumStart()
 	service.observeChromiumUpstream(service.upstreamMgr.Current())
+	sent := sets.Load()
+	loseGeneration.Store(true)
 	err := service.reapplyBrowserLocation(context.Background())
 	service.chromiumConfigMu.Unlock()
 	require.NoError(t, err)
+	require.GreaterOrEqual(t, sets.Load()-sent, int32(2), "startup confirmation did not retry")
 	status := service.browserLocationSnapshot()
 	require.Equal(t, &pending, status.Accepted)
 	require.Nil(t, status.Applied)
@@ -711,4 +723,73 @@ func TestRestartConfirmsSavedLocationWithoutCompletingPendingPUT(t *testing.T) {
 	service.browserLocationReconcile = nil
 	require.IsType(t, oapi.SetBrowserLocation200JSONResponse{}, service.applyBrowserLocation(context.Background(), pending))
 	require.Equal(t, &pending, locationBundle(browserlocation.LoadState(os.ReadFile).StartupLocation()))
+}
+
+func TestExpiredLocationPutDoesNotAcceptWhenLockIsAvailable(t *testing.T) {
+	service := newBrowserLocationStateService(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	bundle := testLocationBundle(1)
+	resp, err := service.SetBrowserLocation(ctx, oapi.SetBrowserLocationRequestObject{Body: &bundle})
+	require.NoError(t, err)
+	require.IsType(t, oapi.SetBrowserLocation500JSONResponse{}, resp)
+	require.Nil(t, service.browserLocationSnapshot().Accepted)
+}
+
+func TestLocationDeadlineDuringSupportProbeDoesNotAccept(t *testing.T) {
+	service := newBrowserLocationStateService(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	fakeChromium(t, service, func(string, map[string]any) map[string]any {
+		cancel()
+		return map[string]any{"result": map[string]any{}}
+	})
+	bundle := testLocationBundle(1)
+	resp, err := service.SetBrowserLocation(ctx, oapi.SetBrowserLocationRequestObject{Body: &bundle})
+	require.NoError(t, err)
+	require.IsType(t, oapi.SetBrowserLocation500JSONResponse{}, resp)
+	require.Nil(t, service.browserLocationSnapshot().Accepted)
+}
+
+func TestAlreadyConfirmedLocationDoesNotNeedAnotherWrite(t *testing.T) {
+	service := newBrowserLocationStateService(t)
+	b := testLocationBundle(1)
+	require.NoError(t, service.acceptBrowserLocation(context.Background(), b))
+	service.confirmBrowserLocation(context.Background(), b, time.Now())
+	before, err := os.Stat(service.browserLocationStatePath())
+	require.NoError(t, err)
+	restored := &ApiService{lifecycleCtx: service.lifecycleCtx}
+	restored.initializeBrowserLocation()
+	stubLocaltime(t)
+	fakeLocationChromium(t, restored, func() map[string]any { return map[string]any{"renderersConverged": true} })
+	restored.observeChromiumUpstream(restored.upstreamMgr.Current())
+	require.Eventually(t, func() bool { return restored.browserLocationSnapshot().Applied != nil }, time.Second, 10*time.Millisecond)
+	after, err := os.Stat(service.browserLocationStatePath())
+	require.NoError(t, err)
+	require.True(t, os.SameFile(before, after))
+}
+
+func TestNativeRejectionWaitsForAnotherPUTOrNewBrowser(t *testing.T) {
+	service := newBrowserLocationStateService(t)
+	var sets atomic.Int32
+	fakeChromium(t, service, func(method string, _ map[string]any) map[string]any {
+		if method == "Browser.setKernelBrowserLocation" {
+			sets.Add(1)
+			return map[string]any{"error": map[string]any{"code": -32602, "message": "unsupported locale"}}
+		}
+		return map[string]any{"result": map[string]any{"generation": 0}}
+	})
+	service.browserLocationReconcile = nil
+	upstream := service.upstreamMgr.Current()
+	service.observeChromiumUpstream(upstream)
+	b := testLocationBundle(1)
+	require.IsType(t, oapi.SetBrowserLocation500JSONResponse{}, service.applyBrowserLocation(context.Background(), b))
+	require.EqualValues(t, 1, sets.Load())
+	service.browserLocationMu.Lock()
+	service.browserLocation.lastAttempt = time.Now().Add(-time.Hour)
+	service.browserLocationMu.Unlock()
+	service.observeChromiumUpstream(upstream)
+	require.Contains(t, snapshotError(service), "unsupported locale")
+	require.IsType(t, oapi.SetBrowserLocation500JSONResponse{}, service.applyBrowserLocation(context.Background(), b))
+	require.EqualValues(t, 2, sets.Load())
 }
