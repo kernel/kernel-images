@@ -29,9 +29,21 @@ func (u *UpstreamManager) BeginRestart() *Restart {
 func (r *Restart) Close() {
 	u := r.manager
 	u.subsMu.Lock()
-	defer u.subsMu.Unlock()
-	if u.restart == r {
-		u.restart = nil
+	if u.restart != r {
+		u.subsMu.Unlock()
+		return
+	}
+	hint := r.hint
+	u.restart = nil
+	u.subsMu.Unlock()
+	// A failed supervisor command can still leave a running replacement. The
+	// watcher already consumed its announcement; don't wait for another one.
+	if hint != "" && responsive(context.Background(), hint) {
+		u.subsMu.Lock()
+		defer u.subsMu.Unlock()
+		if u.restart == nil && u.Current() == r.previous {
+			u.setCurrentLocked(hint)
+		}
 	}
 }
 
@@ -42,22 +54,17 @@ func (r *Restart) Probe(ctx context.Context) bool {
 	u.subsMu.Lock()
 	hint := r.hint
 	u.subsMu.Unlock()
-	candidate := browserURL(ctx, r.previous)
-	if candidate == "" {
+	// Follow a port change announced by Chromium rather than querying the
+	// previous port, which might still be serving a different browser.
+	address := hint
+	if address == "" {
+		address = r.previous
+	}
+	candidate := browserURL(ctx, address)
+	if candidate == "" || candidate == r.previous {
 		candidate = hint
 	}
-	if candidate == "" || candidate == r.previous {
-		return false
-	}
-	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	c, err := cdpclient.Dial(probeCtx, candidate)
-	if err != nil {
-		return false
-	}
-	defer c.Close()
-	if _, err := c.GetBrowserVersion(probeCtx); err != nil {
-		u.logger.Debug("browser version probe failed", "err", err)
+	if candidate == "" || candidate == r.previous || !responsive(ctx, candidate) {
 		return false
 	}
 	u.subsMu.Lock()
@@ -69,6 +76,18 @@ func (r *Restart) Probe(ctx context.Context) bool {
 	u.restart = nil
 	u.setCurrentLocked(candidate)
 	return true
+}
+
+func responsive(ctx context.Context, endpoint string) bool {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	c, err := cdpclient.Dial(ctx, endpoint)
+	if err != nil {
+		return false
+	}
+	defer c.Close()
+	_, err = c.GetBrowserVersion(ctx)
+	return err == nil
 }
 
 func browserURL(ctx context.Context, previous string) string {
@@ -88,10 +107,18 @@ func browserURL(ctx context.Context, previous string) string {
 }
 
 func (u *UpstreamManager) observeLog(ctx context.Context, lastLogged, endpoint string) {
+	u.subsMu.Lock()
 	current := u.Current()
 	if current == endpoint {
+		u.subsMu.Unlock()
 		return
 	}
+	if u.restart != nil {
+		u.restart.hint = endpoint
+		u.subsMu.Unlock()
+		return
+	}
+	u.subsMu.Unlock()
 	// Direct discovery can advance through several browsers while tail sleeps.
 	// Until tail catches up, only accept a conflicting line if Chrome confirms it.
 	base, _, ok := strings.Cut(current, "/devtools/browser/")
@@ -104,15 +131,15 @@ func (u *UpstreamManager) observeLog(ctx context.Context, lastLogged, endpoint s
 }
 
 func confirmLog(ctx context.Context, endpoint string) bool {
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	checkCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	for {
-		if live := browserURL(ctx, endpoint); live != "" {
+		if live := browserURL(checkCtx, endpoint); live != "" {
 			return live == endpoint
 		}
 		select {
-		case <-ctx.Done():
-			return false
+		case <-checkCtx.Done():
+			return responsive(ctx, endpoint)
 		case <-time.After(50 * time.Millisecond):
 		}
 	}

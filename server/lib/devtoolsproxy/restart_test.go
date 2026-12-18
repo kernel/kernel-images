@@ -65,13 +65,55 @@ func TestRestartConflictingLogDuringProbe(t *testing.T) {
 	require.Equal(t, base+"second", <-updates)
 }
 
-func TestFailedRestartReleasesLogWatcher(t *testing.T) {
-	mgr := NewUpstreamManager("", silentLogger())
-	mgr.setCurrent("ws://old")
-	restart := mgr.BeginRestart()
-	mgr.observeLog(t.Context(), "ws://old", "ws://pending")
-	require.Equal(t, "ws://old", mgr.Current())
-	restart.Close()
-	mgr.observeLog(t.Context(), "ws://pending", "ws://recovered")
-	require.Equal(t, "ws://recovered", mgr.Current())
+func TestRestartLogFallback(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/json/version", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) })
+	mux.HandleFunc("/devtools/browser/new", func(w http.ResponseWriter, r *http.Request) {
+		c, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.CloseNow()
+		var req struct {
+			ID     int
+			Method string
+		}
+		if wsjson.Read(r.Context(), c, &req) == nil && req.Method == "Browser.getVersion" {
+			_ = wsjson.Write(r.Context(), c, map[string]any{"id": req.ID, "result": map[string]string{"product": "Chrome/test"}})
+		}
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	base := "ws" + strings.TrimPrefix(srv.URL, "http") + "/devtools/browser/"
+	previous := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"webSocketDebuggerUrl":"ws://%s/devtools/browser/old"}`, r.Host)
+	}))
+	defer previous.Close()
+	for _, scenario := range []string{"failed start", "different port", "delayed log"} {
+		t.Run(scenario, func(t *testing.T) {
+			mgr := NewUpstreamManager("", silentLogger())
+			old := base + "old"
+			if scenario == "different port" {
+				old = "ws" + strings.TrimPrefix(previous.URL, "http") + "/devtools/browser/old"
+			}
+			mgr.setCurrent(old)
+			updates, cancel := mgr.Subscribe()
+			defer cancel()
+			restart := mgr.BeginRestart()
+			defer restart.Close()
+			mgr.observeLog(t.Context(), base+"older", base+"new")
+			require.Equal(t, old, mgr.Current())
+			require.Empty(t, updates)
+			if scenario == "failed start" {
+				restart.Close()
+			} else {
+				require.True(t, restart.Probe(t.Context()))
+			}
+			require.Equal(t, base+"new", mgr.Current())
+			require.Len(t, updates, 1)
+			require.Equal(t, base+"new", <-updates)
+			mgr.observeLog(t.Context(), base+"new", base+"recovered")
+			require.Equal(t, base+"recovered", mgr.Current())
+		})
+	}
 }
