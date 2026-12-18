@@ -106,7 +106,7 @@ type UpstreamManager struct {
 	stopOnce   sync.Once
 	cancelTail context.CancelFunc
 
-	subsMu sync.RWMutex
+	subsMu sync.Mutex
 	subs   map[chan string]struct{}
 }
 
@@ -154,15 +154,19 @@ func (u *UpstreamManager) Current() string {
 	return val
 }
 
-func (u *UpstreamManager) setCurrent(url string) {
-	prev := u.Current()
+// A probe can finish after a newer log notification. Never roll back the proxy.
+func (u *UpstreamManager) publish(prev, url string) bool {
+	u.subsMu.Lock()
+	defer u.subsMu.Unlock()
+	if current := u.Current(); current != prev {
+		return current == url
+	}
 	if url != "" && url != prev {
 		u.logger.Info("devtools upstream updated", slog.String("url", url))
 		u.currentURL.Store(url)
 		// Broadcast update to subscribers without blocking. If a subscriber's
 		// channel buffer (size 1) is full, replace the buffered value with the
 		// latest update to avoid dropping notifications entirely.
-		u.subsMu.RLock()
 		for ch := range u.subs {
 			select {
 			case ch <- url:
@@ -180,14 +184,14 @@ func (u *UpstreamManager) setCurrent(url string) {
 				}
 			}
 		}
-		u.subsMu.RUnlock()
 	}
+	return true
 }
 
 // Subscribe returns a channel that receives new upstream URLs as they are discovered.
 // The returned cancel function should be called to unsubscribe and release resources.
 func (u *UpstreamManager) Subscribe() (<-chan string, func()) {
-	// use channel size 1 to avoid setCurrent blocking/stalling on slow subscribers
+	// use channel size 1 to avoid publish blocking/stalling on slow subscribers
 	// also provides "latest-wins" semantics: only one notification can sit in the channel
 	ch := make(chan string, 1)
 	u.subsMu.Lock()
@@ -257,7 +261,7 @@ func (u *UpstreamManager) runTailOnce(ctx context.Context) {
 		}
 		line := scanner.Text()
 		if matches := devtoolsListeningRegexp.FindStringSubmatch(line); len(matches) == 2 {
-			u.setCurrent(matches[1])
+			u.observeLog(ctx, matches[1])
 		}
 	}
 	if err := scanner.Err(); err != nil && !errors.Is(err, context.Canceled) {

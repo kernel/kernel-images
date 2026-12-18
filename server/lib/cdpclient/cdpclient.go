@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -79,7 +80,9 @@ func BrowserWebSocketURL(ctx context.Context, versionURL string) (string, error)
 	if err != nil {
 		return "", err
 	}
-	resp, err := http.DefaultClient.Do(req)
+	// Discovery is local to the browser. Never follow redirects off its port.
+	client := http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	resp, err := client.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("get DevTools version: %w", err)
 	}
@@ -90,7 +93,7 @@ func BrowserWebSocketURL(ctx context.Context, versionURL string) (string, error)
 	var version struct {
 		WebSocketDebuggerURL string `json:"webSocketDebuggerUrl"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&version); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&version); err != nil {
 		return "", fmt.Errorf("decode DevTools version: %w", err)
 	}
 	if version.WebSocketDebuggerURL == "" {
