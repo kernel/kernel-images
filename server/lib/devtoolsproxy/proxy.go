@@ -106,9 +106,10 @@ type UpstreamManager struct {
 	stopOnce   sync.Once
 	cancelTail context.CancelFunc
 
-	subsMu  sync.Mutex
-	restart *Restart
-	subs    map[chan string]struct{}
+	subsMu      sync.Mutex
+	restart     *Restart
+	logSequence uint64 // includes announcements still being confirmed
+	subs        map[chan string]struct{}
 }
 
 func NewUpstreamManager(logFilePath string, logger *slog.Logger) *UpstreamManager {

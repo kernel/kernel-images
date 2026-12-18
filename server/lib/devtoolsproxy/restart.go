@@ -33,7 +33,7 @@ func (r *Restart) Close() {
 		u.subsMu.Unlock()
 		return
 	}
-	hint := r.hint
+	hint, seq := r.hint, u.logSequence
 	u.restart = nil
 	u.subsMu.Unlock()
 	// A failed supervisor command can still leave a running replacement. The
@@ -41,7 +41,7 @@ func (r *Restart) Close() {
 	if hint != "" && responsive(context.Background(), hint) {
 		u.subsMu.Lock()
 		defer u.subsMu.Unlock()
-		if u.restart == nil && u.Current() == r.previous {
+		if u.restart == nil && u.logSequence == seq && u.Current() == r.previous {
 			u.setCurrentLocked(hint)
 		}
 	}
@@ -54,17 +54,8 @@ func (r *Restart) Probe(ctx context.Context) bool {
 	u.subsMu.Lock()
 	hint := r.hint
 	u.subsMu.Unlock()
-	// Follow a port change announced by Chromium rather than querying the
-	// previous port, which might still be serving a different browser.
-	address := hint
-	if address == "" {
-		address = r.previous
-	}
-	candidate := browserURL(ctx, address)
-	if candidate == "" || candidate == r.previous {
-		candidate = hint
-	}
-	if candidate == "" || candidate == r.previous || !responsive(ctx, candidate) {
+	candidate := r.findBrowser(ctx, hint)
+	if candidate == "" {
 		return false
 	}
 	u.subsMu.Lock()
@@ -76,6 +67,33 @@ func (r *Restart) Probe(ctx context.Context) bool {
 	u.restart = nil
 	u.setCurrentLocked(candidate)
 	return true
+}
+
+// Prefer the announced listener, but don't let a dead intermediate browser
+// hide a new one on the original port. Check each listener at most once.
+func (r *Restart) findBrowser(ctx context.Context, hint string) string {
+	if hint != "" {
+		candidate := browserURL(ctx, hint)
+		if candidate == "" || candidate == r.previous {
+			candidate = hint
+		}
+		if candidate != r.previous && responsive(ctx, candidate) {
+			return candidate
+		}
+		if sameListener(hint, r.previous) {
+			return ""
+		}
+	}
+	candidate := browserURL(ctx, r.previous)
+	if candidate != "" && candidate != r.previous && responsive(ctx, candidate) {
+		return candidate
+	}
+	return ""
+}
+
+func sameListener(a, b string) bool {
+	base, _, ok := strings.Cut(a, "/devtools/browser/")
+	return ok && strings.HasPrefix(b, base+"/devtools/browser/")
 }
 
 func responsive(ctx context.Context, endpoint string) bool {
@@ -113,6 +131,9 @@ func (u *UpstreamManager) observeLog(ctx context.Context, lastLogged, endpoint s
 		u.subsMu.Unlock()
 		return
 	}
+	// Invalidate a failed start's recovery probe before dropping the lock
+	// for HTTP confirmation, not just when the log URL is published.
+	u.logSequence++
 	if u.restart != nil {
 		u.restart.hint = endpoint
 		u.subsMu.Unlock()
@@ -121,11 +142,8 @@ func (u *UpstreamManager) observeLog(ctx context.Context, lastLogged, endpoint s
 	u.subsMu.Unlock()
 	// Direct discovery can advance through several browsers while tail sleeps.
 	// Until tail catches up, only accept a conflicting line if Chrome confirms it.
-	base, _, ok := strings.Cut(current, "/devtools/browser/")
-	if current != lastLogged && ok && strings.HasPrefix(endpoint, base+"/devtools/browser/") {
-		if !confirmLog(ctx, endpoint) {
-			return
-		}
+	if current != "" && current != lastLogged && !confirmLog(ctx, endpoint) {
+		return
 	}
 	u.publish(current, endpoint)
 }
