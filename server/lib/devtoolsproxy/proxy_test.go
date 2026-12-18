@@ -980,7 +980,12 @@ func TestWebSocketProxyRejectsInternalLocationMethods(t *testing.T) {
 }
 
 func TestDelayedLogCannotRevertDiscoveredBrowser(t *testing.T) {
+	var calls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 		fmt.Fprintf(w, `{"webSocketDebuggerUrl":"ws://%s/devtools/browser/current"}`, r.Host)
 	}))
 	defer srv.Close()
@@ -989,8 +994,11 @@ func TestDelayedLogCannotRevertDiscoveredBrowser(t *testing.T) {
 	mgr.setCurrent(base + "current")
 	updates, cancel := mgr.Subscribe()
 	defer cancel()
-	mgr.observeLog(t.Context(), base+"old")
-	mgr.observeLog(t.Context(), base+"current")
+	mgr.observeLog(t.Context(), base+"older", base+"old")
+	mgr.observeLog(t.Context(), base+"old", base+"current")
+	if calls.Load() != 2 {
+		t.Fatal("did not retry failed version lookup")
+	}
 	if mgr.publish(base+"old", base+"older") {
 		t.Fatal("accepted a stale probe")
 	}

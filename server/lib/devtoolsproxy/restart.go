@@ -51,17 +51,33 @@ func browserURL(ctx context.Context, previous string) string {
 	return endpoint
 }
 
-func (u *UpstreamManager) observeLog(ctx context.Context, endpoint string) {
+func (u *UpstreamManager) observeLog(ctx context.Context, lastLogged, endpoint string) {
 	current := u.Current()
 	if current == endpoint {
 		return
 	}
-	// Two quick restarts can both finish before tail delivers the first URL.
+	// Direct discovery can advance through several browsers while tail sleeps.
+	// Until tail catches up, only accept a conflicting line if Chrome confirms it.
 	base, _, ok := strings.Cut(current, "/devtools/browser/")
-	if ok && strings.HasPrefix(endpoint, base+"/devtools/browser/") {
-		if live := browserURL(ctx, current); live != "" && live != endpoint {
+	if current != lastLogged && ok && strings.HasPrefix(endpoint, base+"/devtools/browser/") {
+		if !confirmLog(ctx, endpoint) {
 			return
 		}
 	}
 	u.publish(current, endpoint)
+}
+
+func confirmLog(ctx context.Context, endpoint string) bool {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	for {
+		if live := browserURL(ctx, endpoint); live != "" {
+			return live == endpoint
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
 }

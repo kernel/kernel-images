@@ -252,6 +252,7 @@ func (u *UpstreamManager) runTailOnce(ctx context.Context) {
 		_, _ = cmd.Process.Wait()
 	}()
 
+	var lastLogged string
 	scanner := bufio.NewScanner(stdout)
 	for scanner.Scan() {
 		select {
@@ -261,7 +262,8 @@ func (u *UpstreamManager) runTailOnce(ctx context.Context) {
 		}
 		line := scanner.Text()
 		if matches := devtoolsListeningRegexp.FindStringSubmatch(line); len(matches) == 2 {
-			u.observeLog(ctx, matches[1])
+			u.observeLog(ctx, lastLogged, matches[1])
+			lastLogged = matches[1]
 		}
 	}
 	if err := scanner.Err(); err != nil && !errors.Is(err, context.Canceled) {
