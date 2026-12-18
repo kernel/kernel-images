@@ -98,6 +98,7 @@ type ApiService struct {
 		applied       *oapi.BrowserLocationBundle
 		components    oapi.BrowserLocationComponents
 		lastError     string
+		rejected      bool // invalid parameters after native generation recovery
 		cancel        context.CancelFunc
 		acceptedCount atomic.Uint64
 		appliedCount  atomic.Uint64
