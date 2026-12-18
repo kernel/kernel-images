@@ -542,6 +542,13 @@ func (s *ApiService) SetBrowserLocation(ctx context.Context, request oapi.SetBro
 	if err := validateBrowserLocationBundle(bundle); err != nil {
 		return oapi.SetBrowserLocation400JSONResponse{BadRequestErrorJSONResponse: oapi.BadRequestErrorJSONResponse{Message: err.Error()}}, nil
 	}
+	// A managed restart must not read the previous seed halfway through a PUT.
+	// Concurrent PUTs still supersede one another through generation ordering.
+	s.chromiumConfigMu.RLock()
+	defer s.chromiumConfigMu.RUnlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	return s.applyBrowserLocation(ctx, bundle), nil
 }
 

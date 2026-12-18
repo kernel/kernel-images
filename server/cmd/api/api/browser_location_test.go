@@ -176,6 +176,31 @@ func TestOnlyCurrentConfirmationChangesLocationFile(t *testing.T) {
 	require.Equal(t, &two, read().Accepted)
 }
 
+func TestLocationPutExcludesManagedRestartUntilSaved(t *testing.T) {
+	service := newBrowserLocationStateService(t)
+	entered, release := make(chan struct{}), make(chan struct{})
+	service.browserLocationReconcile = func(ctx context.Context, b oapi.BrowserLocationBundle) {
+		close(entered)
+		<-release
+		service.confirmBrowserLocation(ctx, b, time.Now())
+	}
+	b := testLocationBundle(1)
+	result := make(chan oapi.SetBrowserLocationResponseObject, 1)
+	go func() {
+		resp, _ := service.SetBrowserLocation(context.Background(), oapi.SetBrowserLocationRequestObject{Body: &b})
+		result <- resp
+	}()
+	<-entered
+	locked := service.chromiumConfigMu.TryLock()
+	if locked {
+		service.chromiumConfigMu.Unlock()
+	}
+	close(release)
+	require.IsType(t, oapi.SetBrowserLocation200JSONResponse{}, <-result)
+	require.False(t, locked, "configure could restart before the location was saved")
+	require.FileExists(t, service.browserLocationStatePath())
+}
+
 func TestSetBrowserLocationPersistenceFailure(t *testing.T) {
 	stubLocaltime(t)
 	service := newBrowserLocationStateService(t)

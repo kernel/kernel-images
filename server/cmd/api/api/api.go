@@ -88,7 +88,7 @@ type ApiService struct {
 
 	// chromiumConfigMu serializes configuration changes that may restart Chromium
 	// or mutate its runtime flags and policies.
-	chromiumConfigMu sync.Mutex
+	chromiumConfigMu sync.RWMutex
 
 	browserLocationMu        sync.Mutex
 	browserLocationApplyMu   sync.Mutex
