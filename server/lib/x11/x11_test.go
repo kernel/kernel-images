@@ -73,9 +73,9 @@ func TestRootSize(t *testing.T) {
 			ok:     true,
 		},
 		{
-			name:   "xwininfo failure output",
-			out:    "xwininfo: unable to open display :1\n",
-			ok:     false,
+			name: "xwininfo failure output",
+			out:  "xwininfo: unable to open display :1\n",
+			ok:   false,
 		},
 		{
 			// Both dimensions must be present; a partial dump is not a size.
@@ -203,8 +203,8 @@ func handleFakeX11Conn(conn net.Conn, cfg fakeX11Config) {
 				}
 				continue
 			}
-			reply[1] = 32 // format
-			binary.LittleEndian.PutUint32(reply[4:8], 1)  // 1 extra 4-byte word
+			reply[1] = 32                                  // format
+			binary.LittleEndian.PutUint32(reply[4:8], 1)   // 1 extra 4-byte word
 			binary.LittleEndian.PutUint32(reply[8:12], 33) // XA_WINDOW
 			binary.LittleEndian.PutUint32(reply[16:20], 1) // valueLen
 			var data [4]byte

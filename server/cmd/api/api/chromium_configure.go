@@ -33,6 +33,7 @@ var userDataProfileDir = "/home/kernel/user-data"
 const chromiumProfileOwner = "kernel:kernel"
 const maxStartURLLen = 2048
 const startURLDispatchTimeout = 3 * time.Second
+
 // maxExtensionRefBytes bounds one extensions.ref part. Its grant carries a
 // presigned URL, which with temporary credentials runs to a few KiB.
 const maxExtensionRefBytes = 16 << 10

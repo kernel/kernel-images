@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/kernel/kernel-images/server/lib/cdpclient"
@@ -828,13 +829,27 @@ func (s *ApiService) startChromiumAndWait(ctx context.Context, operation string)
 }
 
 // afterChromiumStart restores the browser state a relaunched Chromium does not
-// carry over on its own. A viewport failure is logged rather than returned:
-// Chromium is running, and callers treat a start error as not started.
+// carry over on its own. Independent CDP operations run concurrently before the
+// restart returns. A viewport failure is logged rather than returned: Chromium
+// is running, and callers treat a start error as not started.
 func (s *ApiService) afterChromiumStart(ctx context.Context) error {
-	if err := s.restoreHeadlessViewport(ctx); err != nil {
-		logger.FromContext(ctx).Error("failed to restore headless viewport after chromium start", "error", err)
-	}
-	return s.reapplyBrowserLocation(ctx)
+	var (
+		wg          sync.WaitGroup
+		locationErr error
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		if err := s.restoreHeadlessViewport(ctx); err != nil {
+			logger.FromContext(ctx).Error("failed to restore headless viewport after chromium start", "error", err)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		locationErr = s.reapplyBrowserLocation(ctx)
+	}()
+	wg.Wait()
+	return locationErr
 }
 
 // PatchChromiumPolicies applies user-provided Chromium enterprise policy overrides
