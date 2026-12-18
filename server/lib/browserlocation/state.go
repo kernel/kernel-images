@@ -18,8 +18,10 @@ func StatePath() string {
 
 // AcceptedLocation is the location of the persisted accepted bundle.
 type AcceptedLocation struct {
-	TimeZone  string   `json:"timezone"`
-	Languages []string `json:"languages"`
+	Generation int64    `json:"generation"`
+	Locale     string   `json:"locale"`
+	TimeZone   string   `json:"timezone"`
+	Languages  []string `json:"languages"`
 }
 
 // ReadAccepted returns the location of the persisted accepted bundle, or nil
@@ -32,4 +34,20 @@ func ReadAccepted(data []byte) *AcceptedLocation {
 		return nil
 	}
 	return state.Accepted
+}
+
+// ReadConfirmed excludes records written before the image distinguished a
+// requested location from one acknowledged by Chromium.
+func ReadConfirmed(data []byte) (*AcceptedLocation, error) {
+	var state struct {
+		Accepted  *AcceptedLocation `json:"accepted"`
+		Confirmed bool              `json:"confirmed"`
+	}
+	if err := json.Unmarshal(data, &state); err != nil {
+		return nil, err
+	}
+	if !state.Confirmed {
+		return nil, nil
+	}
+	return state.Accepted, nil
 }

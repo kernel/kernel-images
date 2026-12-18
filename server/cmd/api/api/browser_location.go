@@ -38,7 +38,8 @@ const (
 )
 
 type browserLocationDurableState struct {
-	Accepted *oapi.BrowserLocationBundle `json:"accepted,omitempty"`
+	Accepted  *oapi.BrowserLocationBundle `json:"accepted,omitempty"`
+	Confirmed bool                        `json:"confirmed,omitempty"`
 }
 
 // setBrowserLocaltime is replaced in tests, which must not change the host's
@@ -113,9 +114,6 @@ func (s *ApiService) acceptBrowserLocation(bundle oapi.BrowserLocationBundle) er
 		}
 	}
 	copy := bundle
-	if err := s.persistBrowserLocationState(browserLocationDurableState{Accepted: &copy}); err != nil {
-		return err
-	}
 	s.browserLocation.accepted = &copy
 	s.browserLocation.chromiumGeneration = uint64(copy.Generation)
 	s.browserLocation.applied = nil
@@ -160,18 +158,7 @@ func (s *ApiService) reconcileBrowserLocation(ctx context.Context, bundle oapi.B
 			return
 		}
 		if err == nil {
-			pending := false
-			s.browserLocationMu.Lock()
-			// A resend that started after this attempt cancelled it.
-			if accepted := s.browserLocation.accepted; ctx.Err() == nil && accepted != nil && browserLocationBundlesEqual(*accepted, bundle) {
-				copy := bundle
-				s.browserLocation.applied = &copy
-				s.browserLocation.lastError = ""
-				s.browserLocation.appliedCount.Add(1)
-				s.browserLocation.convergenceMs.Store(uint64(time.Since(started).Milliseconds()))
-				pending = s.browserLocation.components.RenderersPending > 0
-			}
-			s.browserLocationMu.Unlock()
+			pending := s.confirmBrowserLocation(ctx, bundle, started)
 			if pending {
 				s.watchPendingRenderers(ctx, bundle)
 			}
@@ -194,6 +181,27 @@ func (s *ApiService) reconcileBrowserLocation(ctx context.Context, bundle oapi.B
 		case <-time.After(50 * time.Millisecond):
 		}
 	}
+}
+
+// Commit only the still-current confirmation. A concurrent PUT or restart may
+// have canceled this attempt after its final CDP reply.
+func (s *ApiService) confirmBrowserLocation(ctx context.Context, bundle oapi.BrowserLocationBundle, started time.Time) bool {
+	s.browserLocationMu.Lock()
+	defer s.browserLocationMu.Unlock()
+	accepted := s.browserLocation.accepted
+	if ctx.Err() != nil || accepted == nil || !browserLocationBundlesEqual(*accepted, bundle) {
+		return false
+	}
+	if err := s.persistBrowserLocationState(browserLocationDurableState{Accepted: &bundle, Confirmed: true}); err != nil {
+		s.browserLocation.lastError = err.Error()
+		s.browserLocation.failures.Add(1)
+		return false
+	}
+	s.browserLocation.applied = &bundle
+	s.browserLocation.lastError = ""
+	s.browserLocation.appliedCount.Add(1)
+	s.browserLocation.convergenceMs.Store(uint64(time.Since(started).Milliseconds()))
+	return s.browserLocation.components.RenderersPending > 0
 }
 
 // watchPendingRenderers follows the renderers that were pending when bundle
@@ -229,18 +237,15 @@ func (s *ApiService) watchPendingRenderers(ctx context.Context, bundle oapi.Brow
 	}
 }
 
-// sendBrowserLocation points /etc/localtime at the bundle's timezone and sends
-// the bundle to Chromium once.
+// Change the host zone only after Chromium accepts the bundle. A rejected
+// language must not leave the previous locale paired with a new zone.
 func (s *ApiService) sendBrowserLocation(ctx context.Context, bundle oapi.BrowserLocationBundle) error {
 	s.browserLocationApplyMu.Lock()
 	defer s.browserLocationApplyMu.Unlock()
 	if ctx.Err() != nil || !s.browserLocationCurrent(bundle) {
 		return errStaleBrowserLocation
 	}
-	if err := setBrowserLocaltime(bundle.Timezone); err != nil {
-		return err
-	}
-	return s.withCDPClientTimeout(ctx, time.Second, func(cdpCtx context.Context, client *cdpclient.Client) error {
+	err := s.withCDPClientTimeout(ctx, time.Second, func(cdpCtx context.Context, client *cdpclient.Client) error {
 		languages := strings.Join(bundle.Languages, ",")
 		timezone := browserlocation.HostTimeZone(bundle.Timezone)
 		generation := s.chromiumGeneration(bundle)
@@ -262,6 +267,10 @@ func (s *ApiService) sendBrowserLocation(ctx context.Context, bundle oapi.Browse
 		s.setChromiumGeneration(bundle, generation)
 		return client.SetBrowserLocation(cdpCtx, generation, bundle.Locale, languages, timezone)
 	})
+	if err != nil {
+		return err
+	}
+	return setBrowserLocaltime(bundle.Timezone)
 }
 
 // waitBrowserLocation polls Chromium until every component acknowledges the
@@ -558,12 +567,8 @@ func (s *ApiService) applyBrowserLocation(ctx context.Context, bundle oapi.Brows
 	return oapi.SetBrowserLocation500JSONResponse{Message: err.Error()}
 }
 
-// reapplyBrowserLocation applies the accepted location to a Chromium the image
-// has just restarted, before the restart completes, so nothing that follows it
-// sees the browser without its location. Chromium starts with the location's
-// timezone and Accept-Language but not its Intl locale, which on Linux follows
-// the environment, so a failure fails the restart; the lifecycle loop keeps
-// retrying.
+// Startup receives the last confirmed selection, not the old process's
+// acknowledgements. Verify the new browser before configure completes.
 func (s *ApiService) reapplyBrowserLocation(ctx context.Context) error {
 	s.browserLocationMu.Lock()
 	if s.browserLocation.accepted == nil {
