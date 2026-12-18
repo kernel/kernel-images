@@ -1819,10 +1819,10 @@ paths:
       summary: Set the browser's location
       description: >
         Applies a location to the running browser without restarting it and
-        returns once the browser confirms it, within about five seconds. The
-        image keeps the accepted location across Chromium restarts: a restart
-        it performs applies the location again before completing, and fails if
-        the browser doesn't confirm it.
+        returns success once the browser confirms it and the image saves it.
+        On restart, the image uses the last saved location, not a pending
+        request. A managed restart checks that the new browser confirms that
+        saved location before reporting success.
 
 
         Set by the control plane, which persists the session's location; a
@@ -1837,7 +1837,7 @@ paths:
               $ref: "#/components/schemas/BrowserLocationBundle"
       responses:
         "200":
-          description: The running browser applied the location.
+          description: The running browser confirmed the location and the image saved it.
           content:
             application/json:
               schema:
@@ -1855,8 +1855,9 @@ paths:
                 $ref: "#/components/schemas/Error"
         "500":
           description: >-
-            The browser didn't confirm the location. It stays accepted, and
-            resending the same bundle retries it.
+            The location could not be accepted, confirmed, or saved before the
+            response. An accepted request remains eligible for retry and may
+            still be confirmed and saved later. Resend the same bundle to retry.
           content:
             application/json:
               schema:
