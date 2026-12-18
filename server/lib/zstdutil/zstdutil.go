@@ -8,8 +8,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
+	"sync/atomic"
 	"syscall"
 
 	"github.com/klauspost/compress/zstd"
@@ -138,7 +138,8 @@ type UntarOptions struct {
 	// StripComponents specifies the number of leading path components to strip.
 	StripComponents int
 	// DecoderConcurrency sets the zstd decoder concurrency.
-	// Values <= 0 default to min(runtime.GOMAXPROCS(0), 4).
+	// Values <= 0 default to 1 (synchronous decoding, so early extraction
+	// errors return without waiting on a background stream reader).
 	DecoderConcurrency int
 	// HasChown enables inline ownership updates on destDir and every created
 	// entry. Symlinks are updated with os.Lchown so link targets are never followed.
@@ -150,6 +151,22 @@ type UntarOptions struct {
 	SkipPrefixes []string
 }
 
+type cancelableReader struct {
+	r        io.Reader
+	canceled atomic.Bool
+}
+
+func (c *cancelableReader) Read(p []byte) (int, error) {
+	if c.canceled.Load() {
+		return 0, io.ErrClosedPipe
+	}
+	return c.r.Read(p)
+}
+
+func (c *cancelableReader) cancel() {
+	c.canceled.Store(true)
+}
+
 // UntarZstd extracts a tar.zst archive from the reader to the destination directory.
 // stripComponents specifies the number of leading path components to strip.
 func UntarZstd(r io.Reader, destDir string, stripComponents int) error {
@@ -157,22 +174,31 @@ func UntarZstd(r io.Reader, destDir string, stripComponents int) error {
 }
 
 // UntarZstdWithOptions extracts a tar.zst archive from r into destDir using the
-// provided options (bounded multi-core decoding, directory creation cache,
+// provided options (directory creation cache, symlink-safe extraction,
 // optional inline Lchown, and prefix filtering).
 func UntarZstdWithOptions(r io.Reader, destDir string, opts UntarOptions) error {
 	concurrency := opts.DecoderConcurrency
 	if concurrency <= 0 {
-		concurrency = min(runtime.GOMAXPROCS(0), 4)
-		if concurrency < 1 {
-			concurrency = 1
-		}
+		concurrency = 1
 	}
 
-	zr, err := zstd.NewReader(r, zstd.WithDecoderConcurrency(concurrency))
+	var src io.Reader = r
+	var cancelSrc *cancelableReader
+	if concurrency > 1 {
+		cancelSrc = &cancelableReader{r: r}
+		src = cancelSrc
+	}
+
+	zr, err := zstd.NewReader(src, zstd.WithDecoderConcurrency(concurrency))
 	if err != nil {
 		return fmt.Errorf("create zstd decoder: %w", err)
 	}
-	defer zr.Close()
+	defer func() {
+		if cancelSrc != nil {
+			cancelSrc.cancel()
+		}
+		zr.Close()
+	}()
 
 	tr := tar.NewReader(zr)
 
@@ -302,8 +328,8 @@ func UntarZstdWithOptions(r io.Reader, destDir string, opts UntarOptions) error 
 			continue
 		}
 
-		destPath := filepath.Join(cleanDest, name)
-		if !strings.HasPrefix(filepath.Clean(destPath), destPrefix) {
+		destPath := filepath.Clean(filepath.Join(cleanDest, name))
+		if !strings.HasPrefix(destPath, destPrefix) {
 			return fmt.Errorf("illegal file path: %s", header.Name)
 		}
 
@@ -414,10 +440,26 @@ func UntarZstdWithOptions(r io.Reader, destDir string, opts UntarOptions) error 
 	}
 
 	// Apply restrictive directory permissions deepest-first so children could be
-	// written while directories were still owner-writable.
+	// written while directories were still owner-writable. Re-verify each path
+	// with Lstat so a later tar entry replacing an empty dir with a symlink can
+	// never cause os.Chmod to follow the symlink outside destDir.
 	for i := len(deferredModes) - 1; i >= 0; i-- {
-		if err := os.Chmod(deferredModes[i].path, deferredModes[i].mode); err != nil {
-			return fmt.Errorf("chmod directory %s: %w", deferredModes[i].path, err)
+		d := deferredModes[i]
+		if _, ok := createdDirs[d.path]; !ok {
+			continue
+		}
+		fi, err := os.Lstat(d.path)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return fmt.Errorf("stat directory %s: %w", d.path, err)
+		}
+		if !fi.IsDir() {
+			continue
+		}
+		if err := os.Chmod(d.path, d.mode); err != nil {
+			return fmt.Errorf("chmod directory %s: %w", d.path, err)
 		}
 	}
 

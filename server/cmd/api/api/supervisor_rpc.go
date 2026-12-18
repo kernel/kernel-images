@@ -183,7 +183,20 @@ func supervisorRPCStopProcess(ctx context.Context, sockPath, name string) ([]byt
 	if err != nil {
 		var fault *supervisorFaultError
 		if errors.As(err, &fault) && fault.Code == supervisorFaultNotRunning {
-			return []byte(fault.Message), true, errChromiumAlreadyStopped
+			// Supervisord raises NOT_RUNNING whenever the process is outside
+			// RUNNING_STATES — including STOPPING, where the process may still
+			// be alive. Query process info to distinguish already-stopped from
+			// still-stopping.
+			status, statusLine, statusErr := supervisorRPCProcessInfo(ctx, sockPath, name)
+			if statusErr == nil {
+				switch status {
+				case "STOPPED", "EXITED", "FATAL":
+					return []byte(statusLine), true, errChromiumAlreadyStopped
+				case "STOPPING":
+					return []byte(statusLine), false, errChromiumAlreadyStopped
+				}
+			}
+			return []byte(fault.Message), false, err
 		}
 		return []byte(err.Error()), false, err
 	}

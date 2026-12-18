@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -109,12 +110,52 @@ func TestStopChromium_XMLRPCSynchronousSkipsStatusCheck(t *testing.T) {
 }
 
 func TestStopChromium_XMLRPCNotRunningFault(t *testing.T) {
+	for _, state := range []string{"STOPPED", "EXITED", "FATAL"} {
+		t.Run(state, func(t *testing.T) {
+			_, calls := startFakeSupervisorSocket(t, func(body string) (int, string) {
+				switch {
+				case strings.Contains(body, "supervisor.stopProcess"):
+					return http.StatusOK, xmlFaultResp(supervisorFaultNotRunning, "NOT_RUNNING: chromium")
+				case strings.Contains(body, "supervisor.getProcessInfo"):
+					return http.StatusOK, xmlProcessInfoResp(state, "Not started")
+				default:
+					t.Errorf("unexpected RPC call: %s", body)
+					return http.StatusInternalServerError, ""
+				}
+			})
+
+			var logBuf bytes.Buffer
+			log := slog.New(slog.NewTextHandler(&logBuf, nil))
+			ctx := logger.AddToContext(context.Background(), log)
+
+			svc := &ApiService{}
+			require.NoError(t, svc.stopChromium(ctx))
+			require.Len(t, *calls, 2, "NOT_RUNNING fault must verify state via getProcessInfo")
+
+			logged := logBuf.String()
+			assert.Contains(t, logged, "chromium stopped")
+			assert.Contains(t, logged, "outcome=already_stopped")
+			assert.Contains(t, logged, "chromium "+state+" Not started")
+			assert.Contains(t, logged, "elapsed_ms=")
+		})
+	}
+}
+
+func TestStopChromium_XMLRPCNotRunningWhileStoppingWaitsForStopped(t *testing.T) {
+	var statusCalls atomic.Int32
 	_, calls := startFakeSupervisorSocket(t, func(body string) (int, string) {
-		if strings.Contains(body, "supervisor.stopProcess") {
+		switch {
+		case strings.Contains(body, "supervisor.stopProcess"):
 			return http.StatusOK, xmlFaultResp(supervisorFaultNotRunning, "NOT_RUNNING: chromium")
+		case strings.Contains(body, "supervisor.getProcessInfo"):
+			if statusCalls.Add(1) <= 2 {
+				return http.StatusOK, xmlProcessInfoResp("STOPPING", "stopping now")
+			}
+			return http.StatusOK, xmlProcessInfoResp("STOPPED", "Dec 18 07:05 PM")
+		default:
+			t.Errorf("unexpected RPC call: %s", body)
+			return http.StatusInternalServerError, ""
 		}
-		t.Errorf("unexpected RPC call: %s", body)
-		return http.StatusInternalServerError, ""
 	})
 
 	var logBuf bytes.Buffer
@@ -123,12 +164,12 @@ func TestStopChromium_XMLRPCNotRunningFault(t *testing.T) {
 
 	svc := &ApiService{}
 	require.NoError(t, svc.stopChromium(ctx))
-	require.Len(t, *calls, 1)
+	require.GreaterOrEqual(t, len(*calls), 3)
 
 	logged := logBuf.String()
 	assert.Contains(t, logged, "chromium stopped")
-	assert.Contains(t, logged, "outcome=already_stopped")
-	assert.Contains(t, logged, "elapsed_ms=")
+	assert.Contains(t, logged, "outcome=stopping_then_stopped")
+	assert.Contains(t, logged, "chromium STOPPED Dec 18 07:05 PM")
 }
 
 func TestStopChromium_XMLRPCFaultFallsBackToStatus(t *testing.T) {

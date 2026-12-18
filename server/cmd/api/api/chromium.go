@@ -701,12 +701,26 @@ func (s *ApiService) stopChromium(ctx context.Context) error {
 	log.Info("stopping chromium via supervisorctl")
 	out, confirmed, err := chromiumServiceStop(cmdCtx)
 	if errors.Is(err, errChromiumAlreadyStopped) {
+		if confirmed {
+			elapsed := time.Since(start)
+			log.Info("chromium stopped",
+				"outcome", "already_stopped",
+				"elapsed", elapsed.String(),
+				"elapsed_ms", elapsed.Milliseconds(),
+				"status", string(out),
+			)
+			return nil
+		}
+		stoppedOut, waitErr := waitChromiumSupervisorStatus(ctx, "STOPPED", 30*time.Second)
+		if waitErr != nil {
+			return fmt.Errorf("supervisorctl stop chromium failed: %w", waitErr)
+		}
 		elapsed := time.Since(start)
 		log.Info("chromium stopped",
-			"outcome", "already_stopped",
+			"outcome", "stopping_then_stopped",
 			"elapsed", elapsed.String(),
 			"elapsed_ms", elapsed.Milliseconds(),
-			"status", "chromium STOPPED",
+			"status", stoppedOut,
 		)
 		return nil
 	}

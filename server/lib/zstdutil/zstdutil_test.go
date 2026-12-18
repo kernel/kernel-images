@@ -3,10 +3,12 @@ package zstdutil
 import (
 	"archive/tar"
 	"bytes"
+	"io"
 	"os"
 	"path/filepath"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/klauspost/compress/zstd"
 	"github.com/stretchr/testify/assert"
@@ -160,5 +162,63 @@ func TestUntarZstdWithOptions(t *testing.T) {
 		got, readErr := os.ReadFile(outsideFile)
 		require.NoError(t, readErr)
 		assert.Equal(t, "untouched", string(got), "must not overwrite symlink targets outside destDir")
+	})
+
+	t.Run("does not chmod symlink target when empty read-only dir is replaced by symlink", func(t *testing.T) {
+		outsideDir := t.TempDir()
+		require.NoError(t, os.Chmod(outsideDir, 0o755))
+
+		archive := buildTestTarZstd(t, func(tw *tar.Writer) {
+			require.NoError(t, tw.WriteHeader(&tar.Header{
+				Name: "a", Typeflag: tar.TypeDir, Mode: 0o500,
+			}))
+			require.NoError(t, tw.WriteHeader(&tar.Header{
+				Name: "a", Typeflag: tar.TypeSymlink, Linkname: outsideDir, Mode: 0o777,
+			}))
+		})
+
+		destDir := t.TempDir()
+		require.NoError(t, UntarZstdWithOptions(bytes.NewReader(archive), destDir, UntarOptions{}))
+
+		info, err := os.Stat(outsideDir)
+		require.NoError(t, err)
+		assert.Equal(t, os.FileMode(0o755), info.Mode().Perm(), "deferred chmod must not follow replacement symlink")
+	})
+
+	t.Run("returns promptly on early error without draining stalled stream", func(t *testing.T) {
+		pr, pw := io.Pipe()
+		t.Cleanup(func() {
+			_ = pr.Close()
+			_ = pw.Close()
+		})
+
+		// Write a zstd frame containing one illegal tar entry and flush it so
+		// the tar reader sees the illegal header while the pipe stays open.
+		go func() {
+			zw, err := zstd.NewWriter(pw, zstd.WithEncoderConcurrency(1))
+			if err != nil {
+				return
+			}
+			tw := tar.NewWriter(zw)
+			_ = tw.WriteHeader(&tar.Header{
+				Name: "../escape.txt", Typeflag: tar.TypeReg, Mode: 0o644, Size: 4,
+			})
+			_, _ = tw.Write([]byte("boom"))
+			_ = zw.Flush()
+			// Deliberately keep pw open and write nothing more to simulate a
+			// stalled or unclosed multipart upload.
+		}()
+
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- UntarZstdWithOptions(pr, t.TempDir(), UntarOptions{})
+		}()
+
+		select {
+		case err := <-errCh:
+			require.ErrorContains(t, err, "illegal file path")
+		case <-time.After(2 * time.Second):
+			t.Fatal("UntarZstdWithOptions blocked in Close waiting on stalled stream")
+		}
 	})
 }
