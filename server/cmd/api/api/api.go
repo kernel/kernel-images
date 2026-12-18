@@ -257,10 +257,7 @@ func New(
 		lifecycleCancel:   cancel,
 	}
 	s.playwrightExecutors = newPlaywrightExecutorManager(cdpPlaywrightExecutorTabs{withCDP: s.withCDPClient})
-	if err := s.initializeBrowserLocation(); err != nil {
-		cancel()
-		return nil, err
-	}
+	s.initializeBrowserLocation()
 	return s, nil
 }
 

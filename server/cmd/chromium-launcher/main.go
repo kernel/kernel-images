@@ -2,7 +2,6 @@ package main
 
 import (
 	"encoding/json"
-	"errors"
 	"flag"
 	"fmt"
 	"net"
@@ -86,11 +85,7 @@ func main() {
 	final := chromiumflags.MergeFlagsWithRuntimeTokens(baseFlags, runtimeTokens)
 	final = chromiumflags.TranslateKernelDisableFeatures(final)
 	final = withDefaultPrivateNetworkBypass(final)
-	accepted, err := confirmedLocation(os.ReadFile)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "failed to read browser location: %v\n", err)
-		os.Exit(1)
-	}
+	accepted := browserlocation.LoadState(os.ReadFile).StartupLocation()
 	if err := applyStartupTimezone(startupTimezone(os.Getenv, accepted)); err != nil {
 		fmt.Fprintf(os.Stderr, "failed to initialize browser timezone: %v\n", err)
 		os.Exit(1)
@@ -309,17 +304,6 @@ func withoutEnvironmentVariable(env []string, key string) []string {
 }
 
 const locationSeedEnv = "KERNEL_SESSION_LOCATION"
-
-func confirmedLocation(readFile func(string) ([]byte, error)) (*browserlocation.AcceptedLocation, error) {
-	data, err := readFile(browserlocation.StatePath())
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	return browserlocation.ReadConfirmed(data)
-}
 
 func locationSeed(location *browserlocation.AcceptedLocation) (string, error) {
 	if location == nil {

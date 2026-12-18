@@ -2,8 +2,13 @@ package browserlocation
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
 	"os"
 	"strings"
+
+	"golang.org/x/text/language"
 )
 
 const defaultStatePath = "/run/kernel/browser-location.json"
@@ -36,18 +41,73 @@ func ReadAccepted(data []byte) *AcceptedLocation {
 	return state.Accepted
 }
 
-// ReadConfirmed excludes records written before the image distinguished a
-// requested location from one acknowledged by Chromium.
-func ReadConfirmed(data []byte) (*AcceptedLocation, error) {
-	var state struct {
-		Accepted  *AcceptedLocation `json:"accepted"`
-		Confirmed bool              `json:"confirmed"`
+// MaxGeneration is the largest integer a CDP number holds exactly.
+const MaxGeneration = 1<<53 - 1
+
+func (location AcceptedLocation) Validate() error {
+	if location.Generation < 1 {
+		return fmt.Errorf("location generation must be positive")
 	}
-	if err := json.Unmarshal(data, &state); err != nil {
-		return nil, err
+	if location.Generation > MaxGeneration {
+		return fmt.Errorf("location generation must not exceed 2^53-1")
 	}
-	if !state.Confirmed {
-		return nil, nil
+	capabilities := Current()
+	if !capabilities.SupportsTimeZone(location.TimeZone) {
+		return fmt.Errorf("unsupported location timezone")
 	}
-	return state.Accepted, nil
+	zonePath, err := ZonePath(location.TimeZone)
+	if err != nil {
+		return err
+	}
+	if _, err := os.Stat(zonePath); err != nil {
+		return fmt.Errorf("unsupported location timezone")
+	}
+	if !capabilities.SupportsLocale(location.Locale) {
+		return fmt.Errorf("unsupported location locale")
+	}
+	if len(location.Languages) == 0 || location.Languages[0] != location.Locale {
+		return fmt.Errorf("location languages must start with locale")
+	}
+	for _, value := range location.Languages {
+		tag, err := language.Parse(value)
+		if err != nil || tag.String() != value {
+			return fmt.Errorf("location languages must be canonical BCP 47")
+		}
+	}
+	return nil
+}
+
+type State struct {
+	Accepted  *AcceptedLocation `json:"accepted,omitempty"`
+	Confirmed bool              `json:"confirmed,omitempty"`
+}
+
+// Legacy records may be retried over CDP but cannot seed Chromium.
+func (s State) StartupLocation() *AcceptedLocation {
+	if !s.Confirmed {
+		return nil
+	}
+	return s.Accepted
+}
+
+func LoadState(readFile func(string) ([]byte, error)) State {
+	data, err := readFile(StatePath())
+	if errors.Is(err, os.ErrNotExist) {
+		return State{}
+	}
+	var state State
+	if err == nil {
+		err = json.Unmarshal(data, &state)
+	}
+	if err == nil && state.Accepted != nil {
+		err = state.Accepted.Validate()
+	}
+	if err == nil && state.Confirmed && state.Accepted == nil {
+		err = errors.New("missing confirmed location")
+	}
+	if err != nil {
+		slog.Warn("ignoring unreadable or invalid browser location record", "error", err)
+		return State{}
+	}
+	return state
 }

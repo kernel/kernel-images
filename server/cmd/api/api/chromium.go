@@ -782,6 +782,8 @@ func (s *ApiService) startChromiumAndWait(ctx context.Context, operation string)
 	log := logger.FromContext(ctx)
 	start := time.Now()
 
+	s.pauseLocationForChromiumStart()
+
 	prevUpstream := s.upstreamMgr.Current()
 	updates, cancelSub := s.upstreamMgr.Subscribe()
 	defer cancelSub()
