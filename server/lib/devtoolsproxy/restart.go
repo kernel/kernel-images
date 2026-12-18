@@ -2,8 +2,10 @@ package devtoolsproxy
 
 import (
 	"context"
+	"errors"
 	"net/url"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/kernel/kernel-images/server/lib/cdpclient"
@@ -33,15 +35,19 @@ func (r *Restart) Close() {
 		u.subsMu.Unlock()
 		return
 	}
-	hint, seq := r.hint, u.logSequence
+	hint := r.hint
 	u.restart = nil
 	u.subsMu.Unlock()
 	// A failed supervisor command can still leave a running replacement. The
 	// watcher already consumed its announcement; don't wait for another one.
-	if hint != "" && responsive(context.Background(), hint) {
+	if hint != "" && hint != r.previous && checkVersion(context.Background(), hint) == nil {
+		// Let an in-flight log confirmation finish first. Only a published
+		// replacement supersedes recovery, not a rejected stale announcement.
+		u.logMu.Lock()
+		defer u.logMu.Unlock()
 		u.subsMu.Lock()
 		defer u.subsMu.Unlock()
-		if u.restart == nil && u.logSequence == seq && u.Current() == r.previous {
+		if u.restart == nil && u.Current() == r.previous {
 			u.setCurrentLocked(hint)
 		}
 	}
@@ -72,20 +78,23 @@ func (r *Restart) Probe(ctx context.Context) bool {
 // Prefer the announced listener, but don't let a dead intermediate browser
 // hide a new one on the original port. Check each listener at most once.
 func (r *Restart) findBrowser(ctx context.Context, hint string) string {
-	if hint != "" {
+	if hint != "" && hint != r.previous {
 		candidate := browserURL(ctx, hint)
 		if candidate == "" || candidate == r.previous {
 			candidate = hint
 		}
-		if candidate != r.previous && responsive(ctx, candidate) {
+		err := checkVersion(ctx, candidate)
+		if err == nil {
 			return candidate
 		}
-		if sameListener(hint, r.previous) {
+		// A listener accepting connections can still be initializing CDP.
+		// Only fall back across ports for a refused connection.
+		if sameListener(hint, r.previous) || !errors.Is(err, syscall.ECONNREFUSED) {
 			return ""
 		}
 	}
 	candidate := browserURL(ctx, r.previous)
-	if candidate != "" && candidate != r.previous && responsive(ctx, candidate) {
+	if candidate != "" && candidate != r.previous && checkVersion(ctx, candidate) == nil {
 		return candidate
 	}
 	return ""
@@ -96,16 +105,16 @@ func sameListener(a, b string) bool {
 	return ok && strings.HasPrefix(b, base+"/devtools/browser/")
 }
 
-func responsive(ctx context.Context, endpoint string) bool {
+func checkVersion(ctx context.Context, endpoint string) error {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	c, err := cdpclient.Dial(ctx, endpoint)
 	if err != nil {
-		return false
+		return err
 	}
 	defer c.Close()
 	_, err = c.GetBrowserVersion(ctx)
-	return err == nil
+	return err
 }
 
 func browserURL(ctx context.Context, previous string) string {
@@ -125,15 +134,14 @@ func browserURL(ctx context.Context, previous string) string {
 }
 
 func (u *UpstreamManager) observeLog(ctx context.Context, lastLogged, endpoint string) {
+	u.logMu.Lock()
+	defer u.logMu.Unlock()
 	u.subsMu.Lock()
 	current := u.Current()
 	if current == endpoint {
 		u.subsMu.Unlock()
 		return
 	}
-	// Invalidate a failed start's recovery probe before dropping the lock
-	// for HTTP confirmation, not just when the log URL is published.
-	u.logSequence++
 	if u.restart != nil {
 		u.restart.hint = endpoint
 		u.subsMu.Unlock()
@@ -157,7 +165,7 @@ func confirmLog(ctx context.Context, endpoint string) bool {
 		}
 		select {
 		case <-checkCtx.Done():
-			return responsive(ctx, endpoint)
+			return checkVersion(ctx, endpoint) == nil
 		case <-time.After(50 * time.Millisecond):
 		}
 	}

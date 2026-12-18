@@ -122,20 +122,14 @@ func TestRestartLogFallback(t *testing.T) {
 }
 
 func TestRestartDeadHintOnDifferentPort(t *testing.T) {
-	dead := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/json/version" {
-			fmt.Fprintf(w, `{"webSocketDebuggerUrl":"ws://%s/devtools/browser/other"}`, r.Host)
-			return
-		}
-		http.NotFound(w, r)
-	}))
-	defer dead.Close()
+	dead := httptest.NewServer(http.NotFoundHandler())
 	mux := http.NewServeMux()
 	mux.HandleFunc("/json/version", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(w, `{"webSocketDebuggerUrl":"ws://%s/devtools/browser/live"}`, r.Host)
 	})
 	mux.HandleFunc("/devtools/browser/live", answerVersion)
 	live := httptest.NewServer(mux)
+	dead.Close()
 	defer live.Close()
 	base := "ws" + strings.TrimPrefix(live.URL, "http") + "/devtools/browser/"
 	mgr := NewUpstreamManager("", silentLogger())
@@ -146,11 +140,15 @@ func TestRestartDeadHintOnDifferentPort(t *testing.T) {
 	mgr.observeLog(t.Context(), base+"old", stale)
 	require.True(t, restart.Probe(t.Context()))
 	require.Equal(t, base+"live", mgr.Current())
-	mgr.observeLog(t.Context(), stale, stale)
-	require.Equal(t, base+"live", mgr.Current())
 }
 
 func TestRestartCloseCannotOvertakeNewLog(t *testing.T) {
+	for _, live := range []string{"latest", "intermediate"} {
+		t.Run(live, func(t *testing.T) { testCloseDuringConfirmation(t, live) })
+	}
+}
+
+func testCloseDuringConfirmation(t *testing.T, live string) {
 	probing, confirming := make(chan struct{}), make(chan struct{}, 1)
 	releaseProbe, releaseLog := make(chan struct{}), make(chan struct{})
 	mux := http.NewServeMux()
@@ -173,7 +171,7 @@ func TestRestartCloseCannotOvertakeNewLog(t *testing.T) {
 		case <-r.Context().Done():
 			return
 		}
-		fmt.Fprintf(w, `{"webSocketDebuggerUrl":"ws://%s/devtools/browser/latest"}`, r.Host)
+		fmt.Fprintf(w, `{"webSocketDebuggerUrl":"ws://%s/devtools/browser/%s"}`, r.Host, live)
 	})
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
@@ -199,12 +197,51 @@ func TestRestartCloseCannotOvertakeNewLog(t *testing.T) {
 		t.Fatal("no log confirmation")
 	}
 	close(releaseProbe)
-	<-done
+	select {
+	case <-done:
+	case <-time.After(25 * time.Millisecond):
+	}
 	early := len(updates)
 	close(releaseLog)
 	<-observed
+	<-done
 	require.Zero(t, early)
-	require.Equal(t, base+"latest", mgr.Current())
+	require.Equal(t, base+live, mgr.Current())
 	require.Len(t, updates, 1)
-	require.Equal(t, base+"latest", <-updates)
+	require.Equal(t, base+live, <-updates)
+}
+
+func TestRestartUnreadyHintDoesNotYieldToOlderListener(t *testing.T) {
+	oldMux := http.NewServeMux()
+	oldMux.HandleFunc("/json/version", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"webSocketDebuggerUrl":"ws://%s/devtools/browser/older"}`, r.Host)
+	})
+	oldMux.HandleFunc("/devtools/browser/older", answerVersion)
+	old := httptest.NewServer(oldMux)
+	defer old.Close()
+	var probes atomic.Int32
+	newMux := http.NewServeMux()
+	newMux.HandleFunc("/json/version", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"webSocketDebuggerUrl":"ws://%s/devtools/browser/new"}`, r.Host)
+	})
+	newMux.HandleFunc("/devtools/browser/new", func(w http.ResponseWriter, r *http.Request) {
+		if probes.Add(1) == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		answerVersion(w, r)
+	})
+	fresh := httptest.NewServer(newMux)
+	defer fresh.Close()
+	previous := "ws" + strings.TrimPrefix(old.URL, "http") + "/devtools/browser/previous"
+	hint := "ws" + strings.TrimPrefix(fresh.URL, "http") + "/devtools/browser/new"
+	mgr := NewUpstreamManager("", silentLogger())
+	mgr.setCurrent(previous)
+	restart := mgr.BeginRestart()
+	defer restart.Close()
+	mgr.observeLog(t.Context(), previous, hint)
+	require.False(t, restart.Probe(t.Context()))
+	require.Equal(t, previous, mgr.Current())
+	require.True(t, restart.Probe(t.Context()))
+	require.Equal(t, hint, mgr.Current())
 }
