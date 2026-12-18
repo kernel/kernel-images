@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/kernel/kernel-images/server/lib/cdpclient"
@@ -660,16 +661,7 @@ func supervisorctlArgv(verb string, prog string) []string {
 func chromiumSupervisorStatus(ctx context.Context) (string, string, error) {
 	cmdCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(cmdCtx, "supervisorctl", supervisorctlArgv("status", "chromium")...).CombinedOutput()
-	text := strings.TrimSpace(string(out))
-	fields := strings.Fields(text)
-	if len(fields) >= 2 {
-		return fields[1], text, nil
-	}
-	if err != nil {
-		return "", text, err
-	}
-	return "", text, fmt.Errorf("unexpected supervisorctl status output: %q", text)
+	return chromiumServiceStatus(cmdCtx)
 }
 
 func waitChromiumSupervisorStatus(ctx context.Context, want string, timeout time.Duration) (string, error) {
@@ -707,7 +699,31 @@ func (s *ApiService) stopChromium(ctx context.Context) error {
 	cmdCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
 	defer cancel()
 	log.Info("stopping chromium via supervisorctl")
-	out, err := exec.CommandContext(cmdCtx, "supervisorctl", supervisorctlArgv("stop", "chromium")...).CombinedOutput()
+	out, confirmed, err := chromiumServiceStop(cmdCtx)
+	if errors.Is(err, errChromiumAlreadyStopped) {
+		if confirmed {
+			elapsed := time.Since(start)
+			log.Info("chromium stopped",
+				"outcome", "already_stopped",
+				"elapsed", elapsed.String(),
+				"elapsed_ms", elapsed.Milliseconds(),
+				"status", string(out),
+			)
+			return nil
+		}
+		stoppedOut, waitErr := waitChromiumSupervisorStatus(ctx, "STOPPED", 30*time.Second)
+		if waitErr != nil {
+			return fmt.Errorf("supervisorctl stop chromium failed: %w", waitErr)
+		}
+		elapsed := time.Since(start)
+		log.Info("chromium stopped",
+			"outcome", "stopping_then_stopped",
+			"elapsed", elapsed.String(),
+			"elapsed_ms", elapsed.Milliseconds(),
+			"status", stoppedOut,
+		)
+		return nil
+	}
 	if err != nil {
 		log.Error("failed to stop chromium", "error", err, "out", string(out))
 		status, statusOut, statusErr := chromiumSupervisorStatus(ctx)
@@ -737,10 +753,12 @@ func (s *ApiService) stopChromium(ctx context.Context) error {
 		}
 		return fmt.Errorf("supervisorctl stop chromium failed: %w", err)
 	}
-	confirmed := true
-	if stoppedOut, waitErr := waitChromiumSupervisorStatus(ctx, "STOPPED", 30*time.Second); waitErr != nil {
-		confirmed = false
-		log.Warn("chromium stop command completed but stopped status was not confirmed", "error", waitErr, "status", stoppedOut)
+	if !confirmed {
+		confirmed = true
+		if stoppedOut, waitErr := waitChromiumSupervisorStatus(ctx, "STOPPED", 30*time.Second); waitErr != nil {
+			confirmed = false
+			log.Warn("chromium stop command completed but stopped status was not confirmed", "error", waitErr, "status", stoppedOut)
+		}
 	}
 	elapsed := time.Since(start)
 	outcome := "success"
@@ -792,7 +810,7 @@ func (s *ApiService) startChromiumAndWait(ctx context.Context, operation string)
 		defer close(doneCh)
 		cmdCtx, cancelCmd := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
 		defer cancelCmd()
-		out, err := exec.CommandContext(cmdCtx, "supervisorctl", supervisorctlArgv("start", "chromium")...).CombinedOutput()
+		out, err := chromiumServiceStart(cmdCtx)
 		if err != nil {
 			log.Error("failed to start chromium", "error", err, "out", string(out))
 			errCh <- fmt.Errorf("supervisorctl start chromium failed: %w", err)
@@ -825,13 +843,27 @@ func (s *ApiService) startChromiumAndWait(ctx context.Context, operation string)
 }
 
 // afterChromiumStart restores the browser state a relaunched Chromium does not
-// carry over on its own. A viewport failure is logged rather than returned:
-// Chromium is running, and callers treat a start error as not started.
+// carry over on its own. Independent CDP operations run concurrently before the
+// restart returns. A viewport failure is logged rather than returned: Chromium
+// is running, and callers treat a start error as not started.
 func (s *ApiService) afterChromiumStart(ctx context.Context) error {
-	if err := s.restoreHeadlessViewport(ctx); err != nil {
-		logger.FromContext(ctx).Error("failed to restore headless viewport after chromium start", "error", err)
-	}
-	return s.reapplyBrowserLocation(ctx)
+	var (
+		wg          sync.WaitGroup
+		locationErr error
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		if err := s.restoreHeadlessViewport(ctx); err != nil {
+			logger.FromContext(ctx).Error("failed to restore headless viewport after chromium start", "error", err)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		locationErr = s.reapplyBrowserLocation(ctx)
+	}()
+	wg.Wait()
+	return locationErr
 }
 
 // PatchChromiumPolicies applies user-provided Chromium enterprise policy overrides

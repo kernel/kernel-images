@@ -433,6 +433,36 @@ func TestSetContentsSize(t *testing.T) {
 	})
 }
 
+func TestDispatchStartURL_Streamlined(t *testing.T) {
+	t.Run("creates target directly with start URL when no page target exists", func(t *testing.T) {
+		f := &fakeCDP{
+			returnNoPageTargets: true,
+			createdTargetID:     "created-1",
+		}
+		wsURL := startFakeCDP(t, f)
+
+		require.NoError(t, DispatchStartURL(context.Background(), wsURL, "https://example.com/start"))
+		assert.Equal(t, "https://example.com/start", f.createParams["url"])
+		assert.False(t, f.attachCalled, "direct createTarget(url) should skip attachToTarget")
+		assert.False(t, f.navigateCalled, "direct createTarget(url) should skip Page.navigate")
+		assert.False(t, f.detachCalled, "direct createTarget(url) should skip detachFromTarget")
+	})
+
+	t.Run("navigates existing page target without redundant detach round-trip", func(t *testing.T) {
+		f := &fakeCDP{
+			pageTargetID: "target-123",
+			sessionID:    "session-abc",
+		}
+		wsURL := startFakeCDP(t, f)
+
+		require.NoError(t, DispatchStartURL(context.Background(), wsURL, "https://example.com/start"))
+		assert.True(t, f.attachCalled)
+		assert.True(t, f.navigateCalled)
+		assert.Equal(t, "https://example.com/start", f.navigateURL)
+		assert.False(t, f.detachCalled, "closing the browser WS detaches flattened sessions without an extra round-trip")
+	})
+}
+
 func TestDispatchStartURLAndWait(t *testing.T) {
 	t.Run("waits for loaded destination", func(t *testing.T) {
 		f := &fakeCDP{

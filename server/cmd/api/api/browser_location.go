@@ -80,6 +80,7 @@ func (s *ApiService) acceptBrowserLocation(ctx context.Context, bundle oapi.Brow
 			s.browserLocation.retries.Add(1)
 			s.browserLocation.applied = nil
 			s.browserLocation.components = oapi.BrowserLocationComponents{}
+			s.notifyBrowserLocationLocked()
 			s.startBrowserLocationReconcileLocked(bundle)
 			return nil
 		}
@@ -90,8 +91,23 @@ func (s *ApiService) acceptBrowserLocation(ctx context.Context, bundle oapi.Brow
 	s.browserLocation.applied = nil
 	s.browserLocation.components = oapi.BrowserLocationComponents{}
 	s.browserLocation.acceptedCount.Add(1)
+	s.notifyBrowserLocationLocked()
 	s.startBrowserLocationReconcileLocked(bundle)
 	return nil
+}
+
+func (s *ApiService) notifyBrowserLocationLocked() {
+	if s.browserLocation.notify != nil {
+		close(s.browserLocation.notify)
+		s.browserLocation.notify = nil
+	}
+}
+
+func (s *ApiService) browserLocationChangedLocked() <-chan struct{} {
+	if s.browserLocation.notify == nil {
+		s.browserLocation.notify = make(chan struct{})
+	}
+	return s.browserLocation.notify
 }
 
 func (s *ApiService) startBrowserLocationReconcileLocked(bundle oapi.BrowserLocationBundle) {
@@ -99,6 +115,7 @@ func (s *ApiService) startBrowserLocationReconcileLocked(bundle oapi.BrowserLoca
 	s.browserLocation.rejected = false
 	// The error belongs to the attempt this one replaces.
 	s.browserLocation.lastError = ""
+	s.notifyBrowserLocationLocked()
 	if s.browserLocation.cancel != nil {
 		s.browserLocation.cancel()
 	}
@@ -111,7 +128,12 @@ func (s *ApiService) startBrowserLocationReconcileLocked(bundle oapi.BrowserLoca
 	if reconcile == nil {
 		reconcile = s.reconcileBrowserLocation
 	}
-	go reconcile(ctx, bundle)
+	go func() {
+		reconcile(ctx, bundle)
+		s.browserLocationMu.Lock()
+		s.notifyBrowserLocationLocked()
+		s.browserLocationMu.Unlock()
+	}()
 }
 
 func (s *ApiService) reconcileBrowserLocation(ctx context.Context, bundle oapi.BrowserLocationBundle) {
@@ -124,6 +146,7 @@ func (s *ApiService) reconcileBrowserLocation(ctx context.Context, bundle oapi.B
 			s.browserLocation.lastError = err.Error()
 			s.browserLocation.rejected = isCDPInvalidParams(err)
 			s.browserLocation.failures.Add(1)
+			s.notifyBrowserLocationLocked()
 			logger.FromContext(ctx).Error("browser location did not converge", "error", err, "generation", bundle.Generation)
 		}
 		return
@@ -169,6 +192,7 @@ func (s *ApiService) confirmBrowserLocation(ctx context.Context, bundle oapi.Bro
 		if err := s.persistBrowserLocationState(browserlocation.State{Accepted: &location, Confirmed: true}); err != nil {
 			s.browserLocation.lastError = err.Error()
 			s.browserLocation.failures.Add(1)
+			s.notifyBrowserLocationLocked()
 			return false
 		}
 	}
@@ -177,6 +201,7 @@ func (s *ApiService) confirmBrowserLocation(ctx context.Context, bundle oapi.Bro
 	s.browserLocation.lastError = ""
 	s.browserLocation.appliedCount.Add(1)
 	s.browserLocation.convergenceMs.Store(uint64(time.Since(started).Milliseconds()))
+	s.notifyBrowserLocationLocked()
 	return s.browserLocation.components.RenderersPending > 0
 }
 
@@ -470,6 +495,10 @@ func (s *ApiService) observeChromiumUpstream() {
 func (s *ApiService) browserLocationSnapshot() oapi.BrowserLocationStatus {
 	s.browserLocationMu.Lock()
 	defer s.browserLocationMu.Unlock()
+	return s.browserLocationSnapshotLocked()
+}
+
+func (s *ApiService) browserLocationSnapshotLocked() oapi.BrowserLocationStatus {
 	return oapi.BrowserLocationStatus{
 		Accepted:            s.browserLocation.accepted,
 		Applied:             s.browserLocation.applied,
@@ -570,6 +599,7 @@ func (s *ApiService) pauseLocationForChromiumRestart() {
 	s.browserLocation.applied = nil
 	s.browserLocation.components = oapi.BrowserLocationComponents{}
 	s.browserLocation.lastError = ""
+	s.notifyBrowserLocationLocked()
 }
 
 func (s *ApiService) resumeLocationAfterChromiumRestart() {
@@ -606,6 +636,7 @@ func (s *ApiService) reapplyBrowserLocation(ctx context.Context) error {
 	if accepted := s.browserLocation.accepted; accepted != nil && browserLocationBundlesEqual(*seed, *accepted) && browserLocationConfirmed(s.browserLocation.components, true) {
 		s.browserLocation.applied = seed
 		s.browserLocation.lastError = ""
+		s.notifyBrowserLocationLocked()
 		if s.browserLocation.components.RenderersPending > 0 {
 			watchCtx, cancel := context.WithCancel(s.lifecycleCtx)
 			s.browserLocation.cancel = cancel
@@ -629,22 +660,28 @@ func (s *ApiService) waitBrowserLocationApplied(ctx context.Context, bundle oapi
 	// shorter timeout; the caller can give up without dropping accepted intent.
 	ctx, cancel := context.WithTimeout(ctx, chromiumDevToolsReadyTimeout+browserLocationApplyTimeout)
 	defer cancel()
-	ticker := time.NewTicker(25 * time.Millisecond)
-	defer ticker.Stop()
 	for {
-		status := s.browserLocationSnapshot()
+		s.browserLocationMu.Lock()
+		status := s.browserLocationSnapshotLocked()
+		var waitCh <-chan struct{}
 		switch {
 		case status.Accepted == nil || !browserLocationBundlesEqual(*status.Accepted, bundle):
+			s.browserLocationMu.Unlock()
 			return status, errConflictBrowserLocation
 		case status.Applied != nil && browserLocationBundlesEqual(*status.Applied, bundle):
+			s.browserLocationMu.Unlock()
 			return status, nil
 		case status.Error != nil:
+			s.browserLocationMu.Unlock()
 			return status, errors.New(*status.Error)
+		default:
+			waitCh = s.browserLocationChangedLocked()
+			s.browserLocationMu.Unlock()
 		}
 		select {
 		case <-ctx.Done():
-			return status, fmt.Errorf("browser location did not apply: %w", ctx.Err())
-		case <-ticker.C:
+			return s.browserLocationSnapshot(), fmt.Errorf("browser location did not apply: %w", ctx.Err())
+		case <-waitCh:
 		}
 	}
 }
