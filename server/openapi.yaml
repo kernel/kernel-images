@@ -1820,9 +1820,10 @@ paths:
       description: >
         Applies a location to the running browser without restarting it and
         returns success once the browser confirms it and the image saves it.
-        On restart, the image uses the last saved location, not a pending
-        request. A managed restart checks that the new browser confirms that
-        saved location before reporting success.
+        During a managed restart, the image still accepts requests in generation
+        order. Chromium starts with the last saved location. After checking
+        that selection, the image applies the newest pending request. A caller
+        timing out after acceptance does not cancel that update.
 
 
         Set by the control plane, which persists the session's location; a
