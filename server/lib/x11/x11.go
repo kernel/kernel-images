@@ -11,10 +11,8 @@ import (
 )
 
 // WaitForDisplay blocks until the X server is reachable on display :N, returning
-// the time spent waiting. It tries both the named unix socket (Xorg, headful)
-// and the abstract namespace socket (Xvfb runs with -nolisten unix, which
-// disables the named socket but leaves the abstract one). Cheaper than spawning
-// xdpyinfo in a loop.
+// the time spent waiting. It tries both the filesystem and abstract Unix
+// sockets instead of spawning xdpyinfo in a loop.
 //
 // If the deadline elapses, WaitForDisplay still returns; callers can compare
 // the returned duration against timeout to detect a miss.
