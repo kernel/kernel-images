@@ -88,12 +88,13 @@ type ApiService struct {
 
 	// chromiumConfigMu serializes configuration changes that may restart Chromium
 	// or mutate its runtime flags and policies.
-	chromiumConfigMu sync.RWMutex
+	chromiumConfigMu sync.Mutex
 
 	browserLocationMu        sync.Mutex
 	browserLocationApplyMu   sync.Mutex
 	browserLocationReconcile func(context.Context, oapi.BrowserLocationBundle)
 	browserLocation          struct {
+		paused        bool // managed stop/start; accept requests but defer live reconciliation
 		accepted      *oapi.BrowserLocationBundle
 		applied       *oapi.BrowserLocationBundle
 		components    oapi.BrowserLocationComponents
