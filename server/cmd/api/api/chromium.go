@@ -760,11 +760,8 @@ func (s *ApiService) stopChromium(ctx context.Context) error {
 //
 // Readiness is gated on two independent signals being satisfied together:
 //
-//  1. The UpstreamManager has observed a "DevTools listening on ws://..." log
-//     line whose URL differs from the URL we saw on entry (prevUpstream).
-//     UpstreamManager only updates its current URL after the new Chromium
-//     prints that line, so a new URL is the earliest reliable evidence that
-//     the new Chromium has bound its DevTools listener.
+//  1. A different browser URL, discovered directly via /json/version or
+//     from the Chromium log. The log follower can poll once per second.
 //  2. After dialing that new URL, a Browser.getVersion CDP round-trip
 //     succeeds. This rules out two failure modes that a bare websocket.Dial
 //     does not: a dial completing against a half-closed socket from the
@@ -785,9 +782,8 @@ func (s *ApiService) startChromiumAndWait(ctx context.Context, operation string)
 	log := logger.FromContext(ctx)
 	start := time.Now()
 
-	prevUpstream := s.upstreamMgr.Current()
-	updates, cancelSub := s.upstreamMgr.Subscribe()
-	defer cancelSub()
+	restart := s.upstreamMgr.BeginRestart()
+	defer restart.Close()
 
 	errCh := make(chan error, 1)
 	doneCh := make(chan struct{})
@@ -805,52 +801,25 @@ func (s *ApiService) startChromiumAndWait(ctx context.Context, operation string)
 
 	timeout := time.NewTimer(chromiumDevToolsReadyTimeout)
 	defer timeout.Stop()
-	ticker := time.NewTicker(250 * time.Millisecond)
+	ticker := time.NewTicker(25 * time.Millisecond)
 	defer ticker.Stop()
-
-	tryReady := func(upstream string) bool {
-		if upstream == "" || upstream == prevUpstream {
-			return false
-		}
-		dialCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
-		defer cancel()
-		c, err := cdpclient.Dial(dialCtx, upstream)
-		if err != nil {
-			return false
-		}
-		defer c.Close()
-		if _, err := c.GetBrowserVersion(dialCtx); err != nil {
-			log.Debug("dial succeeded but Browser.getVersion failed; ignoring", "operation", operation, "url", upstream, "err", err)
-			return false
-		}
-		return true
-	}
 
 	for {
 		select {
-		case upstream, ok := <-updates:
-			if ok && tryReady(upstream) {
-				log.Info("devtools ready", "operation", operation, "elapsed", time.Since(start).String())
-				return s.afterChromiumStart(ctx)
-			}
+		case <-ticker.C:
 		case err := <-errCh:
 			return err
 		case <-doneCh:
-			// supervisorctl start returned; the new chromium has been forked
-			// but its DevTools listener may not be bound yet. Do not try
-			// ready against the current upstream here -- it may still be the
-			// previous chromium's URL. Continue waiting for either the
-			// updates channel or the ticker to pick up the new URL.
 			doneCh = nil
-		case <-ticker.C:
-			if tryReady(s.upstreamMgr.Current()) {
-				log.Info("devtools ready", "operation", operation, "elapsed", time.Since(start).String())
-				return s.afterChromiumStart(ctx)
-			}
+			continue
 		case <-timeout.C:
 			status, statusOut, _ := chromiumSupervisorStatus(ctx)
 			log.Info("devtools not ready in time", "operation", operation, "elapsed", time.Since(start).String(), "supervisor_status", statusOut)
 			return fmt.Errorf("devtools not ready in time (chromium status: %s)", status)
+		}
+		if restart.Probe(context.WithoutCancel(ctx)) {
+			log.Info("devtools ready", "operation", operation, "elapsed", time.Since(start).String())
+			return s.afterChromiumStart(ctx)
 		}
 	}
 }

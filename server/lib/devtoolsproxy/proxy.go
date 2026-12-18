@@ -106,8 +106,10 @@ type UpstreamManager struct {
 	stopOnce   sync.Once
 	cancelTail context.CancelFunc
 
-	subsMu sync.RWMutex
-	subs   map[chan string]struct{}
+	subsMu  sync.Mutex
+	restart *Restart
+	logMu   sync.Mutex // serializes log confirmation with failed-start recovery
+	subs    map[chan string]struct{}
 }
 
 func NewUpstreamManager(logFilePath string, logger *slog.Logger) *UpstreamManager {
@@ -154,15 +156,28 @@ func (u *UpstreamManager) Current() string {
 	return val
 }
 
-func (u *UpstreamManager) setCurrent(url string) {
-	prev := u.Current()
-	if url != "" && url != prev {
+func (u *UpstreamManager) publish(prev, url string) bool {
+	u.subsMu.Lock()
+	defer u.subsMu.Unlock()
+	if current := u.Current(); current != prev {
+		return current == url
+	}
+	if u.restart != nil {
+		// A log line alone does not establish readiness during a managed restart.
+		u.restart.hint = url
+		return false
+	}
+	u.setCurrentLocked(url)
+	return true
+}
+
+func (u *UpstreamManager) setCurrentLocked(url string) {
+	if url != "" && url != u.Current() {
 		u.logger.Info("devtools upstream updated", slog.String("url", url))
 		u.currentURL.Store(url)
 		// Broadcast update to subscribers without blocking. If a subscriber's
 		// channel buffer (size 1) is full, replace the buffered value with the
 		// latest update to avoid dropping notifications entirely.
-		u.subsMu.RLock()
 		for ch := range u.subs {
 			select {
 			case ch <- url:
@@ -180,14 +195,13 @@ func (u *UpstreamManager) setCurrent(url string) {
 				}
 			}
 		}
-		u.subsMu.RUnlock()
 	}
 }
 
 // Subscribe returns a channel that receives new upstream URLs as they are discovered.
 // The returned cancel function should be called to unsubscribe and release resources.
 func (u *UpstreamManager) Subscribe() (<-chan string, func()) {
-	// use channel size 1 to avoid setCurrent blocking/stalling on slow subscribers
+	// use channel size 1 to avoid publish blocking/stalling on slow subscribers
 	// also provides "latest-wins" semantics: only one notification can sit in the channel
 	ch := make(chan string, 1)
 	u.subsMu.Lock()
@@ -248,6 +262,7 @@ func (u *UpstreamManager) runTailOnce(ctx context.Context) {
 		_, _ = cmd.Process.Wait()
 	}()
 
+	var lastLogged string
 	scanner := bufio.NewScanner(stdout)
 	for scanner.Scan() {
 		select {
@@ -257,7 +272,8 @@ func (u *UpstreamManager) runTailOnce(ctx context.Context) {
 		}
 		line := scanner.Text()
 		if matches := devtoolsListeningRegexp.FindStringSubmatch(line); len(matches) == 2 {
-			u.setCurrent(matches[1])
+			u.observeLog(ctx, lastLogged, matches[1])
+			lastLogged = matches[1]
 		}
 	}
 	if err := scanner.Err(); err != nil && !errors.Is(err, context.Canceled) {

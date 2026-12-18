@@ -27,6 +27,10 @@ import (
 	"github.com/kernel/kernel-images/server/lib/wsproxy"
 )
 
+func (u *UpstreamManager) setCurrent(url string) {
+	u.publish(u.Current(), url)
+}
+
 func silentLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
 }
@@ -972,5 +976,53 @@ func TestWebSocketProxyRejectsInternalLocationMethods(t *testing.T) {
 	}
 	if got := <-methods; got != "Emulation.setLocaleOverride" {
 		t.Fatalf("standard Emulation method changed to %q", got)
+	}
+}
+
+func TestDelayedLogCannotRevertDiscoveredBrowser(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		fmt.Fprintf(w, `{"webSocketDebuggerUrl":"ws://%s/devtools/browser/current"}`, r.Host)
+	}))
+	defer srv.Close()
+	base := "ws" + strings.TrimPrefix(srv.URL, "http") + "/devtools/browser/"
+	mgr := NewUpstreamManager("", silentLogger())
+	mgr.setCurrent(base + "current")
+	updates, cancel := mgr.Subscribe()
+	defer cancel()
+	mgr.observeLog(t.Context(), base+"older", base+"old")
+	mgr.observeLog(t.Context(), base+"old", base+"current")
+	if calls.Load() != 2 {
+		t.Fatal("did not retry failed version lookup")
+	}
+	if mgr.publish(base+"old", base+"older") {
+		t.Fatal("accepted a stale probe")
+	}
+	select {
+	case got := <-updates:
+		t.Fatalf("unexpected notification: %s", got)
+	default:
+	}
+	if mgr.Current() != base+"current" {
+		t.Fatal("lost current browser")
+	}
+}
+
+func TestRestartDiscoveryStaysOnBrowserPort(t *testing.T) {
+	var redirects atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("/json/version", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/other", http.StatusFound)
+	})
+	mux.HandleFunc("/other", func(w http.ResponseWriter, r *http.Request) { redirects.Add(1) })
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	previous := "ws" + strings.TrimPrefix(srv.URL, "http") + "/devtools/browser/old"
+	if got := browserURL(t.Context(), previous); got != "" || redirects.Load() != 0 {
+		t.Fatal("followed a redirect during browser discovery")
 	}
 }
