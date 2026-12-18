@@ -168,10 +168,16 @@ func TestWithoutEnvironmentVariable(t *testing.T) {
 func TestStartupTimezone(t *testing.T) {
 	values := map[string]string{"TZ": "America/Chicago", "KERNEL_BROWSER_TIMEZONE": "Europe/Berlin"}
 	getenv := func(key string) string { return values[key] }
-	state := []byte(`{"accepted":{"generation":2,"timezone":"Asia/Singapore"}}`)
-	accepted := acceptedLocation(func(string) ([]byte, error) { return state, nil })
-	noState := acceptedLocation(func(string) ([]byte, error) { return nil, os.ErrNotExist })
+	state := []byte(`{"confirmed":true,"accepted":{"generation":2,"locale":"en-SG","languages":["en-SG","en"],"timezone":"Asia/Singapore"}}`)
+	accepted, err := confirmedLocation(func(string) ([]byte, error) { return state, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	noState, err := confirmedLocation(func(string) ([]byte, error) { return nil, os.ErrNotExist })
 
+	if err != nil {
+		t.Fatal(err)
+	}
 	if got := startupTimezone(getenv, accepted); got != "Asia/Singapore" {
 		t.Fatalf("restart must keep the accepted timezone, got %s", got)
 	}
@@ -199,5 +205,22 @@ func TestWithAcceptedLanguages(t *testing.T) {
 	}
 	if got := withAcceptedLanguages(flags, nil); !reflect.DeepEqual(got, flags) {
 		t.Fatalf("flags must be unchanged before a location is accepted, got %v", got)
+	}
+}
+
+func TestLaunchSeedUsesConfirmedRecordOnly(t *testing.T) {
+	const loc = `"accepted":{"generation":4294967297,"locale":"en-GB","languages":["en-GB","en"],"timezone":"GMT"}`
+	for _, tc := range []struct{ state, want string }{
+		{"{" + loc + "}", ""},
+		{`{"confirmed":true,` + loc + "}", `KERNEL_SESSION_LOCATION={"generation":4294967297,"locale":"en-GB","acceptLanguages":"en-GB,en","timezone":"Etc/GMT"}`},
+	} {
+		got, err := confirmedLocation(func(string) ([]byte, error) { return []byte(tc.state), nil })
+		if err != nil {
+			t.Fatal(err)
+		}
+		seed, err := locationSeed(got)
+		if err != nil || seed != tc.want {
+			t.Errorf("seed = %q, %v; want %q", seed, err, tc.want)
+		}
 	}
 }

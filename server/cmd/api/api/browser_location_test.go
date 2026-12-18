@@ -97,7 +97,9 @@ func TestBrowserLocationGenerationOrdering(t *testing.T) {
 func TestBrowserLocationStateSurvivesAPIRestart(t *testing.T) {
 	service := newBrowserLocationStateService(t)
 	bundle := testLocationBundle(1)
-	require.NoError(t, service.acceptBrowserLocation(bundle))
+	stubLocaltime(t)
+	fakeLocationChromium(t, service, func() map[string]any { return map[string]any{"renderersConverged": true} })
+	require.IsType(t, oapi.SetBrowserLocation200JSONResponse{}, service.applyBrowserLocation(context.Background(), bundle))
 
 	restored := &ApiService{lifecycleCtx: service.lifecycleCtx}
 	restored.browserLocationReconcile = func(context.Context, oapi.BrowserLocationBundle) {}
@@ -151,23 +153,37 @@ func TestBrowserLocationReconcilesAfterChromiumRestart(t *testing.T) {
 	assert.Equal(t, oapi.BrowserLocationComponents{}, status.Components)
 }
 
-func TestBrowserLocationPersistenceFailureAcceptsNothing(t *testing.T) {
+func TestOnlyCurrentConfirmationChangesLocationFile(t *testing.T) {
 	service := newBrowserLocationStateService(t)
-	t.Setenv("KERNEL_BROWSER_LOCATION_STATE_PATH", "/proc/kernel-browser-location-state")
-	err := service.acceptBrowserLocation(testLocationBundle(1))
-	require.Error(t, err)
-	assert.Nil(t, service.browserLocationSnapshot().Accepted)
+	one, two := testLocationBundle(1), testLocationBundle(2)
+	require.NoError(t, service.acceptBrowserLocation(one))
+	_, err := os.Stat(service.browserLocationStatePath())
+	require.ErrorIs(t, err, os.ErrNotExist)
+	service.confirmBrowserLocation(context.Background(), one, time.Now())
+	read := func() browserLocationDurableState {
+		t.Helper()
+		data, err := os.ReadFile(service.browserLocationStatePath())
+		require.NoError(t, err)
+		var saved browserLocationDurableState
+		require.NoError(t, json.Unmarshal(data, &saved))
+		return saved
+	}
+	require.Equal(t, browserLocationDurableState{Accepted: &one, Confirmed: true}, read())
+	require.NoError(t, service.acceptBrowserLocation(two))
+	require.Equal(t, &one, read().Accepted)
+	service.confirmBrowserLocation(context.Background(), two, time.Now())
+	service.confirmBrowserLocation(context.Background(), one, time.Now())
+	require.Equal(t, &two, read().Accepted)
 }
 
 func TestSetBrowserLocationPersistenceFailure(t *testing.T) {
+	stubLocaltime(t)
 	service := newBrowserLocationStateService(t)
-	require.NoError(t, service.acceptBrowserLocation(testLocationBundle(1)))
+	fakeLocationChromium(t, service, func() map[string]any { return map[string]any{"renderersConverged": true} })
 	t.Setenv("KERNEL_BROWSER_LOCATION_STATE_PATH", "/proc/kernel-browser-location-state")
-	bundle := testLocationBundle(2)
-
-	resp := service.applyBrowserLocation(context.Background(), bundle)
-
-	require.IsType(t, oapi.SetBrowserLocation500JSONResponse{}, resp)
+	require.IsType(t, oapi.SetBrowserLocation500JSONResponse{}, service.applyBrowserLocation(context.Background(), testLocationBundle(1)))
+	require.Nil(t, service.browserLocationSnapshot().Applied)
+	require.Contains(t, snapshotError(service), "browser location state")
 }
 
 // The API retries after a 409, so stale and conflicting bundles must report it.
