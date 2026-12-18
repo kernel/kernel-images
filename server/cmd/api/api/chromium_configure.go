@@ -9,7 +9,7 @@ import (
 	"mime/multipart"
 	"net/url"
 	"os"
-	"os/exec"
+	"os/user"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -747,7 +747,28 @@ func (s *ApiService) fetchExtensionRefs(ctx context.Context, st *chromiumConfigu
 	return nil
 }
 
+func chromiumProfileOwner() (int, int, error) {
+	u, err := user.Lookup("kernel")
+	if err != nil {
+		return 0, 0, err
+	}
+	g, err := user.LookupGroup("kernel")
+	if err != nil {
+		return 0, 0, err
+	}
+	uid, err := strconv.Atoi(u.Uid)
+	if err != nil {
+		return 0, 0, err
+	}
+	gid, err := strconv.Atoi(g.Gid)
+	return uid, gid, err
+}
+
 func chromiumPrepareProfileArchive(profilePath string, strip int) (preparedDir string, cleanup func(), err error) {
+	uid, gid, err := chromiumProfileOwner()
+	if err != nil {
+		return "", nil, fmt.Errorf("resolve profile owner: %w", err)
+	}
 	parent := filepath.Dir(userDataProfileDir)
 	if err := os.MkdirAll(parent, 0o755); err != nil {
 		return "", nil, fmt.Errorf("mkdir user-data parent: %w", err)
@@ -766,14 +787,9 @@ func chromiumPrepareProfileArchive(profilePath string, strip int) (preparedDir s
 		return "", nil, err
 	}
 	defer f.Close()
-	if err := zstdutil.UntarZstd(f, preparedDir, strip); err != nil {
+	if err := zstdutil.UntarZstdOwned(f, preparedDir, strip, uid, gid); err != nil {
 		cleanup()
 		return "", nil, fmt.Errorf("extract profile archive: %w", err)
-	}
-	out, err := exec.Command("chown", "-R", "kernel:kernel", preparedDir).CombinedOutput()
-	if err != nil {
-		cleanup()
-		return "", nil, fmt.Errorf("chown user-data: %w (%s)", err, string(out))
 	}
 	return preparedDir, cleanup, nil
 }

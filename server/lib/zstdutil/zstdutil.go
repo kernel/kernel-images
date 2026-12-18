@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/klauspost/compress/zstd"
+	"golang.org/x/sys/unix"
 )
 
 // CompressionLevel represents the zstd compression level.
@@ -134,6 +135,10 @@ func TarZstdDir(w io.Writer, sourceDir string, level CompressionLevel) error {
 // UntarZstd extracts a tar.zst archive from the reader to the destination directory.
 // stripComponents specifies the number of leading path components to strip.
 func UntarZstd(r io.Reader, destDir string, stripComponents int) error {
+	return untarZstd(r, destDir, stripComponents, nil)
+}
+
+func untarZstd(r io.Reader, destDir string, stripComponents int, owner *archiveOwner) error {
 	// Create zstd decoder
 	zr, err := zstd.NewReader(r,
 		zstd.WithDecoderConcurrency(1), // Synchronous for predictable streaming
@@ -146,9 +151,10 @@ func UntarZstd(r io.Reader, destDir string, stripComponents int) error {
 	// Create tar reader on top of zstd
 	tr := tar.NewReader(zr)
 
-	// Ensure destination directory exists
-	if err := os.MkdirAll(destDir, 0755); err != nil {
-		return fmt.Errorf("create dest dir: %w", err)
+	if owner == nil {
+		if err := os.MkdirAll(destDir, 0755); err != nil {
+			return fmt.Errorf("create dest dir: %w", err)
+		}
 	}
 
 	// Extract files
@@ -186,18 +192,22 @@ func UntarZstd(r io.Reader, destDir string, stripComponents int) error {
 
 		switch header.Typeflag {
 		case tar.TypeDir:
-			if err := os.MkdirAll(destPath, os.FileMode(header.Mode)); err != nil {
+			if err := owner.mkdirAll(destPath, os.FileMode(header.Mode)); err != nil {
 				return fmt.Errorf("create directory %s: %w", destPath, err)
 			}
 
 		case tar.TypeReg:
 			// Ensure parent directory exists
-			if err := os.MkdirAll(filepath.Dir(destPath), 0755); err != nil {
+			if err := owner.mkdirAll(filepath.Dir(destPath), 0755); err != nil {
 				return fmt.Errorf("create parent dir for %s: %w", destPath, err)
 			}
 
 			// Create file
-			f, err := os.OpenFile(destPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, os.FileMode(header.Mode))
+			flags := os.O_CREATE | os.O_WRONLY | os.O_TRUNC
+			if owner != nil {
+				flags |= unix.O_NOFOLLOW
+			}
+			f, err := os.OpenFile(destPath, flags, os.FileMode(header.Mode))
 			if err != nil {
 				return fmt.Errorf("create file %s: %w", destPath, err)
 			}
@@ -206,7 +216,13 @@ func UntarZstd(r io.Reader, destDir string, stripComponents int) error {
 				f.Close()
 				return fmt.Errorf("extract file %s: %w", destPath, err)
 			}
+			if owner != nil {
+				err = f.Chown(owner.uid, owner.gid)
+			}
 			f.Close()
+			if err != nil {
+				return err
+			}
 
 		case tar.TypeSymlink:
 			// Security check for relative symlinks: ensure they don't escape destDir
@@ -221,15 +237,20 @@ func UntarZstd(r io.Reader, destDir string, stripComponents int) error {
 			}
 
 			// Ensure parent directory exists
-			if err := os.MkdirAll(filepath.Dir(destPath), 0755); err != nil {
+			if err := owner.mkdirAll(filepath.Dir(destPath), 0755); err != nil {
 				return fmt.Errorf("create parent dir for symlink %s: %w", destPath, err)
 			}
 
 			// Remove existing file if present
-			os.Remove(destPath)
+			owner.remove(destPath)
 
 			if err := os.Symlink(header.Linkname, destPath); err != nil {
 				return fmt.Errorf("create symlink %s: %w", destPath, err)
+			}
+			if owner != nil {
+				if err := os.Lchown(destPath, owner.uid, owner.gid); err != nil {
+					return err
+				}
 			}
 
 		case tar.TypeLink:
@@ -244,18 +265,17 @@ func UntarZstd(r io.Reader, destDir string, stripComponents int) error {
 			}
 			linkPath := filepath.Join(destDir, linkName)
 
-			// Security check: ensure hard link target is within destDir
-			if !strings.HasPrefix(filepath.Clean(linkPath), filepath.Clean(destDir)+string(os.PathSeparator)) {
+			// A hard link shares its target's ownership. Never resolve its parent through a symlink.
+			if !strings.HasPrefix(filepath.Clean(linkPath), filepath.Clean(destDir)+string(os.PathSeparator)) ||
+				(owner != nil && !owner.dirs[filepath.Dir(linkPath)]) {
 				return fmt.Errorf("illegal hard link target: %s -> %s", header.Name, header.Linkname)
 			}
-
-			// Ensure parent directory exists
-			if err := os.MkdirAll(filepath.Dir(destPath), 0755); err != nil {
+			if err := owner.mkdirAll(filepath.Dir(destPath), 0755); err != nil {
 				return fmt.Errorf("create parent dir for link %s: %w", destPath, err)
 			}
 
 			// Remove existing file if present
-			os.Remove(destPath)
+			owner.remove(destPath)
 
 			if err := os.Link(linkPath, destPath); err != nil {
 				return fmt.Errorf("create hard link %s: %w", destPath, err)
