@@ -657,21 +657,6 @@ func supervisorctlArgv(verb string, prog string) []string {
 	return []string{"-c", supervisorCtlConf, verb, prog}
 }
 
-func chromiumSupervisorStatus(ctx context.Context) (string, string, error) {
-	cmdCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer cancel()
-	out, err := exec.CommandContext(cmdCtx, "supervisorctl", supervisorctlArgv("status", "chromium")...).CombinedOutput()
-	text := strings.TrimSpace(string(out))
-	fields := strings.Fields(text)
-	if len(fields) >= 2 {
-		return fields[1], text, nil
-	}
-	if err != nil {
-		return "", text, err
-	}
-	return "", text, fmt.Errorf("unexpected supervisorctl status output: %q", text)
-}
-
 func waitChromiumSupervisorStatus(ctx context.Context, want string, timeout time.Duration) (string, error) {
 	deadline := time.Now().Add(timeout)
 	var last string
@@ -706,10 +691,9 @@ func (s *ApiService) stopChromium(ctx context.Context) error {
 	start := time.Now()
 	cmdCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
 	defer cancel()
-	log.Info("stopping chromium via supervisorctl")
-	out, err := exec.CommandContext(cmdCtx, "supervisorctl", supervisorctlArgv("stop", "chromium")...).CombinedOutput()
-	if err != nil {
-		log.Error("failed to stop chromium", "error", err, "out", string(out))
+	log.Info("stopping chromium via supervisord")
+	if err := runChromiumSupervisor(cmdCtx, "stop"); err != nil {
+		log.Error("failed to stop chromium", "error", err)
 		status, statusOut, statusErr := chromiumSupervisorStatus(ctx)
 		if statusErr == nil {
 			switch status {
@@ -735,7 +719,7 @@ func (s *ApiService) stopChromium(ctx context.Context) error {
 				}
 			}
 		}
-		return fmt.Errorf("supervisorctl stop chromium failed: %w", err)
+		return fmt.Errorf("supervisord stop chromium failed: %w", err)
 	}
 	confirmed := true
 	if stoppedOut, waitErr := waitChromiumSupervisorStatus(ctx, "STOPPED", 30*time.Second); waitErr != nil {
@@ -792,10 +776,9 @@ func (s *ApiService) startChromiumAndWait(ctx context.Context, operation string)
 		defer close(doneCh)
 		cmdCtx, cancelCmd := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
 		defer cancelCmd()
-		out, err := exec.CommandContext(cmdCtx, "supervisorctl", supervisorctlArgv("start", "chromium")...).CombinedOutput()
-		if err != nil {
-			log.Error("failed to start chromium", "error", err, "out", string(out))
-			errCh <- fmt.Errorf("supervisorctl start chromium failed: %w", err)
+		if err := runChromiumSupervisor(cmdCtx, "start"); err != nil {
+			log.Error("failed to start chromium", "error", err)
+			errCh <- fmt.Errorf("supervisord start chromium failed: %w", err)
 		}
 	}()
 
