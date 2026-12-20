@@ -2,15 +2,23 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"errors"
+	"fmt"
 	"io"
 	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
+	"github.com/coder/websocket"
+	"github.com/coder/websocket/wsjson"
 	oapi "github.com/kernel/kernel-images/server/lib/oapi"
+	"github.com/kernel/kernel-images/server/lib/zstdutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -316,4 +324,204 @@ func TestChromiumCfgParseMultipartMultipleExtensionPairs(t *testing.T) {
 	require.Len(t, st.extItems, 2)
 	require.Equal(t, "one", st.extItems[0].name)
 	require.Equal(t, "two", st.extItems[1].name)
+}
+
+func TestChromiumCfgParseMultipartStreamingProfileArchive(t *testing.T) {
+	prevUserData := userDataProfileDir
+	userDataProfileDir = filepath.Join(t.TempDir(), "user-data")
+	t.Cleanup(func() { userDataProfileDir = prevUserData })
+
+	makeArchive := func(t *testing.T, prefix string) []byte {
+		t.Helper()
+		src := t.TempDir()
+		root := filepath.Join(src, prefix)
+		require.NoError(t, os.MkdirAll(filepath.Join(root, "Default", "Sessions"), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(root, "Local State"), []byte(`{"ok":true}`), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(root, "Default", "Sessions", "Tabs_1"), []byte("tabs"), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(root, "Default", "Preferences"), []byte(`{}`), 0o644))
+		blob, err := zstdutil.TarZstdDirToBytes(src, zstdutil.LevelFastest)
+		require.NoError(t, err)
+		return blob
+	}
+
+	t.Run("streams directly into staging dir and skips sessions when start_url precedes archive", func(t *testing.T) {
+		archive := makeArchive(t, "")
+		buf := bytes.NewBuffer(nil)
+		w := multipart.NewWriter(buf)
+		require.NoError(t, w.WriteField("start_url", "https://example.com"))
+		part, err := w.CreateFormFile("profile_archive", "profile.tar.zst")
+		require.NoError(t, err)
+		_, err = part.Write(archive)
+		require.NoError(t, err)
+		require.NoError(t, w.Close())
+
+		st := &chromiumConfigureState{}
+		require.NoError(t, chromiumCfgParseMultipart(multipart.NewReader(buf, w.Boundary()), st))
+		defer st.cleanup()
+
+		require.True(t, st.hasProfile)
+		require.Empty(t, st.profileTemp, "streaming path must not create a temp archive file")
+		require.NotEmpty(t, st.preparedProfileDir)
+		require.True(t, st.skippedSessions)
+
+		require.FileExists(t, filepath.Join(st.preparedProfileDir, "Local State"))
+		require.FileExists(t, filepath.Join(st.preparedProfileDir, "Default", "Preferences"))
+		_, err = os.Stat(filepath.Join(st.preparedProfileDir, "Default", "Sessions"))
+		require.True(t, os.IsNotExist(err))
+	})
+
+	t.Run("handles late strip_components arriving after profile_archive", func(t *testing.T) {
+		archive := makeArchive(t, filepath.Join("a", "b"))
+		buf := bytes.NewBuffer(nil)
+		w := multipart.NewWriter(buf)
+		part, err := w.CreateFormFile("profile_archive", "profile.tar.zst")
+		require.NoError(t, err)
+		_, err = part.Write(archive)
+		require.NoError(t, err)
+		require.NoError(t, w.WriteField("strip_components", "2"))
+		require.NoError(t, w.Close())
+
+		st := &chromiumConfigureState{}
+		require.NoError(t, chromiumCfgParseMultipart(multipart.NewReader(buf, w.Boundary()), st))
+		defer st.cleanup()
+
+		require.Equal(t, 2, st.stripComponents)
+		require.Equal(t, 2, st.extractedStripComponents)
+		require.False(t, st.skippedSessions, "post-promotion session strip must still run when start_url is set")
+		require.FileExists(t, filepath.Join(st.preparedProfileDir, "Local State"))
+		require.FileExists(t, filepath.Join(st.preparedProfileDir, "Default", "Preferences"))
+	})
+
+	t.Run("corrupt profile_archive returns profile step error and cleans staging dir", func(t *testing.T) {
+		buf := bytes.NewBuffer(nil)
+		w := multipart.NewWriter(buf)
+		part, err := w.CreateFormFile("profile_archive", "bad.tar.zst")
+		require.NoError(t, err)
+		_, err = part.Write([]byte("not a valid zstd stream"))
+		require.NoError(t, err)
+		require.NoError(t, w.Close())
+
+		st := &chromiumConfigureState{}
+		err = chromiumCfgParseMultipart(multipart.NewReader(buf, w.Boundary()), st)
+		defer st.cleanup()
+		require.Error(t, err)
+		var parseErr chromiumCfgParseError
+		require.ErrorAs(t, err, &parseErr)
+		require.True(t, parseErr.internal)
+		require.Equal(t, chromiumConfigureStepProfile, parseErr.step)
+		require.Empty(t, st.preparedProfileDir)
+	})
+}
+
+func TestChromiumInstallPreparedProfile_ReturnsBackupDir(t *testing.T) {
+	parent := t.TempDir()
+	prevUserData := userDataProfileDir
+	userDataProfileDir = filepath.Join(parent, "user-data")
+	t.Cleanup(func() { userDataProfileDir = prevUserData })
+
+	require.NoError(t, os.MkdirAll(userDataProfileDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(userDataProfileDir, "old.txt"), []byte("old"), 0o644))
+
+	prepared := filepath.Join(parent, ".user-data-new-test")
+	require.NoError(t, os.MkdirAll(prepared, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(prepared, "new.txt"), []byte("new"), 0o644))
+
+	backupDir, err := chromiumInstallPreparedProfile(prepared)
+	require.NoError(t, err)
+	require.FileExists(t, filepath.Join(userDataProfileDir, "new.txt"))
+	_, err = os.Stat(filepath.Join(userDataProfileDir, "old.txt"))
+	require.True(t, os.IsNotExist(err))
+	require.Contains(t, filepath.Base(backupDir), ".user-data-old-")
+	require.FileExists(t, filepath.Join(backupDir, "old.txt"), "backup removal is deferred until after Chromium boot")
+}
+
+func TestChromiumConfigureRestart_DefersBackupRemovalPastChromiumReady(t *testing.T) {
+	for _, failPostRestart := range []bool{false, true} {
+		name := "success"
+		if failPostRestart {
+			name = "error_after_restart"
+		}
+		t.Run(name, func(t *testing.T) {
+			parent := t.TempDir()
+			prevUserData := userDataProfileDir
+			userDataProfileDir = filepath.Join(parent, "user-data")
+			t.Cleanup(func() { userDataProfileDir = prevUserData })
+			require.NoError(t, os.MkdirAll(userDataProfileDir, 0o755))
+			require.NoError(t, os.WriteFile(filepath.Join(userDataProfileDir, "old.txt"), []byte("old"), 0o644))
+
+			binDir := t.TempDir()
+			script := "#!/bin/sh\ncase \"$*\" in *status*) echo \"chromium STOPPED\" ;; esac\nexit 0\n"
+			require.NoError(t, os.WriteFile(filepath.Join(binDir, "supervisorctl"), []byte(script), 0o755))
+			t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+			var versionProbed atomic.Bool
+			mux := http.NewServeMux()
+			mux.HandleFunc("/json/version", func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprintf(w, `{"webSocketDebuggerUrl":"ws://%s/devtools/browser/new"}`, r.Host)
+			})
+			mux.HandleFunc("/devtools/browser/new", func(w http.ResponseWriter, r *http.Request) {
+				c, err := websocket.Accept(w, r, nil)
+				if err != nil {
+					return
+				}
+				defer c.CloseNow()
+				var req struct {
+					ID     int
+					Method string
+				}
+				if wsjson.Read(r.Context(), c, &req) != nil {
+					return
+				}
+				if req.Method == "Browser.getVersion" {
+					versionProbed.Store(true)
+					_ = wsjson.Write(r.Context(), c, map[string]any{"id": req.ID, "result": map[string]string{"product": "Chrome/test"}})
+				}
+			})
+			srv := httptest.NewServer(mux)
+			defer srv.Close()
+
+			base := "ws" + strings.TrimPrefix(srv.URL, "http") + "/devtools/browser/"
+			svc := newPromotionService(t, base+"old")
+
+			src := t.TempDir()
+			require.NoError(t, os.WriteFile(filepath.Join(src, "Local State"), []byte(`{"restored":true}`), 0o600))
+			archive, err := zstdutil.TarZstdDirToBytes(src, zstdutil.LevelFastest)
+			require.NoError(t, err)
+			archivePath := filepath.Join(t.TempDir(), "profile.tar.zst")
+			require.NoError(t, os.WriteFile(archivePath, archive, 0o600))
+
+			var removedDir string
+			var removedAfterReady bool
+			prevRemove := removeBackupProfileDir
+			removeBackupProfileDir = func(dir string) {
+				removedDir = dir
+				removedAfterReady = versionProbed.Load()
+				_ = os.RemoveAll(dir)
+			}
+			t.Cleanup(func() { removeBackupProfileDir = prevRemove })
+
+			var postCheck chromiumConfigurePostRestartCheck
+			if failPostRestart {
+				postCheck = func() oapi.ChromiumConfigureResponseObject {
+					require.Empty(t, removedDir)
+					return cfg500ConfigureStep(chromiumConfigureStepExtensions, "forced post-restart error")
+				}
+			}
+
+			st := &chromiumConfigureState{hasProfile: true, profileTemp: archivePath}
+			svc.chromiumConfigMu.Lock()
+			resp := svc.chromiumConfigureRestart(context.Background(), st, startURLParsed{}, nil, postCheck)
+			svc.chromiumConfigMu.Unlock()
+
+			if failPostRestart {
+				require.NotNil(t, resp)
+			} else {
+				require.Nil(t, resp)
+			}
+			require.NotEmpty(t, removedDir, "backup directory must be cleaned up on both success and error paths")
+			require.True(t, removedAfterReady, "backup removal must happen only after Chromium is ready")
+			_, err = os.Stat(removedDir)
+			require.True(t, os.IsNotExist(err))
+		})
+	}
 }

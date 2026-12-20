@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
+	"syscall"
 
 	"github.com/klauspost/compress/zstd"
 )
@@ -131,27 +133,176 @@ func TarZstdDir(w io.Writer, sourceDir string, level CompressionLevel) error {
 	return nil
 }
 
+// UntarOptions configures tar.zst extraction in UntarZstdWithOptions.
+type UntarOptions struct {
+	// StripComponents specifies the number of leading path components to strip.
+	StripComponents int
+	// DecoderConcurrency sets the zstd decoder concurrency.
+	// Values <= 0 default to 1 (synchronous decoding, so early extraction
+	// errors return without waiting on a background stream reader).
+	DecoderConcurrency int
+	// HasChown enables inline ownership updates on destDir and every created
+	// entry. Symlinks are updated with os.Lchown so link targets are never followed.
+	HasChown bool
+	ChownUID int
+	ChownGID int
+	// SkipPrefixes lists relative slash-separated path prefixes (evaluated after
+	// StripComponents) to skip during extraction.
+	SkipPrefixes []string
+}
+
+type cancelableReader struct {
+	r        io.Reader
+	canceled atomic.Bool
+}
+
+func (c *cancelableReader) Read(p []byte) (int, error) {
+	if c.canceled.Load() {
+		return 0, io.ErrClosedPipe
+	}
+	return c.r.Read(p)
+}
+
+func (c *cancelableReader) cancel() {
+	c.canceled.Store(true)
+}
+
 // UntarZstd extracts a tar.zst archive from the reader to the destination directory.
 // stripComponents specifies the number of leading path components to strip.
 func UntarZstd(r io.Reader, destDir string, stripComponents int) error {
-	// Create zstd decoder
-	zr, err := zstd.NewReader(r,
-		zstd.WithDecoderConcurrency(1), // Synchronous for predictable streaming
-	)
+	return UntarZstdWithOptions(r, destDir, UntarOptions{StripComponents: stripComponents})
+}
+
+// UntarZstdWithOptions extracts a tar.zst archive from r into destDir using the
+// provided options (directory creation cache, symlink-safe extraction,
+// optional inline Lchown, and prefix filtering).
+func UntarZstdWithOptions(r io.Reader, destDir string, opts UntarOptions) error {
+	concurrency := opts.DecoderConcurrency
+	if concurrency <= 0 {
+		concurrency = 1
+	}
+
+	var src io.Reader = r
+	var cancelSrc *cancelableReader
+	if concurrency > 1 {
+		cancelSrc = &cancelableReader{r: r}
+		src = cancelSrc
+	}
+
+	zr, err := zstd.NewReader(src, zstd.WithDecoderConcurrency(concurrency))
 	if err != nil {
 		return fmt.Errorf("create zstd decoder: %w", err)
 	}
-	defer zr.Close()
+	defer func() {
+		if cancelSrc != nil {
+			cancelSrc.cancel()
+		}
+		zr.Close()
+	}()
 
-	// Create tar reader on top of zstd
 	tr := tar.NewReader(zr)
 
-	// Ensure destination directory exists
-	if err := os.MkdirAll(destDir, 0755); err != nil {
+	cleanDest := filepath.Clean(destDir)
+	destPrefix := cleanDest + string(os.PathSeparator)
+
+	if err := os.MkdirAll(cleanDest, 0o755); err != nil {
 		return fmt.Errorf("create dest dir: %w", err)
 	}
+	if opts.HasChown {
+		if err := os.Lchown(cleanDest, opts.ChownUID, opts.ChownGID); err != nil {
+			return fmt.Errorf("chown dest dir %s: %w", cleanDest, err)
+		}
+	}
 
-	// Extract files
+	createdDirs := map[string]struct{}{
+		cleanDest: {},
+	}
+
+	ensureDir := func(dir string) error {
+		dir = filepath.Clean(dir)
+		if _, ok := createdDirs[dir]; ok {
+			return nil
+		}
+		var missing []string
+		for cur := dir; ; cur = filepath.Dir(cur) {
+			if _, ok := createdDirs[cur]; ok {
+				break
+			}
+			missing = append(missing, cur)
+			parent := filepath.Dir(cur)
+			if parent == cur || !strings.HasPrefix(cur, destPrefix) {
+				break
+			}
+		}
+		for i := len(missing) - 1; i >= 0; i-- {
+			d := missing[i]
+			if err := os.Mkdir(d, 0o755); err != nil {
+				if !os.IsExist(err) {
+					return err
+				}
+				fi, lerr := os.Lstat(d)
+				if lerr != nil {
+					return lerr
+				}
+				if !fi.IsDir() {
+					return fmt.Errorf("illegal path component (not a directory): %s", d)
+				}
+			}
+			if opts.HasChown {
+				if err := os.Lchown(d, opts.ChownUID, opts.ChownGID); err != nil {
+					return err
+				}
+			}
+			createdDirs[d] = struct{}{}
+		}
+		return nil
+	}
+
+	verifyNoSymlinkAncestors := func(target string) error {
+		cur := filepath.Clean(filepath.Dir(target))
+		for cur != cleanDest && strings.HasPrefix(cur, destPrefix) {
+			if _, ok := createdDirs[cur]; ok {
+				return nil
+			}
+			fi, err := os.Lstat(cur)
+			if err != nil {
+				return err
+			}
+			if !fi.IsDir() {
+				return fmt.Errorf("illegal path component (not a directory): %s", cur)
+			}
+			cur = filepath.Dir(cur)
+		}
+		return nil
+	}
+
+	var skipPrefixes []string
+	for _, p := range opts.SkipPrefixes {
+		p = strings.Trim(filepath.ToSlash(filepath.Clean(p)), "/")
+		if p != "" && p != "." {
+			skipPrefixes = append(skipPrefixes, p)
+		}
+	}
+	shouldSkip := func(rel string) bool {
+		if len(skipPrefixes) == 0 {
+			return false
+		}
+		relSlash := strings.TrimPrefix(filepath.ToSlash(filepath.Clean(rel)), "./")
+		for _, prefix := range skipPrefixes {
+			if relSlash == prefix || strings.HasPrefix(relSlash, prefix+"/") {
+				return true
+			}
+		}
+		return false
+	}
+
+	type deferredDirMode struct {
+		path string
+		mode os.FileMode
+	}
+	var deferredModes []deferredDirMode
+	copyBuf := make([]byte, 32*1024)
+
 	for {
 		header, err := tr.Next()
 		if err == io.EOF {
@@ -161,109 +312,154 @@ func UntarZstd(r io.Reader, destDir string, stripComponents int) error {
 			return fmt.Errorf("read tar header: %w", err)
 		}
 
-		// Apply strip-components
 		name := header.Name
-		if stripComponents > 0 {
+		if opts.StripComponents > 0 {
 			parts := strings.Split(name, string(os.PathSeparator))
-			if len(parts) <= stripComponents {
-				continue // Skip this entry, not enough components
+			if len(parts) <= opts.StripComponents {
+				continue
 			}
-			name = filepath.Join(parts[stripComponents:]...)
+			name = filepath.Join(parts[opts.StripComponents:]...)
 		}
 
-		// Skip empty names (can happen after stripping)
 		if name == "" || name == "." {
 			continue
 		}
+		if shouldSkip(name) {
+			continue
+		}
 
-		// Create full destination path
-		destPath := filepath.Join(destDir, name)
-
-		// Security check: prevent path traversal
-		if !strings.HasPrefix(filepath.Clean(destPath), filepath.Clean(destDir)+string(os.PathSeparator)) {
+		destPath := filepath.Clean(filepath.Join(cleanDest, name))
+		if !strings.HasPrefix(destPath, destPrefix) {
 			return fmt.Errorf("illegal file path: %s", header.Name)
 		}
 
 		switch header.Typeflag {
 		case tar.TypeDir:
-			if err := os.MkdirAll(destPath, os.FileMode(header.Mode)); err != nil {
+			if err := ensureDir(destPath); err != nil {
 				return fmt.Errorf("create directory %s: %w", destPath, err)
+			}
+			if mode := os.FileMode(header.Mode) & os.ModePerm; mode != 0 && mode != 0o755 {
+				if mode&0o200 == 0 {
+					deferredModes = append(deferredModes, deferredDirMode{path: destPath, mode: mode})
+				} else if err := os.Chmod(destPath, mode); err != nil {
+					return fmt.Errorf("chmod directory %s: %w", destPath, err)
+				}
 			}
 
 		case tar.TypeReg:
-			// Ensure parent directory exists
-			if err := os.MkdirAll(filepath.Dir(destPath), 0755); err != nil {
+			if err := ensureDir(filepath.Dir(destPath)); err != nil {
 				return fmt.Errorf("create parent dir for %s: %w", destPath, err)
 			}
+			if fi, err := os.Lstat(destPath); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("illegal file target (symlink): %s", header.Name)
+			}
 
-			// Create file
-			f, err := os.OpenFile(destPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, os.FileMode(header.Mode))
+			f, err := os.OpenFile(destPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC|syscall.O_NOFOLLOW, os.FileMode(header.Mode))
 			if err != nil {
 				return fmt.Errorf("create file %s: %w", destPath, err)
 			}
-
-			if _, err := io.Copy(f, tr); err != nil {
+			// Profiles are authenticated/size-bounded upstream and /fs/upload_zstd runs inside an isolated VM.
+			if _, err := io.CopyBuffer(f, tr, copyBuf); err != nil { // nosemgrep: go.lang.security.decompression_bomb.potential-dos-via-decompression-bomb
 				f.Close()
 				return fmt.Errorf("extract file %s: %w", destPath, err)
 			}
-			f.Close()
+			if opts.HasChown {
+				if err := f.Chown(opts.ChownUID, opts.ChownGID); err != nil {
+					f.Close()
+					return fmt.Errorf("chown file %s: %w", destPath, err)
+				}
+			}
+			if err := f.Close(); err != nil {
+				return fmt.Errorf("close file %s: %w", destPath, err)
+			}
 
 		case tar.TypeSymlink:
-			// Security check for relative symlinks: ensure they don't escape destDir
-			// Absolute symlinks are allowed (e.g., chromium creates symlinks to /tmp)
+			// Security check for relative symlinks: ensure they don't escape destDir.
+			// Absolute symlinks are allowed (e.g., chromium creates symlinks to /tmp).
 			if !filepath.IsAbs(header.Linkname) {
 				symlinkDir := filepath.Dir(destPath)
 				resolvedTarget := filepath.Clean(filepath.Join(symlinkDir, header.Linkname))
-				if !strings.HasPrefix(resolvedTarget, filepath.Clean(destDir)+string(os.PathSeparator)) &&
-					resolvedTarget != filepath.Clean(destDir) {
+				if !strings.HasPrefix(resolvedTarget, destPrefix) && resolvedTarget != cleanDest {
 					return fmt.Errorf("illegal symlink target (escapes destination): %s -> %s", header.Name, header.Linkname)
 				}
 			}
 
-			// Ensure parent directory exists
-			if err := os.MkdirAll(filepath.Dir(destPath), 0755); err != nil {
+			if err := ensureDir(filepath.Dir(destPath)); err != nil {
 				return fmt.Errorf("create parent dir for symlink %s: %w", destPath, err)
 			}
 
-			// Remove existing file if present
-			os.Remove(destPath)
+			delete(createdDirs, destPath)
+			_ = os.Remove(destPath)
 
 			if err := os.Symlink(header.Linkname, destPath); err != nil {
 				return fmt.Errorf("create symlink %s: %w", destPath, err)
 			}
+			if opts.HasChown {
+				if err := os.Lchown(destPath, opts.ChownUID, opts.ChownGID); err != nil {
+					return fmt.Errorf("lchown symlink %s: %w", destPath, err)
+				}
+			}
 
 		case tar.TypeLink:
-			// Hard link - apply strip-components to link target
 			linkName := header.Linkname
-			if stripComponents > 0 {
+			if opts.StripComponents > 0 {
 				parts := strings.Split(linkName, string(os.PathSeparator))
-				if len(parts) <= stripComponents {
-					continue // Skip this hard link, target has insufficient components
+				if len(parts) <= opts.StripComponents {
+					continue
 				}
-				linkName = filepath.Join(parts[stripComponents:]...)
+				linkName = filepath.Join(parts[opts.StripComponents:]...)
 			}
-			linkPath := filepath.Join(destDir, linkName)
-
-			// Security check: ensure hard link target is within destDir
-			if !strings.HasPrefix(filepath.Clean(linkPath), filepath.Clean(destDir)+string(os.PathSeparator)) {
+			if shouldSkip(linkName) {
+				continue
+			}
+			linkPath := filepath.Join(cleanDest, linkName)
+			if !strings.HasPrefix(filepath.Clean(linkPath), destPrefix) {
 				return fmt.Errorf("illegal hard link target: %s -> %s", header.Name, header.Linkname)
 			}
+			if err := verifyNoSymlinkAncestors(linkPath); err != nil {
+				return fmt.Errorf("illegal hard link target: %s -> %s: %w", header.Name, header.Linkname, err)
+			}
+			if fi, err := os.Lstat(linkPath); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("illegal hard link target (symlink): %s -> %s", header.Name, header.Linkname)
+			}
 
-			// Ensure parent directory exists
-			if err := os.MkdirAll(filepath.Dir(destPath), 0755); err != nil {
+			if err := ensureDir(filepath.Dir(destPath)); err != nil {
 				return fmt.Errorf("create parent dir for link %s: %w", destPath, err)
 			}
 
-			// Remove existing file if present
-			os.Remove(destPath)
+			delete(createdDirs, destPath)
+			_ = os.Remove(destPath)
 
 			if err := os.Link(linkPath, destPath); err != nil {
 				return fmt.Errorf("create hard link %s: %w", destPath, err)
 			}
 
 		default:
-			// Skip other types (devices, FIFOs, etc.)
 			continue
+		}
+	}
+
+	// Apply restrictive directory permissions deepest-first so children could be
+	// written while directories were still owner-writable. Re-verify each path
+	// with Lstat so a later tar entry replacing an empty dir with a symlink can
+	// never cause os.Chmod to follow the symlink outside destDir.
+	for i := len(deferredModes) - 1; i >= 0; i-- {
+		d := deferredModes[i]
+		if _, ok := createdDirs[d.path]; !ok {
+			continue
+		}
+		fi, err := os.Lstat(d.path)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return fmt.Errorf("stat directory %s: %w", d.path, err)
+		}
+		if !fi.IsDir() {
+			continue
+		}
+		if err := os.Chmod(d.path, d.mode); err != nil {
+			return fmt.Errorf("chmod directory %s: %w", d.path, err)
 		}
 	}
 
