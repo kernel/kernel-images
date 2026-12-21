@@ -616,7 +616,7 @@ func (s *ApiService) getCurrentResolution(ctx context.Context) (int, int, int, e
 	return w, h, rr, nil
 }
 
-var x11RootSize = x11.RootSize
+var x11RootSize = x11.RootSizeContext
 
 // getCurrentResolutionFromXrandr queries the current display resolution. On
 // Xvfb (headless), xrandr carries no refresh-rate metadata, so it reads root
@@ -630,16 +630,17 @@ func (s *ApiService) getCurrentResolutionFromXrandr(ctx context.Context) (int, i
 	display := s.resolveDisplayFromEnv()
 
 	if s.detectDisplayMode(ctx) == "xvfb" {
-		timeout := 2 * time.Second
-		if deadline, ok := ctx.Deadline(); ok {
-			if rem := time.Until(deadline); rem < timeout {
-				timeout = rem
-			}
+		if err := ctx.Err(); err != nil {
+			return 0, 0, 0, false, err
 		}
-		if timeout > 0 {
-			if w, h, ok := x11RootSize(display, timeout); ok {
-				return w, h, 60, false, nil
-			}
+		probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		w, h, ok := x11RootSize(probeCtx, display)
+		cancel()
+		if ok {
+			return w, h, 60, false, nil
+		}
+		if err := ctx.Err(); err != nil {
+			return 0, 0, 0, false, err
 		}
 	}
 

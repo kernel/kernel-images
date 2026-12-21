@@ -12,6 +12,7 @@ import (
 )
 
 const (
+	chromiumProcessName      = "chromium"
 	chromiumKillTimeout      = 2 * time.Second
 	chromiumKillPollInterval = 5 * time.Millisecond
 )
@@ -73,9 +74,12 @@ func findLiveProcessesByComm(procRoot, targetName string, selfPID int) ([]int, e
 // avoid spawning pkill/pgrep subprocesses, and falls back to pkill/pgrep on
 // platforms without /proc (such as macOS).
 func killExistingChromium() {
-	killExistingProcesses("/proc", "chromium", os.Getpid(), func(pid int) {
-		_ = syscall.Kill(pid, syscall.SIGKILL)
-	}, killExistingProcessesCLI, chromiumKillTimeout, chromiumKillPollInterval)
+	procKiller{
+		procRoot:    "/proc",
+		selfPID:     os.Getpid(),
+		killPID:     func(pid int) { _ = syscall.Kill(pid, syscall.SIGKILL) },
+		fallbackCLI: killExistingProcessesCLI,
+	}.killAll()
 }
 
 func killExistingProcessesCLI(targetName string, timeout time.Duration) {
@@ -90,11 +94,28 @@ func killExistingProcessesCLI(targetName string, timeout time.Duration) {
 	fmt.Fprintf(os.Stderr, "warning: chromium processes may still be running after kill attempt\n")
 }
 
-func killExistingProcesses(procRoot, targetName string, selfPID int, killFn func(int), fallbackFn func(string, time.Duration), timeout, pollInterval time.Duration) {
-	pids, err := findLiveProcessesByComm(procRoot, targetName, selfPID)
+type procKiller struct {
+	procRoot     string
+	selfPID      int
+	killPID      func(int)
+	fallbackCLI  func(targetName string, timeout time.Duration)
+	timeout      time.Duration
+	pollInterval time.Duration
+}
+
+func (k procKiller) killAll() {
+	timeout := k.timeout
+	if timeout <= 0 {
+		timeout = chromiumKillTimeout
+	}
+	pollInterval := k.pollInterval
+	if pollInterval <= 0 {
+		pollInterval = chromiumKillPollInterval
+	}
+	pids, err := findLiveProcessesByComm(k.procRoot, chromiumProcessName, k.selfPID)
 	if err != nil {
-		if fallbackFn != nil {
-			fallbackFn(targetName, timeout)
+		if k.fallbackCLI != nil {
+			k.fallbackCLI(chromiumProcessName, timeout)
 		}
 		return
 	}
@@ -102,12 +123,16 @@ func killExistingProcesses(procRoot, targetName string, selfPID int, killFn func
 		return
 	}
 	for _, pid := range pids {
-		killFn(pid)
+		k.killPID(pid)
 	}
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
-		remaining, err := findLiveProcessesByComm(procRoot, targetName, selfPID)
-		if err != nil || len(remaining) == 0 {
+		remaining, err := findLiveProcessesByComm(k.procRoot, chromiumProcessName, k.selfPID)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "warning: failed to rescan %s after killing chromium: %v\n", k.procRoot, err)
+			return
+		}
+		if len(remaining) == 0 {
 			return
 		}
 		time.Sleep(pollInterval)

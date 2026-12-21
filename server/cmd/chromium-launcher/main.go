@@ -121,21 +121,12 @@ func main() {
 
 	// Prepare environment. PULSE_SERVER/PULSE_SINK route chromium's audio into the
 	// recorder's sink.
-	env := withoutEnvironmentVariable(withoutEnvironmentVariable(os.Environ(), "TZ"), locationSeedEnv)
 	seed, err := locationSeed(accepted)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	if seed != "" {
-		env = append(env, seed)
-	}
-	env = setEnvVars(env,
-		"DISPLAY=:1",
-		"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket",
-		"PULSE_SERVER="+pulseServer,
-		"PULSE_SINK="+pulseSink,
-	)
+	env := buildBaseExecEnv(os.Environ(), seed)
 
 	chromiumBin, err := execLookPath(*chromiumPath)
 	if err != nil {
@@ -159,7 +150,7 @@ func main() {
 		fmt.Fprintf(os.Stderr, "lookup kernel user failed: %v\n", err)
 		os.Exit(1)
 	}
-	kernelEnv := buildKernelExecEnv(env, seed)
+	kernelEnv := buildKernelExecEnv(env)
 	if err := dropPrivileges(uid, gid, gids); err != nil {
 		fmt.Fprintf(os.Stderr, "drop privileges to kernel user failed: %v\n", err)
 		os.Exit(1)
@@ -250,13 +241,13 @@ func lookupKernelUser() (uid, gid int, gids []int, err error) {
 	if err != nil {
 		return 0, 0, nil, err
 	}
-	uid, err = strconv.Atoi(u.Uid)
+	uid64, err := strconv.ParseUint(u.Uid, 10, 32)
 	if err != nil {
-		return 0, 0, nil, err
+		return 0, 0, nil, fmt.Errorf("invalid uid %q: %w", u.Uid, err)
 	}
-	gid, err = strconv.Atoi(u.Gid)
+	gid64, err := strconv.ParseUint(u.Gid, 10, 32)
 	if err != nil {
-		return 0, 0, nil, err
+		return 0, 0, nil, fmt.Errorf("invalid gid %q: %w", u.Gid, err)
 	}
 	groupIDStrs, err := u.GroupIds()
 	if err != nil {
@@ -264,26 +255,55 @@ func lookupKernelUser() (uid, gid int, gids []int, err error) {
 	}
 	gids = make([]int, 0, len(groupIDStrs))
 	for _, s := range groupIDStrs {
-		id, err := strconv.Atoi(s)
+		id, err := strconv.ParseUint(s, 10, 32)
 		if err != nil {
-			return 0, 0, nil, err
+			return 0, 0, nil, fmt.Errorf("invalid group id %q: %w", s, err)
 		}
-		gids = append(gids, id)
+		gids = append(gids, int(id))
 	}
-	return uid, gid, gids, nil
+	return int(uid64), int(gid64), gids, nil
+}
+
+type privOps struct {
+	getuid    func() int
+	geteuid   func() int
+	getgid    func() int
+	getegid   func() int
+	setgroups func([]int) error
+	setgid    func(int) error
+	setuid    func(int) error
+}
+
+var defaultPrivOps = privOps{
+	getuid:    os.Getuid,
+	geteuid:   os.Geteuid,
+	getgid:    os.Getgid,
+	getegid:   os.Getegid,
+	setgroups: syscall.Setgroups,
+	setgid:    syscall.Setgid,
+	setuid:    syscall.Setuid,
 }
 
 func dropPrivileges(uid, gid int, gids []int) error {
-	if os.Geteuid() != 0 {
-		return nil
+	return dropPrivilegesWith(defaultPrivOps, uid, gid, gids)
+}
+
+func dropPrivilegesWith(ops privOps, uid, gid int, gids []int) error {
+	ruid, euid := ops.getuid(), ops.geteuid()
+	rgid, egid := ops.getgid(), ops.getegid()
+	if euid != 0 {
+		if ruid == uid && euid == uid && rgid == gid && egid == gid {
+			return nil
+		}
+		return fmt.Errorf("cannot switch to kernel user (uid=%d, gid=%d) from uid=%d/%d gid=%d/%d without root", uid, gid, ruid, euid, rgid, egid)
 	}
-	if err := syscall.Setgroups(gids); err != nil {
+	if err := ops.setgroups(gids); err != nil {
 		return fmt.Errorf("setgroups: %w", err)
 	}
-	if err := syscall.Setgid(gid); err != nil {
+	if err := ops.setgid(gid); err != nil {
 		return fmt.Errorf("setgid: %w", err)
 	}
-	if err := syscall.Setuid(uid); err != nil {
+	if err := ops.setuid(uid); err != nil {
 		return fmt.Errorf("setuid: %w", err)
 	}
 	return nil
@@ -312,24 +332,28 @@ func setEnvVars(base []string, overrides ...string) []string {
 	return out
 }
 
-func buildKernelExecEnv(base []string, seed string) []string {
-	// PULSE_SERVER tells libpulse which daemon socket to connect to; PULSE_SINK
-	// directs AudioManagerPulse playback into KernelOutput for the recorder.
+func buildBaseExecEnv(environ []string, seed string) []string {
+	env := withoutEnvironmentVariable(withoutEnvironmentVariable(environ, "TZ"), locationSeedEnv)
 	overrides := []string{
 		"DISPLAY=:1",
 		"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket",
 		"PULSE_SERVER=" + pulseServer,
 		"PULSE_SINK=" + pulseSink,
+	}
+	if seed != "" {
+		overrides = append(overrides, seed)
+	}
+	return setEnvVars(env, overrides...)
+}
+
+func buildKernelExecEnv(base []string) []string {
+	return setEnvVars(base,
 		"XDG_CONFIG_HOME=/home/kernel/.config",
 		"XDG_CACHE_HOME=/home/kernel/.cache",
 		"HOME=/home/kernel",
 		"USER=kernel",
 		"LOGNAME=kernel",
-	}
-	if seed != "" {
-		overrides = append(overrides, seed)
-	}
-	return setEnvVars(base, overrides...)
+	)
 }
 
 func applyStartupTimezone(timezone string) error {

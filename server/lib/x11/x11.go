@@ -18,6 +18,9 @@ import (
 const (
 	x11MaxSetupBytes    = 256 << 10
 	x11MaxPropertyBytes = 64 << 10
+
+	x11ErrBadWindow = 3
+	x11AtomWindow   = 33 // XA_WINDOW
 )
 
 // x11SocketDir is the directory containing X11 Unix domain sockets.
@@ -36,8 +39,8 @@ func displayNumber(display string) (string, bool) {
 		return "", false
 	}
 	rest := strings.TrimPrefix(display, ":")
-	num, _, _ := strings.Cut(rest, ".")
-	if num == "" {
+	num, screen, hasScreen := strings.Cut(rest, ".")
+	if num == "" || (hasScreen && screen != "0") {
 		return "", false
 	}
 	for i := 0; i < len(num); i++ {
@@ -48,19 +51,26 @@ func displayNumber(display string) (string, bool) {
 	return num, true
 }
 
-func dialDisplay(display string, timeout time.Duration) (net.Conn, error) {
+func dialDisplayContext(ctx context.Context, display string) (net.Conn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	num, ok := displayNumber(display)
 	if !ok {
 		return nil, fmt.Errorf("unsupported display %q", display)
 	}
+	var d net.Dialer
 	named := x11SocketDir + "/X" + num
-	if c, err := net.DialTimeout("unix", named, timeout); err == nil {
+	if c, err := d.DialContext(ctx, "unix", named); err == nil {
 		return c, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	// Linux abstract namespace socket (only meaningful for the default dir).
 	if x11SocketDir == "/tmp/.X11-unix" {
 		abstract := "@/tmp/.X11-unix/X" + num
-		if c, err := net.DialTimeout("unix", abstract, timeout); err == nil {
+		if c, err := d.DialContext(ctx, "unix", abstract); err == nil {
 			return c, nil
 		}
 	}
@@ -73,21 +83,28 @@ func pad4(n int) int {
 
 type x11Conn struct {
 	conn       net.Conn
+	stopCancel func() bool
 	rootWindow uint32
 	width      int
 	height     int
 }
 
-func openX11(display string, deadline time.Time) (*x11Conn, error) {
-	remaining := time.Until(deadline)
-	if remaining <= 0 {
-		return nil, context.DeadlineExceeded
-	}
-	c, err := dialDisplay(display, remaining)
+func openX11(ctx context.Context, display string) (*x11Conn, error) {
+	c, err := dialDisplayContext(ctx, display)
 	if err != nil {
 		return nil, err
 	}
-	if err := c.SetDeadline(deadline); err != nil {
+	if deadline, ok := ctx.Deadline(); ok {
+		if err := c.SetDeadline(deadline); err != nil {
+			_ = c.Close()
+			return nil, err
+		}
+	}
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = c.SetDeadline(time.Now())
+	})
+	fail := func(err error) (*x11Conn, error) {
+		stopCancel()
 		_ = c.Close()
 		return nil, err
 	}
@@ -95,28 +112,23 @@ func openX11(display string, deadline time.Time) (*x11Conn, error) {
 	// Little-endian X11R11 connection setup with no auth.
 	setupReq := [12]byte{'l', 0, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0}
 	if _, err := c.Write(setupReq[:]); err != nil {
-		_ = c.Close()
-		return nil, err
+		return fail(err)
 	}
 
 	var hdr [8]byte
 	if _, err := io.ReadFull(c, hdr[:]); err != nil {
-		_ = c.Close()
-		return nil, err
+		return fail(err)
 	}
 	if hdr[0] != 1 {
-		_ = c.Close()
-		return nil, fmt.Errorf("x11 setup status %d", hdr[0])
+		return fail(fmt.Errorf("x11 setup status %d", hdr[0]))
 	}
 	extraBytes := int(binary.LittleEndian.Uint16(hdr[6:8])) * 4
 	if extraBytes < 32 || extraBytes > x11MaxSetupBytes {
-		_ = c.Close()
-		return nil, fmt.Errorf("invalid x11 setup reply length %d", extraBytes)
+		return fail(fmt.Errorf("invalid x11 setup reply length %d", extraBytes))
 	}
 	body := make([]byte, extraBytes)
 	if _, err := io.ReadFull(c, body); err != nil {
-		_ = c.Close()
-		return nil, err
+		return fail(err)
 	}
 
 	vendorLen := int(binary.LittleEndian.Uint16(body[16:18]))
@@ -124,12 +136,12 @@ func openX11(display string, deadline time.Time) (*x11Conn, error) {
 	numFormats := int(body[21])
 	screenOff := 32 + pad4(vendorLen) + numFormats*8
 	if numScreens < 1 || len(body) < screenOff+24 {
-		_ = c.Close()
-		return nil, errors.New("x11 setup reply missing root screen")
+		return fail(errors.New("x11 setup reply missing root screen"))
 	}
 
 	return &x11Conn{
 		conn:       c,
+		stopCancel: stopCancel,
 		rootWindow: binary.LittleEndian.Uint32(body[screenOff : screenOff+4]),
 		width:      int(binary.LittleEndian.Uint16(body[screenOff+20 : screenOff+22])),
 		height:     int(binary.LittleEndian.Uint16(body[screenOff+22 : screenOff+24])),
@@ -137,6 +149,9 @@ func openX11(display string, deadline time.Time) (*x11Conn, error) {
 }
 
 func (x *x11Conn) Close() error {
+	if x.stopCancel != nil {
+		x.stopCancel()
+	}
 	return x.conn.Close()
 }
 
@@ -159,7 +174,7 @@ func (x *x11Conn) internAtom(name string, onlyIfExists bool) (uint32, error) {
 		return 0, err
 	}
 	if reply[0] == 0 {
-		return 0, nil
+		return 0, fmt.Errorf("x11 InternAtom error code %d", reply[1])
 	}
 	if reply[0] != 1 {
 		return 0, fmt.Errorf("unexpected InternAtom reply type %d", reply[0])
@@ -168,7 +183,7 @@ func (x *x11Conn) internAtom(name string, onlyIfExists bool) (uint32, error) {
 }
 
 // getWindowProperty reads a single 32-bit window ID property from window.
-// Returns (0, false, nil) when the property is unset or window is invalid.
+// Returns (0, false, nil) when the property is unset or window returns BadWindow.
 func (x *x11Conn) getWindowProperty(window, atom uint32) (uint32, bool, error) {
 	var req [24]byte
 	req[0] = 20 // GetProperty
@@ -188,8 +203,11 @@ func (x *x11Conn) getWindowProperty(window, atom uint32) (uint32, bool, error) {
 		return 0, false, err
 	}
 	if reply[0] == 0 {
-		// X11 Error (e.g. BadWindow for a stale supporting WM window).
-		return 0, false, nil
+		if reply[1] == x11ErrBadWindow {
+			// Stale supporting WM window that no longer exists.
+			return 0, false, nil
+		}
+		return 0, false, fmt.Errorf("x11 GetProperty error code %d", reply[1])
 	}
 	if reply[0] != 1 {
 		return 0, false, fmt.Errorf("unexpected GetProperty reply type %d", reply[0])
@@ -208,7 +226,7 @@ func (x *x11Conn) getWindowProperty(window, atom uint32) (uint32, bool, error) {
 	}
 	propType := binary.LittleEndian.Uint32(reply[8:12])
 	valueLen := binary.LittleEndian.Uint32(reply[16:20])
-	if propType == 0 || format != 32 || valueLen < 1 || len(payload) < 4 {
+	if propType != x11AtomWindow || format != 32 || valueLen < 1 || len(payload) < 4 {
 		return 0, false, nil
 	}
 	winID := binary.LittleEndian.Uint32(payload[0:4])
@@ -228,7 +246,10 @@ func WaitForDisplay(display string, timeout time.Duration) time.Duration {
 	start := time.Now()
 	deadline := start.Add(timeout)
 	for time.Now().Before(deadline) {
-		if c, err := dialDisplay(display, 200*time.Millisecond); err == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		c, err := dialDisplayContext(ctx, display)
+		cancel()
+		if err == nil {
 			_ = c.Close()
 			return time.Since(start)
 		}
@@ -241,17 +262,27 @@ func WaitForDisplay(display string, timeout time.Duration) time.Duration {
 // handshake, falling back to xwininfo if direct X11 connection fails (for
 // example when X11 auth cookies or a remote DISPLAY are in use).
 func RootSize(display string, timeout time.Duration) (int, int, bool) {
-	deadline := time.Now().Add(timeout)
-	if x, err := openX11(display, deadline); err == nil {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	return RootSizeContext(ctx, display)
+}
+
+// RootSizeContext is like RootSize but honors cancellation and deadline from ctx.
+func RootSizeContext(ctx context.Context, display string) (int, int, bool) {
+	if ctx.Err() != nil {
+		return 0, 0, false
+	}
+	if x, err := openX11(ctx, display); err == nil {
 		w, h := x.width, x.height
 		_ = x.Close()
 		if w > 0 && h > 0 {
 			return w, h, true
 		}
 	}
+	if ctx.Err() != nil {
+		return 0, 0, false
+	}
 
-	ctx, cancel := context.WithDeadline(context.Background(), deadline)
-	defer cancel()
 	out, err := exec.CommandContext(ctx, "xwininfo", "-display", display, "-root").Output()
 	if err != nil {
 		return 0, 0, false
@@ -340,7 +371,9 @@ func windowManagerReady(deadline time.Time) bool {
 }
 
 func windowManagerReadyWire(display string, deadline time.Time) (bool, error) {
-	x, err := openX11(display, deadline)
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+	defer cancel()
+	x, err := openX11(ctx, display)
 	if err != nil {
 		return false, err
 	}

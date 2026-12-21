@@ -737,7 +737,7 @@ func TestGetCurrentResolutionFromXrandr_UsesPureGoX11OnXvfb(t *testing.T) {
 
 		origRootSize := x11RootSize
 		var gotDisplay string
-		x11RootSize = func(display string, _ time.Duration) (int, int, bool) {
+		x11RootSize = func(_ context.Context, display string) (int, int, bool) {
 			gotDisplay = display
 			return 1280, 720, true
 		}
@@ -759,7 +759,7 @@ func TestGetCurrentResolutionFromXrandr_UsesPureGoX11OnXvfb(t *testing.T) {
 		t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
 		origRootSize := x11RootSize
-		x11RootSize = func(string, time.Duration) (int, int, bool) { return 0, 0, false }
+		x11RootSize = func(context.Context, string) (int, int, bool) { return 0, 0, false }
 		t.Cleanup(func() { x11RootSize = origRootSize })
 
 		svc := &ApiService{}
@@ -769,5 +769,21 @@ func TestGetCurrentResolutionFromXrandr_UsesPureGoX11OnXvfb(t *testing.T) {
 		assert.Equal(t, 900, h)
 		assert.Equal(t, 60, rr)
 		assert.False(t, rateFromSource)
+	})
+
+	t.Run("returns error immediately for canceled context", func(t *testing.T) {
+		origRootSize := x11RootSize
+		x11RootSize = func(context.Context, string) (int, int, bool) {
+			t.Fatal("x11RootSize should not be called on a canceled context")
+			return 0, 0, false
+		}
+		t.Cleanup(func() { x11RootSize = origRootSize })
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		svc := &ApiService{}
+		_, _, _, _, err := svc.getCurrentResolutionFromXrandr(ctx)
+		require.ErrorIs(t, err, context.Canceled)
 	})
 }

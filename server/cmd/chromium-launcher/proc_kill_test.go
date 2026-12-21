@@ -54,9 +54,11 @@ func TestKillExistingProcesses_SkipsZombiesWithoutTimeout(t *testing.T) {
 
 	var killed []int
 	start := time.Now()
-	killExistingProcesses(procRoot, "chromium", 1, func(pid int) {
-		killed = append(killed, pid)
-	}, nil, 2*time.Second, 5*time.Millisecond)
+	procKiller{
+		procRoot: procRoot,
+		selfPID:  1,
+		killPID:  func(pid int) { killed = append(killed, pid) },
+	}.killAll()
 
 	assert.Empty(t, killed)
 	assert.Less(t, time.Since(start), 100*time.Millisecond, "zombies must not cause a timeout stall")
@@ -68,11 +70,15 @@ func TestKillExistingProcesses_KillsLiveAndReturnsQuickly(t *testing.T) {
 
 	var killed []int
 	start := time.Now()
-	killExistingProcesses(procRoot, "chromium", 1, func(pid int) {
-		killed = append(killed, pid)
-		// Simulate process turning into a zombie right after SIGKILL.
-		writeFakeProcStat(t, procRoot, "100", "100 (chromium) Z 1 100 100\n")
-	}, nil, 2*time.Second, 5*time.Millisecond)
+	procKiller{
+		procRoot: procRoot,
+		selfPID:  1,
+		killPID: func(pid int) {
+			killed = append(killed, pid)
+			// Simulate process turning into a zombie right after SIGKILL.
+			writeFakeProcStat(t, procRoot, "100", "100 (chromium) Z 1 100 100\n")
+		},
+	}.killAll()
 
 	assert.Equal(t, []int{100}, killed)
 	assert.Less(t, time.Since(start), 100*time.Millisecond)
@@ -81,11 +87,15 @@ func TestKillExistingProcesses_KillsLiveAndReturnsQuickly(t *testing.T) {
 func TestKillExistingProcesses_FallsBackWhenProcUnavailable(t *testing.T) {
 	missingProc := filepath.Join(t.TempDir(), "no-proc")
 	fallbackCalled := false
-	killExistingProcesses(missingProc, "chromium", 1, nil, func(target string, timeout time.Duration) {
-		fallbackCalled = true
-		assert.Equal(t, "chromium", target)
-		assert.Equal(t, 2*time.Second, timeout)
-	}, 2*time.Second, 5*time.Millisecond)
+	procKiller{
+		procRoot: missingProc,
+		selfPID:  1,
+		fallbackCLI: func(target string, timeout time.Duration) {
+			fallbackCalled = true
+			assert.Equal(t, "chromium", target)
+			assert.Equal(t, 2*time.Second, timeout)
+		},
+	}.killAll()
 
 	assert.True(t, fallbackCalled)
 }
