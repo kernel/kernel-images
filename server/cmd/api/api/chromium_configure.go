@@ -83,10 +83,10 @@ func (s *ApiService) ChromiumConfigure(ctx context.Context, request oapi.Chromiu
 		return cfg400("request body required"), nil
 	}
 
-	profileStageLocked := false
+	var releaseProfileStage func()
 	defer func() {
-		if profileStageLocked {
-			s.profileStageMu.Unlock()
+		if releaseProfileStage != nil {
+			releaseProfileStage()
 		}
 	}()
 
@@ -94,11 +94,11 @@ func (s *ApiService) ChromiumConfigure(ctx context.Context, request oapi.Chromiu
 	defer st.cleanup()
 
 	acquireProfileStage := func() error {
-		s.profileStageMu.Lock()
-		profileStageLocked = true
-		if err := ctx.Err(); err != nil {
+		release, err := s.acquireProfileStage(ctx)
+		if err != nil {
 			return cfgParseStepInternal(chromiumConfigureStepProfile, err.Error())
 		}
+		releaseProfileStage = release
 		return nil
 	}
 
@@ -1057,6 +1057,26 @@ func stripProfileSessionRestore(preparedDir string) error {
 	return nil
 }
 
+func (s *ApiService) acquireProfileStage(ctx context.Context) (func(), error) {
+	s.profileStageSemOnce.Do(func() {
+		s.profileStageSem = make(chan struct{}, 1)
+	})
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	select {
+	case s.profileStageSem <- struct{}{}:
+		var releaseOnce sync.Once
+		return func() {
+			releaseOnce.Do(func() {
+				<-s.profileStageSem
+			})
+		}, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
 // removeBackupProfileDir removes a displaced or orphaned profile directory.
 // It is a variable so tests can observe or synchronize cleanup.
 var removeBackupProfileDir = func(dir string) error {
@@ -1068,7 +1088,16 @@ func (s *ApiService) scheduleBackupProfileRemoval(ctx context.Context, dir strin
 		return
 	}
 	log := logger.FromContext(ctx)
+	s.profileCleanupMu.Lock()
+	if s.profileCleanupClosed {
+		s.profileCleanupMu.Unlock()
+		if err := removeBackupProfileDir(dir); err != nil {
+			log.Warn("failed to remove displaced profile backup", "dir", dir, "error", err)
+		}
+		return
+	}
 	s.profileCleanupWg.Add(1)
+	s.profileCleanupMu.Unlock()
 	go func() {
 		defer s.profileCleanupWg.Done()
 		if err := removeBackupProfileDir(dir); err != nil {
@@ -1078,26 +1107,36 @@ func (s *ApiService) scheduleBackupProfileRemoval(ctx context.Context, dir strin
 }
 
 // reapOrphanedProfileDirs sweeps leftover staging/backup profile directories
-// from an earlier process crash or abrupt VM shutdown. The candidate list is
-// read synchronously before requests are accepted so live staging dirs are
-// never touched; actual removal runs asynchronously under profileCleanupWg.
+// from an earlier process crash or abrupt VM shutdown. When userDataProfileDir
+// is missing (e.g. a crash between swap renames), .user-data-old-* backups are
+// preserved so the last good profile copy is never erased.
 func (s *ApiService) reapOrphanedProfileDirs() {
 	parent := filepath.Dir(userDataProfileDir)
 	entries, err := os.ReadDir(parent)
 	if err != nil {
 		return
 	}
+	_, liveErr := os.Stat(userDataProfileDir)
+	hasLiveProfile := liveErr == nil
+
 	var orphans []string
 	for _, entry := range entries {
 		name := entry.Name()
-		if strings.HasPrefix(name, ".user-data-old-") || strings.HasPrefix(name, ".user-data-new-") {
+		if strings.HasPrefix(name, ".user-data-new-") ||
+			(hasLiveProfile && strings.HasPrefix(name, ".user-data-old-")) {
 			orphans = append(orphans, filepath.Join(parent, name))
 		}
 	}
 	if len(orphans) == 0 {
 		return
 	}
+	s.profileCleanupMu.Lock()
+	if s.profileCleanupClosed {
+		s.profileCleanupMu.Unlock()
+		return
+	}
 	s.profileCleanupWg.Add(1)
+	s.profileCleanupMu.Unlock()
 	go func() {
 		defer s.profileCleanupWg.Done()
 		for _, dir := range orphans {
@@ -1106,6 +1145,13 @@ func (s *ApiService) reapOrphanedProfileDirs() {
 			}
 		}
 	}()
+}
+
+func (s *ApiService) closeProfileCleanups(ctx context.Context) {
+	s.profileCleanupMu.Lock()
+	s.profileCleanupClosed = true
+	s.profileCleanupMu.Unlock()
+	s.waitProfileCleanups(ctx)
 }
 
 func (s *ApiService) waitProfileCleanups(ctx context.Context) {

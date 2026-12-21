@@ -90,14 +90,18 @@ type ApiService struct {
 	// or mutate its runtime flags and policies.
 	chromiumConfigMu sync.Mutex
 
-	// profileStageMu serializes profile_archive extraction and staging so
-	// concurrent ChromiumConfigure calls never expand multiple profiles onto
-	// disk at once. Always acquired before chromiumConfigMu when both are held.
-	profileStageMu sync.Mutex
+	// profileStageSemOnce lazily initializes the 1-slot profile staging
+	// semaphore so concurrent ChromiumConfigure calls never expand multiple
+	// profiles onto disk at once, while still letting waiters abort on ctx.Done.
+	// Always acquired before chromiumConfigMu when both are held.
+	profileStageSemOnce sync.Once
+	profileStageSem     chan struct{}
 
-	// profileCleanupWg tracks background removal of displaced or orphaned
-	// profile directories so Shutdown can drain them cleanly.
-	profileCleanupWg sync.WaitGroup
+	// profileCleanupMu guards profileCleanupClosed and serializes WaitGroup.Add
+	// calls against Shutdown so Add and Wait can never race.
+	profileCleanupMu     sync.Mutex
+	profileCleanupClosed bool
+	profileCleanupWg     sync.WaitGroup
 
 	browserLocationMu        sync.Mutex
 	browserLocationApplyMu   sync.Mutex
@@ -555,6 +559,6 @@ func (s *ApiService) Shutdown(ctx context.Context) error {
 	// The OTLP export sink is stopped by main after the servers drain, so any
 	// events they emit on the way down are still exported (mirrors s2Writer).
 	stopErr := s.recordManager.StopAll(ctx)
-	s.waitProfileCleanups(ctx)
+	s.closeProfileCleanups(ctx)
 	return errors.Join(replErr, stopErr)
 }

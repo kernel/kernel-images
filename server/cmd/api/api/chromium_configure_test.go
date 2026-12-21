@@ -561,9 +561,11 @@ func TestChromiumConfigure_SerializesProfileStagingAndRejectsBadStartURLBeforeSt
 		return multipart.NewReader(buf, w.Boundary())
 	}
 
-	t.Run("blocks on profileStageMu and skips extraction when waiter context is canceled", func(t *testing.T) {
+	t.Run("blocks on staging semaphore and aborts immediately when waiter context is canceled", func(t *testing.T) {
 		svc := &ApiService{}
-		svc.profileStageMu.Lock()
+		releaseHolder, err := svc.acquireProfileStage(context.Background())
+		require.NoError(t, err)
+		defer releaseHolder()
 
 		ctx, cancel := context.WithCancel(context.Background())
 		done := make(chan oapi.ChromiumConfigureResponseObject, 1)
@@ -575,21 +577,25 @@ func TestChromiumConfigure_SerializesProfileStagingAndRejectsBadStartURLBeforeSt
 			done <- resp
 		}()
 
-		// Give the goroutine time to reach profileStageMu.Lock() and verify it stays blocked.
 		select {
 		case resp := <-done:
-			t.Fatalf("ChromiumConfigure returned while profileStageMu was held: %#v", resp)
+			t.Fatalf("ChromiumConfigure returned while staging slot was held: %#v", resp)
 		case <-time.After(30 * time.Millisecond):
 		}
 
+		// Canceling the waiter's context must unblock it even while the holder
+		// still owns the staging slot.
 		cancel()
-		svc.profileStageMu.Unlock()
 
-		resp := <-done
-		failResp, ok := resp.(oapi.ChromiumConfigure500JSONResponse)
-		require.True(t, ok, "expected 500 profile error for canceled waiter, got %T", resp)
-		require.NotNil(t, failResp.Step)
-		require.Equal(t, oapi.ChromiumConfigureErrorStep(chromiumConfigureStepProfile), *failResp.Step)
+		select {
+		case resp := <-done:
+			failResp, ok := resp.(oapi.ChromiumConfigure500JSONResponse)
+			require.True(t, ok, "expected 500 profile error for canceled waiter, got %T", resp)
+			require.NotNil(t, failResp.Step)
+			require.Equal(t, oapi.ChromiumConfigureErrorStep(chromiumConfigureStepProfile), *failResp.Step)
+		case <-time.After(time.Second):
+			t.Fatal("canceled waiter remained blocked while staging slot was held")
+		}
 
 		entries, err := os.ReadDir(parent)
 		require.NoError(t, err)
@@ -668,4 +674,57 @@ func TestReapOrphanedProfileDirs_AndWaitProfileCleanups(t *testing.T) {
 	<-waitDone
 	_, err = os.Stat(pendingDir)
 	require.True(t, os.IsNotExist(err))
+
+	// When userDataProfileDir is missing (crash between swap renames),
+	// .user-data-old-* must be preserved while .user-data-new-* is still reaped.
+	require.NoError(t, os.RemoveAll(liveDir))
+	preservedOld := filepath.Join(parent, ".user-data-old-only-copy")
+	staleNew := filepath.Join(parent, ".user-data-new-incomplete")
+	for _, d := range []string{preservedOld, staleNew} {
+		require.NoError(t, os.MkdirAll(d, 0o755))
+	}
+	removeBackupProfileDir = os.RemoveAll
+
+	svc2 := &ApiService{}
+	svc2.reapOrphanedProfileDirs()
+	svc2.waitProfileCleanups(context.Background())
+
+	require.DirExists(t, preservedOld, ".user-data-old-* must not be deleted when live user-data is absent")
+	_, err = os.Stat(staleNew)
+	require.True(t, os.IsNotExist(err))
+
+	// Concurrent closeProfileCleanups + scheduleBackupProfileRemoval must not
+	// race or panic on WaitGroup reuse, and post-close removals still run.
+	svc3 := &ApiService{}
+	var wg sync.WaitGroup
+	dirs := make([]string, 16)
+	for i := range dirs {
+		d := filepath.Join(parent, fmt.Sprintf(".user-data-old-race-%d", i))
+		require.NoError(t, os.MkdirAll(d, 0o755))
+		dirs[i] = d
+	}
+	wg.Add(len(dirs) + 1)
+	go func() {
+		defer wg.Done()
+		svc3.closeProfileCleanups(context.Background())
+	}()
+	for _, d := range dirs {
+		go func(dir string) {
+			defer wg.Done()
+			svc3.scheduleBackupProfileRemoval(context.Background(), dir)
+		}(d)
+	}
+	wg.Wait()
+	svc3.waitProfileCleanups(context.Background())
+
+	for _, d := range dirs {
+		_, err = os.Stat(d)
+		require.True(t, os.IsNotExist(err), "dir %s should be removed", d)
+	}
+
+	postCloseDir := filepath.Join(parent, ".user-data-old-post-close")
+	require.NoError(t, os.MkdirAll(postCloseDir, 0o755))
+	svc3.scheduleBackupProfileRemoval(context.Background(), postCloseDir)
+	_, err = os.Stat(postCloseDir)
+	require.True(t, os.IsNotExist(err), "post-close removal must execute synchronously before returning")
 }
