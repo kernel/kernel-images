@@ -7,7 +7,9 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -118,70 +120,43 @@ func main() {
 	runAsRoot := strings.EqualFold(strings.TrimSpace(os.Getenv("RUN_AS_ROOT")), "true")
 
 	// Prepare environment. PULSE_SERVER/PULSE_SINK route chromium's audio into the
-	// recorder's sink; the root path below relies on this inherited env, while the
-	// non-root path re-asserts them in its runuser env allowlist.
-	env := withoutEnvironmentVariable(withoutEnvironmentVariable(os.Environ(), "TZ"), locationSeedEnv)
+	// recorder's sink.
 	seed, err := locationSeed(accepted)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	if seed != "" {
-		env = append(env, seed)
+	env := buildBaseExecEnv(os.Environ(), seed)
+
+	chromiumBin, err := execLookPath(*chromiumPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "chromium binary not found: %v\n", err)
+		os.Exit(1)
 	}
-	env = append(env,
-		"DISPLAY=:1",
-		"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket",
-		"PULSE_SERVER="+pulseServer,
-		"PULSE_SINK="+pulseSink,
-	)
+	argv := append([]string{filepath.Base(chromiumBin)}, chromiumArgs...)
 
 	if runAsRoot {
-		// Replace current process with Chromium
-		if p, err := execLookPath(*chromiumPath); err == nil {
-			if err := syscall.Exec(p, append([]string{filepath.Base(p)}, chromiumArgs...), env); err != nil {
-				fmt.Fprintf(os.Stderr, "exec chromium failed: %v\n", err)
-				os.Exit(1)
-			}
-		} else {
-			fmt.Fprintf(os.Stderr, "chromium binary not found: %v\n", err)
+		if err := syscall.Exec(chromiumBin, argv, env); err != nil {
+			fmt.Fprintf(os.Stderr, "exec chromium failed: %v\n", err)
 			os.Exit(1)
 		}
 		return
 	}
 
-	// Not running as root: call runuser to exec as kernel user, providing env vars inside
-	runuserPath, err := execLookPath("runuser")
+	// Drop privileges directly to the `kernel` user and exec Chromium without
+	// spawning `runuser` (PAM) + `env`.
+	uid, gid, gids, err := lookupKernelUser()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "runuser not found: %v\n", err)
+		fmt.Fprintf(os.Stderr, "lookup kernel user failed: %v\n", err)
 		os.Exit(1)
 	}
-
-	// Build: runuser -u kernel -- env DISPLAY=... DBUS_... XDG_... HOME=... chromium <args>
-	// PULSE_SERVER tells libpulse which daemon socket to connect to; without it
-	// chromium-as-kernel-user can't reach the recorder's PulseAudio instance and
-	// has no audio output at all. PULSE_SINK then selects which sink within that
-	// daemon playback lands on: Chromium's AudioManagerPulse honors it to redirect
-	// playback into KernelOutput (see media/audio/pulse/audio_manager_pulse.cc
-	// GetDefaultOutputDeviceID), which is the sink the recorder captures.
-	inner := []string{
-		"env",
-		"DISPLAY=:1",
-		"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket",
-		"PULSE_SERVER=" + pulseServer,
-		"PULSE_SINK=" + pulseSink,
-		"XDG_CONFIG_HOME=/home/kernel/.config",
-		"XDG_CACHE_HOME=/home/kernel/.cache",
-		"HOME=/home/kernel",
+	kernelEnv := buildKernelExecEnv(env)
+	if err := dropPrivileges(uid, gid, gids); err != nil {
+		fmt.Fprintf(os.Stderr, "drop privileges to kernel user failed: %v\n", err)
+		os.Exit(1)
 	}
-	if seed != "" {
-		inner = append(inner, seed)
-	}
-	inner = append(inner, *chromiumPath)
-	inner = append(inner, chromiumArgs...)
-	argv := append([]string{filepath.Base(runuserPath), "-u", "kernel", "--"}, inner...)
-	if err := syscall.Exec(runuserPath, argv, env); err != nil {
-		fmt.Fprintf(os.Stderr, "exec runuser failed: %v\n", err)
+	if err := syscall.Exec(chromiumBin, argv, kernelEnv); err != nil {
+		fmt.Fprintf(os.Stderr, "exec chromium failed: %v\n", err)
 		os.Exit(1)
 	}
 }
@@ -261,27 +236,124 @@ func waitForPort(port string, timeout time.Duration) {
 	// Timeout reached, proceed anyway and let chromium report the error
 }
 
-// killExistingChromium kills any existing chromium browser processes and waits for them to die.
-// This ensures a clean restart where the new process can bind to IPv4.
-// Note: We use -x for exact match to avoid killing chromium-launcher itself.
-func killExistingChromium() {
-	// Kill chromium processes by exact name match.
-	// Using -x prevents matching "chromium-launcher" which would kill this process.
-	_ = exec.Command("pkill", "-9", "-x", "chromium").Run()
-
-	// Wait up to 2 seconds for processes to fully terminate
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		// Check if any chromium browser processes are still running (exact match)
-		output, err := exec.Command("pgrep", "-x", "chromium").Output()
-		if err != nil || len(strings.TrimSpace(string(output))) == 0 {
-			// No processes found, we're done
-			return
-		}
-		time.Sleep(100 * time.Millisecond)
+func lookupKernelUser() (uid, gid int, gids []int, err error) {
+	u, err := user.Lookup("kernel")
+	if err != nil {
+		return 0, 0, nil, err
 	}
-	// Timeout - processes may still exist but we continue anyway
-	fmt.Fprintf(os.Stderr, "warning: chromium processes may still be running after kill attempt\n")
+	uid64, err := strconv.ParseUint(u.Uid, 10, 32)
+	if err != nil {
+		return 0, 0, nil, fmt.Errorf("invalid uid %q: %w", u.Uid, err)
+	}
+	gid64, err := strconv.ParseUint(u.Gid, 10, 32)
+	if err != nil {
+		return 0, 0, nil, fmt.Errorf("invalid gid %q: %w", u.Gid, err)
+	}
+	groupIDStrs, err := u.GroupIds()
+	if err != nil {
+		return 0, 0, nil, err
+	}
+	gids = make([]int, 0, len(groupIDStrs))
+	for _, s := range groupIDStrs {
+		id, err := strconv.ParseUint(s, 10, 32)
+		if err != nil {
+			return 0, 0, nil, fmt.Errorf("invalid group id %q: %w", s, err)
+		}
+		gids = append(gids, int(id))
+	}
+	return int(uid64), int(gid64), gids, nil
+}
+
+type privOps struct {
+	getuid    func() int
+	geteuid   func() int
+	getgid    func() int
+	getegid   func() int
+	setgroups func([]int) error
+	setgid    func(int) error
+	setuid    func(int) error
+}
+
+var defaultPrivOps = privOps{
+	getuid:    os.Getuid,
+	geteuid:   os.Geteuid,
+	getgid:    os.Getgid,
+	getegid:   os.Getegid,
+	setgroups: syscall.Setgroups,
+	setgid:    syscall.Setgid,
+	setuid:    syscall.Setuid,
+}
+
+func dropPrivileges(uid, gid int, gids []int) error {
+	return dropPrivilegesWith(defaultPrivOps, uid, gid, gids)
+}
+
+func dropPrivilegesWith(ops privOps, uid, gid int, gids []int) error {
+	ruid, euid := ops.getuid(), ops.geteuid()
+	rgid, egid := ops.getgid(), ops.getegid()
+	if euid != 0 {
+		if ruid == uid && euid == uid && rgid == gid && egid == gid {
+			return nil
+		}
+		return fmt.Errorf("cannot switch to kernel user (uid=%d, gid=%d) from uid=%d/%d gid=%d/%d without root", uid, gid, ruid, euid, rgid, egid)
+	}
+	if err := ops.setgroups(gids); err != nil {
+		return fmt.Errorf("setgroups: %w", err)
+	}
+	if err := ops.setgid(gid); err != nil {
+		return fmt.Errorf("setgid: %w", err)
+	}
+	if err := ops.setuid(uid); err != nil {
+		return fmt.Errorf("setuid: %w", err)
+	}
+	return nil
+}
+
+func setEnvVars(base []string, overrides ...string) []string {
+	out := make([]string, len(base))
+	copy(out, base)
+	for _, kv := range overrides {
+		key, _, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		prefix := key + "="
+		replaced := false
+		for idx, existing := range out {
+			if strings.HasPrefix(existing, prefix) {
+				out[idx] = kv
+				replaced = true
+			}
+		}
+		if !replaced {
+			out = append(out, kv)
+		}
+	}
+	return out
+}
+
+func buildBaseExecEnv(environ []string, seed string) []string {
+	env := withoutEnvironmentVariable(withoutEnvironmentVariable(environ, "TZ"), locationSeedEnv)
+	overrides := []string{
+		"DISPLAY=:1",
+		"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket",
+		"PULSE_SERVER=" + pulseServer,
+		"PULSE_SINK=" + pulseSink,
+	}
+	if seed != "" {
+		overrides = append(overrides, seed)
+	}
+	return setEnvVars(env, overrides...)
+}
+
+func buildKernelExecEnv(base []string) []string {
+	return setEnvVars(base,
+		"XDG_CONFIG_HOME=/home/kernel/.config",
+		"XDG_CACHE_HOME=/home/kernel/.cache",
+		"HOME=/home/kernel",
+		"USER=kernel",
+		"LOGNAME=kernel",
+	)
 }
 
 func applyStartupTimezone(timezone string) error {

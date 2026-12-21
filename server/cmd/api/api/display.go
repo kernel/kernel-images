@@ -18,6 +18,7 @@ import (
 	"github.com/kernel/kernel-images/server/lib/nekoclient"
 	oapi "github.com/kernel/kernel-images/server/lib/oapi"
 	"github.com/kernel/kernel-images/server/lib/recorder"
+	"github.com/kernel/kernel-images/server/lib/x11"
 	nekooapi "github.com/m1k1o/neko/server/lib/oapi"
 )
 
@@ -615,14 +616,33 @@ func (s *ApiService) getCurrentResolution(ctx context.Context) (int, int, int, e
 	return w, h, rr, nil
 }
 
-// getCurrentResolutionFromXrandr queries xrandr for the current display
-// resolution. The fourth return value reports whether the refresh rate was
+var x11RootSize = x11.RootSizeContext
+
+// getCurrentResolutionFromXrandr queries the current display resolution. On
+// Xvfb (headless), xrandr carries no refresh-rate metadata, so it reads root
+// dimensions directly over the X11 Unix socket first and falls back to xrandr
+// if unavailable. The fourth return value reports whether the refresh rate was
 // parsed from xrandr output (true) or is the synthesized fallback (false);
 // callers can use it to prefer a previously-recorded rate when xrandr is
 // silent, as Xvfb is.
 func (s *ApiService) getCurrentResolutionFromXrandr(ctx context.Context) (int, int, int, bool, error) {
 	log := logger.FromContext(ctx)
 	display := s.resolveDisplayFromEnv()
+
+	if s.detectDisplayMode(ctx) == "xvfb" {
+		if err := ctx.Err(); err != nil {
+			return 0, 0, 0, false, err
+		}
+		probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		w, h, ok := x11RootSize(probeCtx, display)
+		cancel()
+		if ok {
+			return w, h, 60, false, nil
+		}
+		if err := ctx.Err(); err != nil {
+			return 0, 0, 0, false, err
+		}
+	}
 
 	// Use xrandr to get current resolution
 	// Note: Using bash -c (not -lc) to avoid login shell overriding DISPLAY env var

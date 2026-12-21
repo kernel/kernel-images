@@ -216,3 +216,117 @@ func TestLaunchSeedUsesConfirmedRecordOnly(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildKernelExecEnv(t *testing.T) {
+	base := []string{
+		"PATH=/usr/bin",
+		"HOME=/root",
+		"USER=root",
+		"DISPLAY=:0",
+		"TZ=UTC",
+	}
+	seed := `KERNEL_SESSION_LOCATION={"generation":1,"locale":"en-GB"}`
+	got := buildKernelExecEnv(buildBaseExecEnv(base, seed))
+
+	wantContains := []string{
+		"PATH=/usr/bin",
+		"HOME=/home/kernel",
+		"USER=kernel",
+		"LOGNAME=kernel",
+		"DISPLAY=:1",
+		"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket",
+		"PULSE_SERVER=" + pulseServer,
+		"PULSE_SINK=" + pulseSink,
+		"XDG_CONFIG_HOME=/home/kernel/.config",
+		"XDG_CACHE_HOME=/home/kernel/.cache",
+		seed,
+	}
+	for _, want := range wantContains {
+		found := false
+		for _, entry := range got {
+			if entry == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("expected env to contain %q, got %v", want, got)
+		}
+	}
+	for _, stale := range []string{"HOME=/root", "USER=root", "DISPLAY=:0", "TZ=UTC"} {
+		for _, entry := range got {
+			if entry == stale {
+				t.Errorf("expected stale env %q to be removed or overwritten, got %v", stale, got)
+			}
+		}
+	}
+}
+
+func TestDropPrivilegesWith(t *testing.T) {
+	t.Run("root drops groups, gid, then uid", func(t *testing.T) {
+		var order []string
+		ops := privOps{
+			getuid:  func() int { return 0 },
+			geteuid: func() int { return 0 },
+			getgid:  func() int { return 0 },
+			getegid: func() int { return 0 },
+			setgroups: func(gids []int) error {
+				order = append(order, "setgroups")
+				if !reflect.DeepEqual(gids, []int{1000, 44}) {
+					t.Fatalf("unexpected gids: %v", gids)
+				}
+				return nil
+			},
+			setgid: func(gid int) error {
+				order = append(order, "setgid")
+				if gid != 1000 {
+					t.Fatalf("unexpected gid: %d", gid)
+				}
+				return nil
+			},
+			setuid: func(uid int) error {
+				order = append(order, "setuid")
+				if uid != 1000 {
+					t.Fatalf("unexpected uid: %d", uid)
+				}
+				return nil
+			},
+		}
+		if err := dropPrivilegesWith(ops, 1000, 1000, []int{1000, 44}); err != nil {
+			t.Fatalf("dropPrivilegesWith failed: %v", err)
+		}
+		if !reflect.DeepEqual(order, []string{"setgroups", "setgid", "setuid"}) {
+			t.Fatalf("unexpected call order: %v", order)
+		}
+	})
+
+	t.Run("non-root already running as kernel succeeds without syscalls", func(t *testing.T) {
+		ops := privOps{
+			getuid:    func() int { return 1000 },
+			geteuid:   func() int { return 1000 },
+			getgid:    func() int { return 1000 },
+			getegid:   func() int { return 1000 },
+			setgroups: func([]int) error { t.Fatal("setgroups should not be called"); return nil },
+			setgid:    func(int) error { t.Fatal("setgid should not be called"); return nil },
+			setuid:    func(int) error { t.Fatal("setuid should not be called"); return nil },
+		}
+		if err := dropPrivilegesWith(ops, 1000, 1000, []int{1000}); err != nil {
+			t.Fatalf("expected nil error when already kernel, got %v", err)
+		}
+	})
+
+	t.Run("non-root running as another user fails", func(t *testing.T) {
+		ops := privOps{
+			getuid:    func() int { return 2000 },
+			geteuid:   func() int { return 2000 },
+			getgid:    func() int { return 2000 },
+			getegid:   func() int { return 2000 },
+			setgroups: func([]int) error { t.Fatal("setgroups should not be called"); return nil },
+			setgid:    func(int) error { t.Fatal("setgid should not be called"); return nil },
+			setuid:    func(int) error { t.Fatal("setuid should not be called"); return nil },
+		}
+		if err := dropPrivilegesWith(ops, 1000, 1000, []int{1000}); err == nil {
+			t.Fatal("expected error when non-root user does not match kernel")
+		}
+	})
+}

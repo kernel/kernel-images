@@ -719,3 +719,71 @@ func TestChromiumDisplayApplyWhileStoppedNekoRejection(t *testing.T) {
 		require.IsType(t, oapi.ChromiumConfigure500JSONResponse{}, resp)
 	})
 }
+
+func TestGetCurrentResolutionFromXrandr_UsesPureGoX11OnXvfb(t *testing.T) {
+	origConf := xvfbSupervisorConf
+	confPath := filepath.Join(t.TempDir(), "xvfb.conf")
+	require.NoError(t, os.WriteFile(confPath, []byte("[program:xvfb]\n"), 0o644))
+	xvfbSupervisorConf = confPath
+	t.Cleanup(func() { xvfbSupervisorConf = origConf })
+
+	t.Setenv("ENABLE_WEBRTC", "")
+	t.Setenv("DISPLAY_NUM", "1")
+
+	t.Run("uses x11.RootSize without invoking xrandr", func(t *testing.T) {
+		binDir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(binDir, "xrandr"), []byte("#!/bin/sh\necho should-not-run >&2\nexit 1\n"), 0o755))
+		t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+		origRootSize := x11RootSize
+		var gotDisplay string
+		x11RootSize = func(_ context.Context, display string) (int, int, bool) {
+			gotDisplay = display
+			return 1280, 720, true
+		}
+		t.Cleanup(func() { x11RootSize = origRootSize })
+
+		svc := &ApiService{}
+		w, h, rr, rateFromSource, err := svc.getCurrentResolutionFromXrandr(context.Background())
+		require.NoError(t, err)
+		assert.Equal(t, ":1", gotDisplay)
+		assert.Equal(t, 1280, w)
+		assert.Equal(t, 720, h)
+		assert.Equal(t, 60, rr)
+		assert.False(t, rateFromSource)
+	})
+
+	t.Run("falls back to xrandr when x11.RootSize fails", func(t *testing.T) {
+		binDir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(binDir, "xrandr"), []byte("#!/bin/sh\necho '   1440x900  0.00*'\n"), 0o755))
+		t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+		origRootSize := x11RootSize
+		x11RootSize = func(context.Context, string) (int, int, bool) { return 0, 0, false }
+		t.Cleanup(func() { x11RootSize = origRootSize })
+
+		svc := &ApiService{}
+		w, h, rr, rateFromSource, err := svc.getCurrentResolutionFromXrandr(context.Background())
+		require.NoError(t, err)
+		assert.Equal(t, 1440, w)
+		assert.Equal(t, 900, h)
+		assert.Equal(t, 60, rr)
+		assert.False(t, rateFromSource)
+	})
+
+	t.Run("returns error immediately for canceled context", func(t *testing.T) {
+		origRootSize := x11RootSize
+		x11RootSize = func(context.Context, string) (int, int, bool) {
+			t.Fatal("x11RootSize should not be called on a canceled context")
+			return 0, 0, false
+		}
+		t.Cleanup(func() { x11RootSize = origRootSize })
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		svc := &ApiService{}
+		_, _, _, _, err := svc.getCurrentResolutionFromXrandr(ctx)
+		require.ErrorIs(t, err, context.Canceled)
+	})
+}
