@@ -675,21 +675,31 @@ func TestReapOrphanedProfileDirs_AndWaitProfileCleanups(t *testing.T) {
 	_, err = os.Stat(pendingDir)
 	require.True(t, os.IsNotExist(err))
 
-	// When userDataProfileDir is missing (crash between swap renames),
-	// .user-data-old-* must be preserved while .user-data-new-* is still reaped.
+	// When userDataProfileDir is missing (crash between swap renames), the
+	// newest .user-data-old-* backup is restored to userDataProfileDir while
+	// older backups and .user-data-new-* staging dirs are reaped.
 	require.NoError(t, os.RemoveAll(liveDir))
-	preservedOld := filepath.Join(parent, ".user-data-old-only-copy")
+	olderBackup := filepath.Join(parent, ".user-data-old-100")
+	newestBackup := filepath.Join(parent, ".user-data-old-200")
 	staleNew := filepath.Join(parent, ".user-data-new-incomplete")
-	for _, d := range []string{preservedOld, staleNew} {
+	for _, d := range []string{olderBackup, newestBackup, staleNew} {
 		require.NoError(t, os.MkdirAll(d, 0o755))
 	}
+	require.NoError(t, os.WriteFile(filepath.Join(olderBackup, "version"), []byte("old"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(newestBackup, "version"), []byte("newest"), 0o644))
 	removeBackupProfileDir = os.RemoveAll
 
 	svc2 := &ApiService{}
 	svc2.reapOrphanedProfileDirs()
 	svc2.waitProfileCleanups(context.Background())
 
-	require.DirExists(t, preservedOld, ".user-data-old-* must not be deleted when live user-data is absent")
+	restored, err := os.ReadFile(filepath.Join(liveDir, "version"))
+	require.NoError(t, err, "newest .user-data-old-* backup must be restored to userDataProfileDir")
+	require.Equal(t, "newest", string(restored))
+	_, err = os.Stat(newestBackup)
+	require.True(t, os.IsNotExist(err))
+	_, err = os.Stat(olderBackup)
+	require.True(t, os.IsNotExist(err))
 	_, err = os.Stat(staleNew)
 	require.True(t, os.IsNotExist(err))
 

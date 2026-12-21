@@ -1066,6 +1066,10 @@ func (s *ApiService) acquireProfileStage(ctx context.Context) (func(), error) {
 	}
 	select {
 	case s.profileStageSem <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			<-s.profileStageSem
+			return nil, err
+		}
 		var releaseOnce sync.Once
 		return func() {
 			releaseOnce.Do(func() {
@@ -1107,9 +1111,9 @@ func (s *ApiService) scheduleBackupProfileRemoval(ctx context.Context, dir strin
 }
 
 // reapOrphanedProfileDirs sweeps leftover staging/backup profile directories
-// from an earlier process crash or abrupt VM shutdown. When userDataProfileDir
-// is missing (e.g. a crash between swap renames), .user-data-old-* backups are
-// preserved so the last good profile copy is never erased.
+// from an earlier process crash or abrupt VM shutdown. If userDataProfileDir
+// is missing (e.g. a crash between swap renames), the newest .user-data-old-*
+// backup is restored to userDataProfileDir before older backups are reaped.
 func (s *ApiService) reapOrphanedProfileDirs() {
 	parent := filepath.Dir(userDataProfileDir)
 	entries, err := os.ReadDir(parent)
@@ -1120,13 +1124,37 @@ func (s *ApiService) reapOrphanedProfileDirs() {
 	hasLiveProfile := liveErr == nil
 
 	var orphans []string
+	var oldBackups []string
 	for _, entry := range entries {
 		name := entry.Name()
-		if strings.HasPrefix(name, ".user-data-new-") ||
-			(hasLiveProfile && strings.HasPrefix(name, ".user-data-old-")) {
-			orphans = append(orphans, filepath.Join(parent, name))
+		fullPath := filepath.Join(parent, name)
+		switch {
+		case strings.HasPrefix(name, ".user-data-new-"):
+			orphans = append(orphans, fullPath)
+		case strings.HasPrefix(name, ".user-data-old-"):
+			if hasLiveProfile {
+				orphans = append(orphans, fullPath)
+			} else if os.IsNotExist(liveErr) && entry.IsDir() {
+				oldBackups = append(oldBackups, fullPath)
+			}
 		}
 	}
+
+	if !hasLiveProfile && os.IsNotExist(liveErr) && len(oldBackups) > 0 {
+		newestIdx := newestProfileBackupIndex(oldBackups)
+		newestPath := oldBackups[newestIdx]
+		if err := os.Rename(newestPath, userDataProfileDir); err == nil {
+			slog.Default().Warn("restored orphaned profile backup after missing user-data", "from", newestPath, "to", userDataProfileDir)
+			for i, p := range oldBackups {
+				if i != newestIdx {
+					orphans = append(orphans, p)
+				}
+			}
+		} else {
+			slog.Default().Warn("failed to restore orphaned profile backup", "from", newestPath, "to", userDataProfileDir, "error", err)
+		}
+	}
+
 	if len(orphans) == 0 {
 		return
 	}
@@ -1145,6 +1173,29 @@ func (s *ApiService) reapOrphanedProfileDirs() {
 			}
 		}
 	}()
+}
+
+func newestProfileBackupIndex(paths []string) int {
+	bestIdx := 0
+	bestTS, bestHasTS := parseProfileBackupTimestamp(paths[0])
+	for i := 1; i < len(paths); i++ {
+		ts, hasTS := parseProfileBackupTimestamp(paths[i])
+		if hasTS && (!bestHasTS || ts > bestTS) {
+			bestIdx, bestTS, bestHasTS = i, ts, true
+		} else if !hasTS && !bestHasTS && filepath.Base(paths[i]) > filepath.Base(paths[bestIdx]) {
+			bestIdx = i
+		}
+	}
+	return bestIdx
+}
+
+func parseProfileBackupTimestamp(path string) (int64, bool) {
+	suffix := strings.TrimPrefix(filepath.Base(path), ".user-data-old-")
+	ts, err := strconv.ParseInt(suffix, 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return ts, true
 }
 
 func (s *ApiService) closeProfileCleanups(ctx context.Context) {
