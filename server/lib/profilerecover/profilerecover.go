@@ -3,13 +3,11 @@
 package profilerecover
 
 import (
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 )
 
@@ -73,8 +71,7 @@ func SwapDir(preparedDir, liveDir string) (string, error) {
 	backupDir := filepath.Join(parent, fmt.Sprintf("%s%d", OldBackupPrefix, time.Now().UnixNano()))
 
 	if _, err := os.Stat(liveDir); err == nil {
-		err = renameExchangeFn(preparedDir, liveDir)
-		if err == nil {
+		if err = renameExchangeFn(preparedDir, liveDir); err == nil {
 			// liveDir now holds the new profile and preparedDir holds the old
 			// profile. Rename preparedDir to backupDir so orphan reaping and
 			// callers see the standard .user-data-old-* name.
@@ -83,11 +80,9 @@ func SwapDir(preparedDir, liveDir string) (string, error) {
 			}
 			return backupDir, nil
 		}
-		if !isRenameExchangeUnsupported(err) {
-			return "", fmt.Errorf("exchange user-data: %w", err)
-		}
 
-		// Two-rename fallback for filesystems without RENAME_EXCHANGE.
+		// Fall back to a two-rename swap if RENAME_EXCHANGE fails for any
+		// reason; any real filesystem error surfaces from os.Rename below.
 		if err := os.Rename(liveDir, backupDir); err != nil {
 			return "", fmt.Errorf("backup user-data: %w", err)
 		}
@@ -104,13 +99,6 @@ func SwapDir(preparedDir, liveDir string) (string, error) {
 		return "", fmt.Errorf("replace user-data: %w", err)
 	}
 	return "", nil
-}
-
-func isRenameExchangeUnsupported(err error) bool {
-	return errors.Is(err, syscall.ENOSYS) ||
-		errors.Is(err, syscall.EINVAL) ||
-		errors.Is(err, syscall.EOPNOTSUPP) ||
-		errors.Is(err, syscall.EXDEV)
 }
 
 // NewestBackupIndex returns the index of the newest .user-data-old-* path,

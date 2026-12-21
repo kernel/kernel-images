@@ -10,15 +10,19 @@ import (
 )
 
 func TestSwapDir(t *testing.T) {
-	for _, forceFallback := range []bool{false, true} {
-		name := "atomic_exchange"
-		if forceFallback {
-			name = "two_rename_fallback"
-		}
-		t.Run(name, func(t *testing.T) {
-			if forceFallback {
+	cases := []struct {
+		name        string
+		exchangeErr error
+	}{
+		{name: "atomic_exchange"},
+		{name: "two_rename_fallback_enosys", exchangeErr: syscall.ENOSYS},
+		{name: "two_rename_fallback_other_errno", exchangeErr: syscall.EPERM},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.exchangeErr != nil {
 				prev := renameExchangeFn
-				renameExchangeFn = func(_, _ string) error { return syscall.ENOSYS }
+				renameExchangeFn = func(_, _ string) error { return tc.exchangeErr }
 				t.Cleanup(func() { renameExchangeFn = prev })
 			}
 

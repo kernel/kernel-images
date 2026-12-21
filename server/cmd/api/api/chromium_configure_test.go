@@ -481,6 +481,103 @@ func TestProfileStripOrder(t *testing.T) {
 	}
 }
 
+func TestProfileStripOrderHardLinks(t *testing.T) {
+	old := userDataProfileDir
+	userDataProfileDir = filepath.Join(t.TempDir(), "user-data")
+	t.Cleanup(func() { userDataProfileDir = old })
+
+	var archive bytes.Buffer
+	zw, err := zstd.NewWriter(&archive)
+	require.NoError(t, err)
+	tw := tar.NewWriter(zw)
+
+	writeReg := func(name, body string) {
+		require.NoError(t, tw.WriteHeader(&tar.Header{
+			Name: name, Typeflag: tar.TypeReg, Mode: 0o644, Size: int64(len(body)),
+		}))
+		_, err := tw.Write([]byte(body))
+		require.NoError(t, err)
+	}
+
+	// 1. Plain hard link (shared inode preserved).
+	writeReg("./wrapper/plain-a", "shared")
+	require.NoError(t, tw.WriteHeader(&tar.Header{
+		Name: "./wrapper/plain-b", Typeflag: tar.TypeLink, Linkname: "./wrapper/plain-a",
+	}))
+
+	// 2. Hard link whose original target is later replaced by a symlink.
+	writeReg("./wrapper/sym-a", "v1-sym")
+	require.NoError(t, tw.WriteHeader(&tar.Header{
+		Name: "./wrapper/sym-b", Typeflag: tar.TypeLink, Linkname: "./wrapper/sym-a",
+	}))
+	require.NoError(t, tw.WriteHeader(&tar.Header{
+		Name: "./wrapper/sym-a", Typeflag: tar.TypeSymlink, Linkname: "plain-a", Mode: 0o777,
+	}))
+
+	// 3. Hard link whose original target is later replaced by another hard link.
+	writeReg("./wrapper/relink-a", "v1-relink")
+	require.NoError(t, tw.WriteHeader(&tar.Header{
+		Name: "./wrapper/relink-b", Typeflag: tar.TypeLink, Linkname: "./wrapper/relink-a",
+	}))
+	writeReg("./wrapper/relink-c", "v3-relink")
+	require.NoError(t, tw.WriteHeader(&tar.Header{
+		Name: "./wrapper/relink-a", Typeflag: tar.TypeLink, Linkname: "./wrapper/relink-c",
+	}))
+
+	require.NoError(t, tw.Close())
+	require.NoError(t, zw.Close())
+
+	for _, order := range []string{"before", "after"} {
+		t.Run(order, func(t *testing.T) {
+			var body bytes.Buffer
+			w := multipart.NewWriter(&body)
+			if order == "before" {
+				require.NoError(t, w.WriteField("strip_components", "2"))
+			}
+			part, err := w.CreateFormFile("profile_archive", "profile.tar.zst")
+			require.NoError(t, err)
+			_, err = part.Write(archive.Bytes())
+			require.NoError(t, err)
+			if order == "after" {
+				require.NoError(t, w.WriteField("strip_components", "2"))
+			}
+			require.NoError(t, w.Close())
+
+			st := &chromiumConfigureState{}
+			defer st.cleanup()
+			require.NoError(t, chromiumCfgParseMultipart(multipart.NewReader(&body, w.Boundary()), st))
+
+			// 1. plain-a and plain-b share the same underlying file.
+			plainAInfo, err := os.Stat(filepath.Join(st.preparedProfileDir, "plain-a"))
+			require.NoError(t, err)
+			plainBInfo, err := os.Stat(filepath.Join(st.preparedProfileDir, "plain-b"))
+			require.NoError(t, err)
+			require.True(t, os.SameFile(plainAInfo, plainBInfo))
+
+			// 2. sym-b keeps "v1-sym" even though sym-a became a symlink.
+			gotSymB, err := os.ReadFile(filepath.Join(st.preparedProfileDir, "sym-b"))
+			require.NoError(t, err)
+			require.Equal(t, "v1-sym", string(gotSymB))
+			symATarget, err := os.Readlink(filepath.Join(st.preparedProfileDir, "sym-a"))
+			require.NoError(t, err)
+			require.Equal(t, "plain-a", symATarget)
+
+			// 3. relink-b keeps "v1-relink", while relink-a and relink-c share "v3-relink".
+			gotRelinkB, err := os.ReadFile(filepath.Join(st.preparedProfileDir, "relink-b"))
+			require.NoError(t, err)
+			require.Equal(t, "v1-relink", string(gotRelinkB))
+			gotRelinkA, err := os.ReadFile(filepath.Join(st.preparedProfileDir, "relink-a"))
+			require.NoError(t, err)
+			require.Equal(t, "v3-relink", string(gotRelinkA))
+			relinkAInfo, err := os.Stat(filepath.Join(st.preparedProfileDir, "relink-a"))
+			require.NoError(t, err)
+			relinkCInfo, err := os.Stat(filepath.Join(st.preparedProfileDir, "relink-c"))
+			require.NoError(t, err)
+			require.True(t, os.SameFile(relinkAInfo, relinkCInfo))
+		})
+	}
+}
+
 func TestChromiumInstallPreparedProfile_ReturnsBackupDir(t *testing.T) {
 	parent := t.TempDir()
 	prevUserData := userDataProfileDir

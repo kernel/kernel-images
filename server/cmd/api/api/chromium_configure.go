@@ -1001,6 +1001,10 @@ func promoteStrippedEntries(srcDir string, entries []zstdutil.ExtractedEntry, st
 			}
 			fi, err := os.Lstat(cur)
 			if err != nil {
+				if os.IsNotExist(err) {
+					cur = filepath.Dir(cur)
+					continue
+				}
 				return err
 			}
 			if !fi.IsDir() {
@@ -1018,13 +1022,55 @@ func promoteStrippedEntries(srcDir string, entries []zstdutil.ExtractedEntry, st
 	var deferredModes []deferredDirMode
 	movedSrc := make(map[string]string)
 
+	// Record the last kept entry index per srcPath so earlier entries do not
+	// prematurely relocate a path that a later entry overwrote (for example,
+	// when a hard-link target is later replaced by a symlink or another link).
+	lastIdxBySrc := make(map[string]int, len(entries))
+	for i, e := range entries {
+		if _, ok := zstdutil.StripPath(e.RawName, strip); !ok {
+			continue
+		}
+		if e.Typeflag == tar.TypeLink {
+			if _, ok := zstdutil.StripPath(e.RawLinkname, strip); !ok {
+				continue
+			}
+		}
+		srcRel, ok := zstdutil.StripPath(e.RawName, 0)
+		if !ok {
+			continue
+		}
+		srcPath := filepath.Clean(filepath.Join(cleanSrc, srcRel))
+		lastIdxBySrc[srcPath] = i
+	}
+
 	fail := func(err error) (string, error) {
 		makeDirsWritable(dstDir)
 		_ = os.RemoveAll(dstDir)
 		return "", fmt.Errorf("apply strip_components: %w", err)
 	}
 
-	for _, e := range entries {
+	moveStagedFile := func(srcPath, destPath string, mode os.FileMode) error {
+		if prevDst, alreadyMoved := movedSrc[srcPath]; alreadyMoved {
+			if prevDst == destPath {
+				return nil
+			}
+			return copyFileForPromote(prevDst, destPath, mode, inlineChown, uid, gid)
+		}
+		fi, err := os.Lstat(srcPath)
+		if err != nil {
+			return fmt.Errorf("stat staged file %s: %w", srcPath, err)
+		}
+		if !fi.Mode().IsRegular() {
+			return nil
+		}
+		if err := os.Rename(srcPath, destPath); err != nil {
+			return fmt.Errorf("move file %s: %w", destPath, err)
+		}
+		movedSrc[srcPath] = destPath
+		return nil
+	}
+
+	for i, e := range entries {
 		rel, ok := zstdutil.StripPath(e.RawName, strip)
 		if !ok {
 			continue
@@ -1057,32 +1103,18 @@ func promoteStrippedEntries(srcDir string, entries []zstdutil.ExtractedEntry, st
 			}
 
 		case tar.TypeReg, tar.TypeRegA:
+			if lastIdxBySrc[srcPath] != i {
+				continue
+			}
 			if err := ensureDir(filepath.Dir(destPath)); err != nil {
 				return fail(fmt.Errorf("create parent dir for %s: %w", destPath, err))
 			}
 			if fi, err := os.Lstat(destPath); err == nil && fi.Mode()&os.ModeSymlink != 0 {
 				return fail(fmt.Errorf("illegal file target (symlink): %s", e.RawName))
 			}
-			if prevDst, alreadyMoved := movedSrc[srcPath]; alreadyMoved {
-				if prevDst == destPath {
-					continue
-				}
-				if err := copyFileForPromote(prevDst, destPath, e.Mode, inlineChown, uid, gid); err != nil {
-					return fail(err)
-				}
-				continue
+			if err := moveStagedFile(srcPath, destPath, e.Mode); err != nil {
+				return fail(err)
 			}
-			fi, err := os.Lstat(srcPath)
-			if err != nil {
-				return fail(fmt.Errorf("stat staged file %s: %w", srcPath, err))
-			}
-			if !fi.Mode().IsRegular() {
-				continue
-			}
-			if err := os.Rename(srcPath, destPath); err != nil {
-				return fail(fmt.Errorf("move file %s: %w", destPath, err))
-			}
-			movedSrc[srcPath] = destPath
 
 		case tar.TypeSymlink:
 			if !filepath.IsAbs(e.RawLinkname) {
@@ -1121,14 +1153,17 @@ func promoteStrippedEntries(srcDir string, entries []zstdutil.ExtractedEntry, st
 			if fi, err := os.Lstat(linkPath); err == nil && fi.Mode()&os.ModeSymlink != 0 {
 				return fail(fmt.Errorf("illegal hard link target (symlink): %s -> %s", e.RawName, e.RawLinkname))
 			}
+			if lastIdxBySrc[srcPath] != i {
+				continue
+			}
 			if err := ensureDir(filepath.Dir(destPath)); err != nil {
 				return fail(fmt.Errorf("create parent dir for link %s: %w", destPath, err))
 			}
 			delete(verifiedDirs, destPath)
 			delete(newlyCreatedDirs, destPath)
 			_ = os.Remove(destPath)
-			if err := os.Link(linkPath, destPath); err != nil {
-				return fail(fmt.Errorf("create hard link %s: %w", destPath, err))
+			if err := moveStagedFile(srcPath, destPath, e.Mode); err != nil {
+				return fail(err)
 			}
 		}
 	}
