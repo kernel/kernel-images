@@ -1,7 +1,8 @@
 name: Check proxy error codes against the published API
 
-# The public API and browser image ship independently. Check daily rather
-# than making PR tests depend on API availability or deployment order.
+# This compares the checked-out image schema (main on scheduled runs) with
+# the published API. A passing check says nothing about deployed images.
+# Run separately from PR tests so API availability and release order don't block them.
 on:
   schedule:
     - cron: '17 12 * * *'
