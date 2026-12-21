@@ -518,19 +518,12 @@ func DispatchStartURL(ctx context.Context, devtoolsURL, url string) error {
 		}, "")
 	}
 	if pageTargetID == "" {
-		createResult, err := c.Send(ctx, "Target.createTarget", map[string]any{
-			"url": "about:blank",
-		}, "")
-		if err != nil {
+		if _, err := c.Send(ctx, "Target.createTarget", map[string]any{
+			"url": url,
+		}, ""); err != nil {
 			return fmt.Errorf("Target.createTarget: %w", err)
 		}
-		var created struct {
-			TargetID string `json:"targetId"`
-		}
-		if err := json.Unmarshal(createResult, &created); err != nil {
-			return fmt.Errorf("unmarshal create target: %w", err)
-		}
-		pageTargetID = created.TargetID
+		return nil
 	}
 
 	attachResult, err := c.Send(ctx, "Target.attachToTarget", map[string]any{
@@ -547,13 +540,6 @@ func DispatchStartURL(ctx context.Context, devtoolsURL, url string) error {
 	if err := json.Unmarshal(attachResult, &attach); err != nil {
 		return fmt.Errorf("unmarshal attach: %w", err)
 	}
-	defer func() {
-		detachCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_, _ = c.Send(detachCtx, "Target.detachFromTarget", map[string]any{
-			"sessionId": attach.SessionID,
-		}, "")
-	}()
 
 	if _, err := c.Send(ctx, "Page.navigate", map[string]any{"url": url}, attach.SessionID); err != nil {
 		return fmt.Errorf("Page.navigate: %w", err)

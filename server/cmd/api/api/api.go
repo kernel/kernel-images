@@ -114,6 +114,7 @@ type ApiService struct {
 		lastError     string
 		rejected      bool // invalid parameters after native generation recovery
 		cancel        context.CancelFunc
+		notify        chan struct{}
 		acceptedCount atomic.Uint64
 		appliedCount  atomic.Uint64
 		retries       atomic.Uint64

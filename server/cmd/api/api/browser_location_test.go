@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/coder/websocket"
@@ -793,4 +794,114 @@ func TestNativeRejectionWaitsForAnotherPUTOrNewBrowser(t *testing.T) {
 	require.Contains(t, snapshotError(service), "unsupported locale")
 	require.IsType(t, oapi.SetBrowserLocation500JSONResponse{}, service.applyBrowserLocation(context.Background(), b))
 	require.EqualValues(t, 2, sets.Load())
+}
+
+func TestWaitBrowserLocationApplied_WakesImmediatelyViaChannel(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		service := newBrowserLocationStateService(t)
+		bundle := testLocationBundle(1)
+
+		unblock := make(chan struct{})
+		service.browserLocationReconcile = func(_ context.Context, b oapi.BrowserLocationBundle) {
+			<-unblock
+			service.browserLocationMu.Lock()
+			applied := b
+			service.browserLocation.applied = &applied
+			service.notifyBrowserLocationLocked()
+			service.browserLocationMu.Unlock()
+		}
+
+		require.NoError(t, service.acceptBrowserLocation(context.Background(), bundle))
+
+		done := make(chan error, 1)
+		go func() {
+			_, err := service.waitBrowserLocationApplied(context.Background(), bundle)
+			done <- err
+		}()
+
+		synctest.Wait()
+		select {
+		case err := <-done:
+			t.Fatalf("waitBrowserLocationApplied returned before reconciliation finished: %v", err)
+		default:
+		}
+
+		released := time.Now()
+		close(unblock)
+		synctest.Wait()
+
+		select {
+		case err := <-done:
+			require.NoError(t, err)
+		default:
+			t.Fatal("waitBrowserLocationApplied did not wake immediately after notification")
+		}
+		assert.Zero(t, time.Since(released), "waitBrowserLocationApplied should wake via channel without advancing the clock")
+	})
+}
+
+func TestAfterChromiumStart_RunsViewportAndLocationConcurrently(t *testing.T) {
+	service := newBrowserLocationStateService(t)
+	stubLocaltime(t)
+	bundle := testLocationBundle(1)
+	loc := acceptedLocation(bundle)
+	require.NoError(t, service.persistBrowserLocationState(browserlocation.State{Accepted: &loc, Confirmed: true}))
+
+	origConf := xvfbSupervisorConf
+	confPath := filepath.Join(t.TempDir(), "xvfb.conf")
+	require.NoError(t, os.WriteFile(confPath, []byte("[program:xvfb]\n"), 0o644))
+	xvfbSupervisorConf = confPath
+	t.Cleanup(func() { xvfbSupervisorConf = origConf })
+	t.Setenv("ENABLE_WEBRTC", "")
+	t.Setenv("DISPLAY_NUM", "1")
+	service.viewportOverride = &[3]int{1280, 720, 60}
+
+	const delay = 80 * time.Millisecond
+	var active, maxConcurrent atomic.Int32
+	trackOverlap := func() func() {
+		cur := active.Add(1)
+		for {
+			prev := maxConcurrent.Load()
+			if cur <= prev || maxConcurrent.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		return func() { active.Add(-1) }
+	}
+
+	fakeChromium(t, service, func(method string, params map[string]any) map[string]any {
+		switch method {
+		case "Target.getTargets":
+			return map[string]any{"result": map[string]any{"targetInfos": []any{
+				map[string]any{"targetId": "p1", "type": "page", "url": "about:blank"},
+			}}}
+		case "Browser.getWindowForTarget":
+			return map[string]any{"result": map[string]any{"windowId": 1, "bounds": map[string]any{"windowState": "normal"}}}
+		case "Browser.setContentsSize":
+			defer trackOverlap()()
+			time.Sleep(delay)
+			return map[string]any{"result": map[string]any{}}
+		case "Browser.setKernelBrowserLocation":
+			defer trackOverlap()()
+			time.Sleep(delay)
+			return map[string]any{"result": map[string]any{}}
+		case "Browser.getKernelBrowserLocation":
+			return map[string]any{"result": map[string]any{
+				"generation":               bundle.Generation,
+				"locale":                   bundle.Locale,
+				"acceptLanguages":          strings.Join(bundle.Languages, ","),
+				"timeZone":                 browserlocation.HostTimeZone(bundle.Timezone),
+				"timeZoneConverged":        true,
+				"renderersConverged":       true,
+				"renderersPending":         0,
+				"networkContextsConverged": true,
+			}}
+		default:
+			return map[string]any{"result": map[string]any{}}
+		}
+	})
+
+	require.NoError(t, service.afterChromiumStart(context.Background()))
+
+	assert.Equal(t, int32(2), maxConcurrent.Load(), "viewport restore and location reapply should run concurrently")
 }
