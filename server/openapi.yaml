@@ -2862,7 +2862,7 @@ components:
               description: CDP request identifier matching the originating request.
             code:
               type: string
-              enum: [destination_blocked, destination_route_unavailable, network_policy_denied, provider_blacklisted, provider_unreachable, provider_rejected, origin_tls_timeout, origin_response_incomplete, origin_stream_reset, proxy_unavailable, restricted_route_unavailable, upstream_timeout, upstream_dns_failure, upstream_connect_failed, unknown]
+              enum: [destination_blocked, destination_route_unavailable, network_policy_denied, provider_blacklisted, provider_unreachable, provider_rejected, origin_tls_timeout, origin_response_incomplete, origin_stream_reset, proxy_unavailable, restricted_route_unavailable, upstream_timeout, upstream_dns_failure, upstream_connect_failed, payment_window_expired, payment_reveal_refused, unknown]
               x-enum-varnames:
                 - DestinationBlocked
                 - DestinationRouteUnavailable
@@ -2878,6 +2878,8 @@ components:
                 - UpstreamTimeout
                 - UpstreamDnsFailure
                 - UpstreamConnectFailed
+                - PaymentWindowExpired
+                - PaymentRevealRefused
                 - ProxyErrorUnknown
               description: >
                 Proxy-layer error code: the `X-Kernel-Proxy-Error` response
@@ -2888,7 +2890,8 @@ components:
                 provider_unreachable, provider_rejected, origin_tls_timeout,
                 origin_response_incomplete, origin_stream_reset,
                 proxy_unavailable, restricted_route_unavailable, upstream_timeout,
-                upstream_dns_failure, upstream_connect_failed. A header value
+                upstream_dns_failure, upstream_connect_failed,
+                payment_window_expired, payment_reveal_refused. A header value
                 this image does not recognize is reported as unknown, with the
                 header value in raw_code.
             raw_code:
