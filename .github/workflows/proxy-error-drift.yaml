@@ -1,0 +1,25 @@
+name: Check proxy error codes against the published API
+
+# The public API and browser image ship independently. Check daily rather
+# than making PR tests depend on API availability or deployment order.
+on:
+  schedule:
+    - cron: '17 12 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check-proxy-errors:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2.2.0
+      - name: Fetch published OpenAPI spec
+        run: curl --fail --silent --show-error --max-time 30 https://api.onkernel.com/spec.json -o "$RUNNER_TEMP/spec.json"
+      - name: Compare proxy_error code enums
+        run: bun server/scripts/check-proxy-errors.mjs "$RUNNER_TEMP/spec.json"

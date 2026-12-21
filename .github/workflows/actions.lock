@@ -23,6 +23,9 @@ workflows:
         - 'actions/checkout@v4.4.0'
         - 'actions/setup-node@v4.4.0'
         - 'oven-sh/setup-bun@v2.2.0'
+    '.github/workflows/proxy-error-drift.yaml':
+        - 'actions/checkout@v4.4.0'
+        - 'oven-sh/setup-bun@v2.2.0'
     '.github/workflows/semgrep.yml': []
     '.github/workflows/server-test.yaml':
         - 'actions/checkout@v4.4.0'
