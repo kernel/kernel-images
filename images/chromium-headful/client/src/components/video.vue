@@ -72,6 +72,20 @@
           />
         </li>
       </ul>
+      <button
+        v-if="cameraAvailable && !hideControls && !readOnly"
+        class="touch-button camera-toggle"
+        :class="{ active: cameraActive }"
+        :disabled="cameraStarting"
+        :aria-pressed="cameraActive"
+        @click.stop.prevent="toggleCamera"
+      >
+        <i :class="['fas', cameraActive ? 'fa-video' : 'fa-video-slash']" />
+        {{ cameraActive ? 'Stop camera' : cameraStarting ? 'Starting camera…' : 'Share camera' }}
+      </button>
+      <div v-if="cameraError && !hideControls && !readOnly" class="touch-button camera-error" role="status">
+        {{ cameraError }}
+      </div>
       <ul v-if="!fullscreen && !hideControls" class="video-menu bottom">
         <li v-if="hosting && (!clipboard_read_available || !clipboard_write_available)">
           <!-- KERNEL: disable clipboard controls
@@ -180,6 +194,28 @@
       .zoom-chip {
         left: calc(12px + env(safe-area-inset-left));
         top: calc(12px + env(safe-area-inset-top));
+      }
+
+      .camera-toggle {
+        left: calc(12px + env(safe-area-inset-left));
+        bottom: calc(12px + env(safe-area-inset-bottom));
+
+        &.active {
+          background: rgba($color: $style-error, $alpha: 0.85);
+        }
+
+        &:disabled {
+          cursor: wait;
+          opacity: 0.7;
+        }
+      }
+
+      .camera-error {
+        left: calc(12px + env(safe-area-inset-left));
+        bottom: calc(64px + env(safe-area-inset-bottom));
+        max-width: min(360px, calc(100% - 24px));
+        white-space: normal;
+        pointer-events: none;
       }
 
       .touch-notice {
@@ -369,6 +405,7 @@
   import { TypedText, isModifier, typesIntoOverlay } from '~/utils/typed-text'
   import { keyboardPan, keyboardShrink } from '~/utils/keyboard-pan'
   import { VideoResume } from '~/utils/video-resume'
+  import { CameraController, CameraStatus } from '~/kernel/camera'
 
   import Emote from './emote.vue'
   import Resolution from './resolution.vue'
@@ -478,6 +515,11 @@
     private touchNotice: string | null = null
     private videoResume!: VideoResume
     private videoBlocked = false
+    private camera!: CameraController
+    private cameraAvailable = false
+    private cameraActive = false
+    private cameraStarting = false
+    private cameraError: string | null = null
     private touchNoticeTimer = 0
     // Copy control clipboard writes still waiting for their text
     private copyWrites = 0
@@ -709,6 +751,16 @@
       this.gestures.cancel()
       this.tapKeyboard.cancel()
       this.focusKeyboard.cancel()
+    }
+
+    @Watch('readOnly')
+    onCameraReadOnlyChanged(readOnly: boolean) {
+      if (this.camera) this.camera.setAllowed(!readOnly)
+    }
+
+    @Watch('connected')
+    onCameraConnectionChanged(connected: boolean) {
+      if (!connected && this.camera) this.camera.reset()
     }
 
     // The focus stream runs while this client can type and is shown, so a
@@ -998,6 +1050,11 @@
 
       this.listenToKeyboard()
       this.keyboard.listenTo(this._container)
+      this.camera = new CameraController(this.$client)
+      window.addEventListener('kernel:camera', this.onCameraChange)
+      window.addEventListener('kernel:camera-error', this.onCameraError)
+      this.camera.setAllowed(!this.readOnly)
+      this.camera.mount()
     }
 
     listenToKeyboard() {
@@ -1060,6 +1117,9 @@
     }
 
     beforeDestroy() {
+      this.camera.unmount()
+      window.removeEventListener('kernel:camera', this.onCameraChange)
+      window.removeEventListener('kernel:camera-error', this.onCameraError)
       this.gestures.destroy()
       this.tapKeyboard.cancel()
       this.focusKeyboard.cancel()
@@ -1085,6 +1145,31 @@
       this.observer.disconnect()
       this.$accessor.video.setPlayable(false)
       /* Guacamole Keyboard does not provide destroy functions */
+    }
+
+    async toggleCamera() {
+      if (this.readOnly) return
+      this.cameraError = null
+      await this.camera.toggle()
+    }
+
+    onCameraChange(event: Event) {
+      const status = (event as CustomEvent<CameraStatus>).detail
+      this.cameraAvailable = status.available
+      this.cameraActive = status.active
+      this.cameraStarting = status.starting
+      if (status.active) this.cameraError = null
+    }
+
+    onCameraError(event: Event) {
+      const error = (event as CustomEvent<{ error: unknown }>).detail.error
+      const name = error instanceof Error ? error.name : ''
+      this.cameraError =
+        name === 'NotAllowedError'
+          ? 'Camera access is blocked. Allow it in your browser, then try again.'
+          : name === 'NotFoundError'
+            ? 'No camera was found on this device.'
+            : 'The camera could not be started. Try again.'
     }
 
     get hasMacOSKbd() {

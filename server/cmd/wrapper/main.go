@@ -23,6 +23,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/kernel/kernel-images/server/lib/camera"
 )
 
 const (
@@ -131,6 +133,27 @@ func main() {
 	// which would otherwise spam autolaunch errors).
 	_ = os.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path="+dbusSocket)
 
+	// Camera passthrough rides on live view, so it requires the headful WebRTC
+	// path. When enabled, point neko's webcam capture at camerad's ingest
+	// device so the viewer's shared camera lands there; camerad mixes it onto
+	// the browser-facing device. neko reads these from its environment, which
+	// it inherits from supervisord, which inherits ours — so, like the dbus var
+	// above, they MUST be set before supervisord starts (line ~145) or the
+	// forked neko never sees them. Always set ENABLED explicitly so this
+	// wrapper is the gate: a stray true from elsewhere can't enable capture
+	// with camerad down.
+	cameraEnabled := prof == profileHeadful &&
+		os.Getenv("ENABLE_WEBRTC") == "true" &&
+		os.Getenv("KERNEL_ENABLE_CAMERA") == "true"
+	if cameraEnabled {
+		_ = os.Setenv("NEKO_CAPTURE_WEBCAM_ENABLED", "true")
+		if os.Getenv("NEKO_CAPTURE_WEBCAM_DEVICE") == "" {
+			_ = os.Setenv("NEKO_CAPTURE_WEBCAM_DEVICE", camera.DefaultIngestDevice)
+		}
+	} else {
+		_ = os.Setenv("NEKO_CAPTURE_WEBCAM_ENABLED", "false")
+	}
+
 	// Stale X locks from prior runs.
 	_ = os.Remove("/tmp/.X1-lock")
 	_ = os.Remove("/tmp/.X11-unix/X1")
@@ -191,6 +214,12 @@ func main() {
 		startAll("openbox")
 	}
 	waitForSocket(pulseSocket, 10*time.Second)
+	if cameraEnabled {
+		// camerad owns the browser-facing device, so it must exist and have
+		// its boot format before Chromium can open it.
+		startAll("camerad")
+		waitForHTTPHealthProbe("camerad", "http://127.0.0.1:10004/healthz", 15*time.Second)
+	}
 	startAll("chromium")
 	if forkIdentityWait {
 		waitForHTTPProbe("chromium devtools", "http://127.0.0.1:"+os.Getenv("INTERNAL_PORT")+"/json/version", 30*time.Second)
@@ -331,10 +360,18 @@ func waitProbesReady(t0 time.Time, probes []probe, timeout time.Duration) (map[s
 }
 
 func waitForHTTPProbe(name, url string, timeout time.Duration) {
+	waitForProbe(name, timeout, func() bool { return httpProbeOK(url) })
+}
+
+func waitForHTTPHealthProbe(name, url string, timeout time.Duration) {
+	waitForProbe(name, timeout, func() bool { return httpHealthOK(url) })
+}
+
+func waitForProbe(name string, timeout time.Duration, probe func() bool) {
 	start := time.Now()
 	deadline := start.Add(timeout)
 	for time.Now().Before(deadline) {
-		if httpProbeOK(url) {
+		if probe() {
 			logf("%s ready in %s", name, since(start))
 			return
 		}
