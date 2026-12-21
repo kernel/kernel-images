@@ -8,13 +8,33 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 )
+
+type (
+	// readerOnly and writerOnly hide os.File's io.WriterTo / io.ReaderFrom
+	// methods so io.CopyBuffer actually reuses copyBuf instead of falling back
+	// to os.File's internal 32 KiB allocation when the peer is a compressor.
+	readerOnly struct{ io.Reader }
+	writerOnly struct{ io.Writer }
+)
+
+var copyBufPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 32*1024)
+		return &buf
+	},
+}
 
 // ZipDir creates a zip file from a directory.
 func ZipDir(sourceDir string) ([]byte, error) {
 	var buf bytes.Buffer
 	zipWriter := zip.NewWriter(&buf)
 	defer zipWriter.Close()
+
+	copyBufPtr := copyBufPool.Get().(*[]byte)
+	defer copyBufPool.Put(copyBufPtr)
+	copyBuf := *copyBufPtr
 
 	// filepath.Walk does not descend into a symlinked root, so resolve it first.
 	sourceDir, err := filepath.EvalSymlinks(sourceDir)
@@ -82,7 +102,7 @@ func ZipDir(sourceDir string) ([]byte, error) {
 		}
 		defer file.Close()
 
-		_, err = io.Copy(writer, file)
+		_, err = io.CopyBuffer(writer, readerOnly{file}, copyBuf)
 		if err != nil {
 			return fmt.Errorf("copy file %s: %w", path, err)
 		}
@@ -119,86 +139,102 @@ func Unzip(zipFilePath, destDir string) error {
 		return fmt.Errorf("failed to evaluate destination directory: %w", err)
 	}
 
-	// Extract each file
+	copyBufPtr := copyBufPool.Get().(*[]byte)
+	defer copyBufPool.Put(copyBufPtr)
+	copyBuf := *copyBufPtr
+
+	// Extract each file, closing entry readers and destination files on every
+	// iteration rather than deferring them until Unzip returns.
 	for _, file := range reader.File {
-		entryPath := filepath.FromSlash(file.Name)
-
-		// Create the full destination path
-		destPath := filepath.Join(cleanDestDir, entryPath)
-
-		// Check for directory traversal vulnerabilities
-		if destPath == cleanDestDir || !isPathWithinDir(cleanDestDir, destPath) {
-			return fmt.Errorf("illegal file path: %s", file.Name)
+		if err := extractZipEntry(file, cleanDestDir, copyBuf); err != nil {
+			return err
 		}
-		resolvedParentPath, err := resolvePathWithSymlinks(cleanDestDir, filepath.Dir(entryPath))
+	}
+
+	return nil
+}
+
+func extractZipEntry(file *zip.File, cleanDestDir string, copyBuf []byte) error {
+	entryPath := filepath.FromSlash(file.Name)
+
+	// Create the full destination path
+	destPath := filepath.Join(cleanDestDir, entryPath)
+
+	// Check for directory traversal vulnerabilities
+	if destPath == cleanDestDir || !isPathWithinDir(cleanDestDir, destPath) {
+		return fmt.Errorf("illegal file path: %s", file.Name)
+	}
+	resolvedParentPath, err := resolvePathWithSymlinks(cleanDestDir, filepath.Dir(entryPath))
+	if err != nil {
+		return fmt.Errorf("failed to resolve destination path %s: %w", file.Name, err)
+	}
+	if !isPathWithinDir(cleanDestDir, resolvedParentPath) {
+		return fmt.Errorf("illegal file path: %s", file.Name)
+	}
+
+	// Handle directories
+	if file.FileInfo().IsDir() {
+		if err := os.MkdirAll(destPath, 0755); err != nil {
+			return fmt.Errorf("failed to create directory: %w", err)
+		}
+		return nil
+	}
+
+	// Create the containing directory if it doesn't exist
+	if err := os.MkdirAll(filepath.Dir(destPath), 0755); err != nil {
+		return fmt.Errorf("failed to create directory path: %w", err)
+	}
+
+	// Open the file from the zip
+	fileReader, err := file.Open()
+	if err != nil {
+		return fmt.Errorf("failed to open file in zip: %w", err)
+	}
+	defer fileReader.Close()
+
+	if file.Mode()&os.ModeSymlink != 0 {
+		target, err := io.ReadAll(fileReader)
 		if err != nil {
-			return fmt.Errorf("failed to resolve destination path %s: %w", file.Name, err)
+			return fmt.Errorf("failed to read symlink target: %w", err)
 		}
-		if !isPathWithinDir(cleanDestDir, resolvedParentPath) {
-			return fmt.Errorf("illegal file path: %s", file.Name)
-		}
-
-		// Handle directories
-		if file.FileInfo().IsDir() {
-			if err := os.MkdirAll(destPath, 0755); err != nil {
-				return fmt.Errorf("failed to create directory: %w", err)
-			}
-			continue
-		}
-
-		// Create the containing directory if it doesn't exist
-		if err := os.MkdirAll(filepath.Dir(destPath), 0755); err != nil {
-			return fmt.Errorf("failed to create directory path: %w", err)
-		}
-
-		// Open the file from the zip
-		fileReader, err := file.Open()
-		if err != nil {
-			return fmt.Errorf("failed to open file in zip: %w", err)
-		}
-		defer fileReader.Close()
-
-		if file.Mode()&os.ModeSymlink != 0 {
-			target, err := io.ReadAll(fileReader)
+		targetPath := string(target)
+		if !filepath.IsAbs(targetPath) {
+			resolvedTarget, err := resolvePathWithSymlinks(resolvedParentPath, targetPath)
 			if err != nil {
-				return fmt.Errorf("failed to read symlink target: %w", err)
+				return fmt.Errorf("failed to resolve symlink target: %w", err)
 			}
-			targetPath := string(target)
-			if !filepath.IsAbs(targetPath) {
-				resolvedTarget, err := resolvePathWithSymlinks(resolvedParentPath, targetPath)
-				if err != nil {
-					return fmt.Errorf("failed to resolve symlink target: %w", err)
-				}
-				if !isPathWithinDir(cleanDestDir, resolvedTarget) {
-					return fmt.Errorf("illegal symlink target: %s -> %s", file.Name, targetPath)
-				}
+			if !isPathWithinDir(cleanDestDir, resolvedTarget) {
+				return fmt.Errorf("illegal symlink target: %s -> %s", file.Name, targetPath)
 			}
-			if err := os.Remove(destPath); err != nil && !os.IsNotExist(err) {
-				return fmt.Errorf("failed to remove existing symlink path: %w", err)
-			}
-			if err := os.Symlink(targetPath, destPath); err != nil {
-				return fmt.Errorf("failed to create symlink: %w", err)
-			}
-			continue
 		}
+		if err := os.Remove(destPath); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("failed to remove existing symlink path: %w", err)
+		}
+		if err := os.Symlink(targetPath, destPath); err != nil {
+			return fmt.Errorf("failed to create symlink: %w", err)
+		}
+		return nil
+	}
 
-		if info, err := os.Lstat(destPath); err == nil && info.Mode()&os.ModeSymlink != 0 {
-			if err := os.Remove(destPath); err != nil {
-				return fmt.Errorf("failed to remove existing symlink: %w", err)
-			}
+	if info, err := os.Lstat(destPath); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		if err := os.Remove(destPath); err != nil {
+			return fmt.Errorf("failed to remove existing symlink: %w", err)
 		}
+	}
 
-		// Create the destination file
-		destFile, err := os.OpenFile(destPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, file.Mode())
-		if err != nil {
-			return fmt.Errorf("failed to create destination file (file mode %s): %w", file.Mode().String(), err)
-		}
-		defer destFile.Close()
+	// Create the destination file
+	destFile, err := os.OpenFile(destPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, file.Mode())
+	if err != nil {
+		return fmt.Errorf("failed to create destination file (file mode %s): %w", file.Mode().String(), err)
+	}
 
-		// Copy the contents
-		if _, err := io.Copy(destFile, fileReader); err != nil {
-			return fmt.Errorf("failed to extract file: %w", err)
-		}
+	// Copy the contents
+	if _, err := io.CopyBuffer(writerOnly{destFile}, fileReader, copyBuf); err != nil {
+		_ = destFile.Close()
+		return fmt.Errorf("failed to extract file: %w", err)
+	}
+	if err := destFile.Close(); err != nil {
+		return fmt.Errorf("failed to close destination file: %w", err)
 	}
 
 	return nil
