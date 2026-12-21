@@ -186,40 +186,128 @@ func TestUntarZstdWithOptions(t *testing.T) {
 	})
 
 	t.Run("returns promptly on early error without draining stalled stream", func(t *testing.T) {
-		pr, pw := io.Pipe()
-		t.Cleanup(func() {
-			_ = pr.Close()
-			_ = pw.Close()
+		for _, concurrency := range []int{1, 2} {
+			name := "concurrency=1"
+			if concurrency == 2 {
+				name = "concurrency=2"
+			}
+			t.Run(name, func(t *testing.T) {
+				pr, pw := io.Pipe()
+				t.Cleanup(func() {
+					_ = pr.Close()
+					_ = pw.Close()
+				})
+
+				// Write a zstd frame containing one illegal tar entry and flush it so
+				// the tar reader sees the illegal header while the pipe stays open.
+				go func() {
+					zw, err := zstd.NewWriter(pw, zstd.WithEncoderConcurrency(1))
+					if err != nil {
+						return
+					}
+					tw := tar.NewWriter(zw)
+					_ = tw.WriteHeader(&tar.Header{
+						Name: "../escape.txt", Typeflag: tar.TypeReg, Mode: 0o644, Size: 4,
+					})
+					_, _ = tw.Write([]byte("boom"))
+					_ = zw.Flush()
+					// Deliberately keep pw open and write nothing more to simulate a
+					// stalled or unclosed multipart upload.
+				}()
+
+				errCh := make(chan error, 1)
+				go func() {
+					errCh <- UntarZstdWithOptions(pr, t.TempDir(), UntarOptions{DecoderConcurrency: concurrency})
+				}()
+
+				select {
+				case err := <-errCh:
+					require.ErrorContains(t, err, "illegal file path")
+				case <-time.After(2 * time.Second):
+					t.Fatalf("UntarZstdWithOptions(concurrency=%d) blocked in Close waiting on stalled stream", concurrency)
+				}
+			})
+		}
+	})
+
+	t.Run("preserves existing directory permissions and honors 0000 on new directories", func(t *testing.T) {
+		for _, archiveMode := range []int64{0o775, 0o500} {
+			destDir := t.TempDir()
+			existingDir := filepath.Join(destDir, "existing")
+			require.NoError(t, os.Mkdir(existingDir, 0o700))
+			require.NoError(t, os.Chmod(existingDir, 0o700))
+
+			archive := buildTestTarZstd(t, func(tw *tar.Writer) {
+				require.NoError(t, tw.WriteHeader(&tar.Header{
+					Name: "existing", Typeflag: tar.TypeDir, Mode: archiveMode,
+				}))
+				body := []byte("hello")
+				require.NoError(t, tw.WriteHeader(&tar.Header{
+					Name: "existing/file.txt", Typeflag: tar.TypeReg, Mode: 0o644, Size: int64(len(body)),
+				}))
+				_, err := tw.Write(body)
+				require.NoError(t, err)
+			})
+
+			require.NoError(t, UntarZstd(bytes.NewReader(archive), destDir, 0))
+
+			info, err := os.Stat(existingDir)
+			require.NoError(t, err)
+			assert.Equal(t, os.FileMode(0o700), info.Mode().Perm(), "existing dir mode must be preserved for archive mode %#o", archiveMode)
+		}
+
+		// Newly created directory with mode 0000 should end up 0000 after its
+		// children have been extracted.
+		destDir := t.TempDir()
+		zeroDir := filepath.Join(destDir, "locked")
+		t.Cleanup(func() { _ = os.Chmod(zeroDir, 0o700) })
+
+		archive := buildTestTarZstd(t, func(tw *tar.Writer) {
+			require.NoError(t, tw.WriteHeader(&tar.Header{
+				Name: "locked", Typeflag: tar.TypeDir, Mode: 0o000,
+			}))
+			body := []byte("inside")
+			require.NoError(t, tw.WriteHeader(&tar.Header{
+				Name: "locked/file.txt", Typeflag: tar.TypeReg, Mode: 0o644, Size: int64(len(body)),
+			}))
+			_, err := tw.Write(body)
+			require.NoError(t, err)
 		})
 
-		// Write a zstd frame containing one illegal tar entry and flush it so
-		// the tar reader sees the illegal header while the pipe stays open.
-		go func() {
-			zw, err := zstd.NewWriter(pw, zstd.WithEncoderConcurrency(1))
-			if err != nil {
-				return
-			}
-			tw := tar.NewWriter(zw)
-			_ = tw.WriteHeader(&tar.Header{
-				Name: "../escape.txt", Typeflag: tar.TypeReg, Mode: 0o644, Size: 4,
-			})
-			_, _ = tw.Write([]byte("boom"))
-			_ = zw.Flush()
-			// Deliberately keep pw open and write nothing more to simulate a
-			// stalled or unclosed multipart upload.
-		}()
+		require.NoError(t, UntarZstd(bytes.NewReader(archive), destDir, 0))
 
-		errCh := make(chan error, 1)
-		go func() {
-			errCh <- UntarZstdWithOptions(pr, t.TempDir(), UntarOptions{})
-		}()
+		info, err := os.Lstat(zeroDir)
+		require.NoError(t, err)
+		assert.Equal(t, os.FileMode(0o000), info.Mode().Perm(), "new dir with mode 0000 must retain mode 0000")
+		require.NoError(t, os.Chmod(zeroDir, 0o700))
+		got, err := os.ReadFile(filepath.Join(zeroDir, "file.txt"))
+		require.NoError(t, err)
+		assert.Equal(t, "inside", string(got))
+	})
 
-		select {
-		case err := <-errCh:
-			require.ErrorContains(t, err, "illegal file path")
-		case <-time.After(2 * time.Second):
-			t.Fatal("UntarZstdWithOptions blocked in Close waiting on stalled stream")
-		}
+	t.Run("concurrent decode extracts valid archive and invokes OnEntry cleanly", func(t *testing.T) {
+		archive := buildTestTarZstd(t, func(tw *tar.Writer) {
+			require.NoError(t, tw.WriteHeader(&tar.Header{
+				Name: "./wrapper/Default/Preferences", Typeflag: tar.TypeReg, Mode: 0o644, Size: 2,
+			}))
+			_, err := tw.Write([]byte("{}"))
+			require.NoError(t, err)
+		})
+
+		destDir := t.TempDir()
+		var entries []ExtractedEntry
+		err := UntarZstdWithOptions(bytes.NewReader(archive), destDir, UntarOptions{
+			DecoderConcurrency: 2,
+			OnEntry: func(e ExtractedEntry) {
+				entries = append(entries, e)
+			},
+		})
+		require.NoError(t, err)
+		require.Len(t, entries, 1)
+		assert.Equal(t, "./wrapper/Default/Preferences", entries[0].RawName)
+		got, err := os.ReadFile(filepath.Join(destDir, "wrapper", "Default", "Preferences"))
+		require.NoError(t, err)
+		assert.Equal(t, "{}", string(got))
 	})
 
 	t.Run("does not chown destDir before extraction completes", func(t *testing.T) {

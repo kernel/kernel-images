@@ -9,7 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
+	"sync"
 	"syscall"
 
 	"github.com/klauspost/compress/zstd"
@@ -133,6 +133,33 @@ func TarZstdDir(w io.Writer, sourceDir string, level CompressionLevel) error {
 	return nil
 }
 
+// ExtractedEntry records raw archive header metadata for an extracted entry so
+// callers can preserve original header semantics if strip_components is applied
+// after streaming extraction.
+type ExtractedEntry struct {
+	RawName     string
+	RawLinkname string
+	Typeflag    byte
+	Mode        os.FileMode
+}
+
+// StripPath removes stripComponents leading path components from a raw archive
+// header name using UntarZstd's splitting semantics. It returns ("", false)
+// when the entry has too few components or resolves to an empty/dot path.
+func StripPath(name string, stripComponents int) (string, bool) {
+	if stripComponents > 0 {
+		parts := strings.Split(name, string(os.PathSeparator))
+		if len(parts) <= stripComponents {
+			return "", false
+		}
+		name = filepath.Join(parts[stripComponents:]...)
+	}
+	if name == "" || name == "." {
+		return "", false
+	}
+	return name, true
+}
+
 // UntarOptions configures tar.zst extraction in UntarZstdWithOptions.
 type UntarOptions struct {
 	// StripComponents specifies the number of leading path components to strip.
@@ -153,22 +180,124 @@ type UntarOptions struct {
 	// already existed in destDir before extraction began. Symlinks created by
 	// earlier entries in the same archive are always rejected.
 	RejectExistingSymlinks bool
+	// OnEntry, if non-nil, is invoked after each extracted entry with its raw
+	// tar header metadata.
+	OnEntry func(ExtractedEntry)
 }
 
-type cancelableReader struct {
-	r        io.Reader
-	canceled atomic.Bool
+type asyncChunk struct {
+	buf []byte
+	n   int
+	err error
 }
 
-func (c *cancelableReader) Read(p []byte) (int, error) {
-	if c.canceled.Load() {
-		return 0, io.ErrClosedPipe
+// abortableReader decouples concurrent zstd decoding from the underlying reader
+// so cancel() immediately unblocks any in-flight Read inside zstd's background
+// goroutine even if r.Read is stalled on an open network stream.
+type abortableReader struct {
+	readyCh  chan asyncChunk
+	freeCh   chan []byte
+	done     chan struct{}
+	pumpDone chan struct{}
+	cancelOp sync.Once
+
+	cur    []byte
+	curBuf []byte
+	eofErr error
+}
+
+func newAbortableReader(r io.Reader) *abortableReader {
+	const (
+		bufCount = 4
+		bufSize  = 64 * 1024
+	)
+	a := &abortableReader{
+		readyCh:  make(chan asyncChunk, bufCount),
+		freeCh:   make(chan []byte, bufCount),
+		done:     make(chan struct{}),
+		pumpDone: make(chan struct{}),
 	}
-	return c.r.Read(p)
+	for range bufCount {
+		a.freeCh <- make([]byte, bufSize)
+	}
+	go func() {
+		defer close(a.pumpDone)
+		for {
+			var buf []byte
+			select {
+			case <-a.done:
+				return
+			case buf = <-a.freeCh:
+			}
+			n, err := r.Read(buf)
+			chunk := asyncChunk{buf: buf, n: n, err: err}
+			select {
+			case <-a.done:
+				return
+			case a.readyCh <- chunk:
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+	return a
 }
 
-func (c *cancelableReader) cancel() {
-	c.canceled.Store(true)
+func (a *abortableReader) Read(p []byte) (int, error) {
+	for {
+		select {
+		case <-a.done:
+			return 0, io.ErrClosedPipe
+		default:
+		}
+		if len(a.cur) > 0 {
+			n := copy(p, a.cur)
+			a.cur = a.cur[n:]
+			if len(a.cur) == 0 && a.curBuf != nil {
+				select {
+				case a.freeCh <- a.curBuf:
+				case <-a.done:
+				}
+				a.curBuf = nil
+			}
+			return n, nil
+		}
+		if a.eofErr != nil {
+			return 0, a.eofErr
+		}
+		select {
+		case <-a.done:
+			return 0, io.ErrClosedPipe
+		case chunk := <-a.readyCh:
+			if chunk.n > 0 {
+				a.curBuf = chunk.buf
+				a.cur = chunk.buf[:chunk.n]
+				a.eofErr = chunk.err
+				continue
+			}
+			if chunk.buf != nil {
+				select {
+				case a.freeCh <- chunk.buf:
+				case <-a.done:
+				}
+			}
+			if chunk.err != nil {
+				a.eofErr = chunk.err
+				return 0, chunk.err
+			}
+		}
+	}
+}
+
+func (a *abortableReader) cancel() {
+	a.cancelOp.Do(func() {
+		close(a.done)
+	})
+}
+
+func (a *abortableReader) waitPump() {
+	<-a.pumpDone
 }
 
 // UntarZstd extracts a tar.zst archive from the reader to the destination directory.
@@ -180,28 +309,36 @@ func UntarZstd(r io.Reader, destDir string, stripComponents int) error {
 // UntarZstdWithOptions extracts a tar.zst archive from r into destDir using the
 // provided options (directory creation cache, symlink-safe extraction,
 // optional inline Lchown, and prefix filtering).
-func UntarZstdWithOptions(r io.Reader, destDir string, opts UntarOptions) error {
+func UntarZstdWithOptions(r io.Reader, destDir string, opts UntarOptions) (retErr error) {
 	concurrency := opts.DecoderConcurrency
 	if concurrency <= 0 {
 		concurrency = 1
 	}
 
 	var src io.Reader = r
-	var cancelSrc *cancelableReader
+	var abortSrc *abortableReader
 	if concurrency > 1 {
-		cancelSrc = &cancelableReader{r: r}
-		src = cancelSrc
+		abortSrc = newAbortableReader(r)
+		src = abortSrc
 	}
 
 	zr, err := zstd.NewReader(src, zstd.WithDecoderConcurrency(concurrency))
 	if err != nil {
+		if abortSrc != nil {
+			abortSrc.cancel()
+		}
 		return fmt.Errorf("create zstd decoder: %w", err)
 	}
 	defer func() {
-		if cancelSrc != nil {
-			cancelSrc.cancel()
+		if abortSrc != nil {
+			abortSrc.cancel()
 		}
 		zr.Close()
+		// On success, ensure the pump goroutine has finished touching r before
+		// returning so callers (e.g. multipart.Reader.NextPart) cannot race on r.
+		if abortSrc != nil && retErr == nil {
+			abortSrc.waitPump()
+		}
 	}()
 
 	tr := tar.NewReader(zr)
@@ -213,20 +350,20 @@ func UntarZstdWithOptions(r io.Reader, destDir string, opts UntarOptions) error 
 		return fmt.Errorf("create dest dir: %w", err)
 	}
 
-	createdDirs := map[string]struct{}{
+	verifiedDirs := map[string]struct{}{
 		cleanDest: {},
 	}
+	newlyCreatedDirs := make(map[string]struct{})
 	createdSymlinks := make(map[string]struct{})
-	existingSymlinkDirs := make(map[string]struct{})
 
 	ensureDir := func(dir string) error {
 		dir = filepath.Clean(dir)
-		if _, ok := createdDirs[dir]; ok {
+		if _, ok := verifiedDirs[dir]; ok {
 			return nil
 		}
 		var missing []string
 		for cur := dir; ; cur = filepath.Dir(cur) {
-			if _, ok := createdDirs[cur]; ok {
+			if _, ok := verifiedDirs[cur]; ok {
 				break
 			}
 			missing = append(missing, cur)
@@ -251,20 +388,22 @@ func UntarZstdWithOptions(r io.Reader, destDir string, opts UntarOptions) error 
 					_, fromArchive := createdSymlinks[d]
 					if fi.Mode()&os.ModeSymlink != 0 && !fromArchive && !opts.RejectExistingSymlinks {
 						if sfi, serr := os.Stat(d); serr == nil && sfi.IsDir() {
-							createdDirs[d] = struct{}{}
-							existingSymlinkDirs[d] = struct{}{}
+							verifiedDirs[d] = struct{}{}
 							continue
 						}
 					}
 					return fmt.Errorf("illegal path component (not a directory): %s", d)
 				}
 			}
-			if opts.HasChown && !existed {
-				if err := os.Lchown(d, opts.ChownUID, opts.ChownGID); err != nil {
-					return err
+			if !existed {
+				if opts.HasChown {
+					if err := os.Lchown(d, opts.ChownUID, opts.ChownGID); err != nil {
+						return err
+					}
 				}
+				newlyCreatedDirs[d] = struct{}{}
 			}
-			createdDirs[d] = struct{}{}
+			verifiedDirs[d] = struct{}{}
 		}
 		return nil
 	}
@@ -272,7 +411,7 @@ func UntarZstdWithOptions(r io.Reader, destDir string, opts UntarOptions) error 
 	verifyNoSymlinkAncestors := func(target string) error {
 		cur := filepath.Clean(filepath.Dir(target))
 		for cur != cleanDest && strings.HasPrefix(cur, destPrefix) {
-			if _, ok := createdDirs[cur]; ok {
+			if _, ok := verifiedDirs[cur]; ok {
 				return nil
 			}
 			fi, err := os.Lstat(cur)
@@ -330,16 +469,8 @@ func UntarZstdWithOptions(r io.Reader, destDir string, opts UntarOptions) error 
 			return fmt.Errorf("read tar header: %w", err)
 		}
 
-		name := header.Name
-		if opts.StripComponents > 0 {
-			parts := strings.Split(name, string(os.PathSeparator))
-			if len(parts) <= opts.StripComponents {
-				continue
-			}
-			name = filepath.Join(parts[opts.StripComponents:]...)
-		}
-
-		if name == "" || name == "." {
+		name, ok := StripPath(header.Name, opts.StripComponents)
+		if !ok {
 			continue
 		}
 		if shouldSkip(name) {
@@ -356,11 +487,12 @@ func UntarZstdWithOptions(r io.Reader, destDir string, opts UntarOptions) error 
 			if err := ensureDir(destPath); err != nil {
 				return fmt.Errorf("create directory %s: %w", destPath, err)
 			}
-			if _, isExistingSymlink := existingSymlinkDirs[destPath]; !isExistingSymlink {
-				if mode := os.FileMode(header.Mode) & os.ModePerm; mode != 0 && mode != 0o755 {
-					if mode&0o200 == 0 {
-						deferredModes = append(deferredModes, deferredDirMode{path: destPath, mode: mode})
-					} else if err := os.Chmod(destPath, mode); err != nil {
+			if _, isNew := newlyCreatedDirs[destPath]; isNew {
+				mode := os.FileMode(header.Mode) & os.ModePerm
+				if mode&0o300 != 0o300 {
+					deferredModes = append(deferredModes, deferredDirMode{path: destPath, mode: mode})
+				} else if mode != 0o755 {
+					if err := os.Chmod(destPath, mode); err != nil {
 						return fmt.Errorf("chmod directory %s: %w", destPath, err)
 					}
 				}
@@ -413,7 +545,8 @@ func UntarZstdWithOptions(r io.Reader, destDir string, opts UntarOptions) error 
 				return fmt.Errorf("create parent dir for symlink %s: %w", destPath, err)
 			}
 
-			delete(createdDirs, destPath)
+			delete(verifiedDirs, destPath)
+			delete(newlyCreatedDirs, destPath)
 			_ = os.Remove(destPath)
 
 			if err := os.Symlink(header.Linkname, destPath); err != nil {
@@ -427,13 +560,9 @@ func UntarZstdWithOptions(r io.Reader, destDir string, opts UntarOptions) error 
 			}
 
 		case tar.TypeLink:
-			linkName := header.Linkname
-			if opts.StripComponents > 0 {
-				parts := strings.Split(linkName, string(os.PathSeparator))
-				if len(parts) <= opts.StripComponents {
-					continue
-				}
-				linkName = filepath.Join(parts[opts.StripComponents:]...)
+			linkName, ok := StripPath(header.Linkname, opts.StripComponents)
+			if !ok {
+				continue
 			}
 			if shouldSkip(linkName) {
 				continue
@@ -453,7 +582,8 @@ func UntarZstdWithOptions(r io.Reader, destDir string, opts UntarOptions) error 
 				return fmt.Errorf("create parent dir for link %s: %w", destPath, err)
 			}
 
-			delete(createdDirs, destPath)
+			delete(verifiedDirs, destPath)
+			delete(newlyCreatedDirs, destPath)
 			delete(createdSymlinks, destPath)
 			_ = os.Remove(destPath)
 
@@ -464,6 +594,15 @@ func UntarZstdWithOptions(r io.Reader, destDir string, opts UntarOptions) error 
 		default:
 			continue
 		}
+
+		if opts.OnEntry != nil {
+			opts.OnEntry(ExtractedEntry{
+				RawName:     header.Name,
+				RawLinkname: header.Linkname,
+				Typeflag:    header.Typeflag,
+				Mode:        os.FileMode(header.Mode),
+			})
+		}
 	}
 
 	// Apply restrictive directory permissions deepest-first so children could be
@@ -472,7 +611,7 @@ func UntarZstdWithOptions(r io.Reader, destDir string, opts UntarOptions) error 
 	// never cause os.Chmod to follow the symlink outside destDir.
 	for i := len(deferredModes) - 1; i >= 0; i-- {
 		d := deferredModes[i]
-		if _, ok := createdDirs[d.path]; !ok {
+		if _, ok := newlyCreatedDirs[d.path]; !ok {
 			continue
 		}
 		fi, err := os.Lstat(d.path)

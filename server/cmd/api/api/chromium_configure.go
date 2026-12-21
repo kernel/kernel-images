@@ -1,6 +1,7 @@
 package api
 
 import (
+	"archive/tar"
 	"context"
 	"encoding/json"
 	"errors"
@@ -16,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/kernel/kernel-images/server/lib/cdpclient"
@@ -24,12 +26,13 @@ import (
 	"github.com/kernel/kernel-images/server/lib/nekoclient"
 	oapi "github.com/kernel/kernel-images/server/lib/oapi"
 	"github.com/kernel/kernel-images/server/lib/policy"
+	"github.com/kernel/kernel-images/server/lib/profilerecover"
 	"github.com/kernel/kernel-images/server/lib/zstdutil"
 )
 
 // userDataProfileDir is the browser profile directory. It is a variable so
 // tests can point it elsewhere.
-var userDataProfileDir = "/home/kernel/user-data"
+var userDataProfileDir = profilerecover.DefaultUserDataDir
 
 const chromiumProfileOwner = "kernel:kernel"
 const maxStartURLLen = 2048
@@ -46,8 +49,8 @@ type chromiumConfigureState struct {
 
 	stripComponents int
 
-	profileTemp              string // temp archive path (used by direct callers/tests)
 	preparedProfileDir       string // pre-staged extracted profile dir (owned by st until installed)
+	stagedEntries            []zstdutil.ExtractedEntry
 	extractedStripComponents int
 	skippedSessions          bool
 	hasProfile               bool
@@ -367,16 +370,7 @@ func (s *ApiService) chromiumConfigureRestart(ctx context.Context, st *chromiumC
 	if st.hasProfile {
 		preparedProfile := st.preparedProfileDir
 		if preparedProfile == "" {
-			var cleanupProfile func()
-			var err error
-			preparedProfile, cleanupProfile, err = chromiumPrepareProfileArchive(st.profileTemp, st.stripComponents, spec.needsNav)
-			if cleanupProfile != nil {
-				defer cleanupProfile()
-			}
-			if err != nil {
-				return cfg500ConfigureStep(chromiumConfigureStepProfile, err.Error())
-			}
-			st.skippedSessions = spec.needsNav
+			return cfg500ConfigureStep(chromiumConfigureStepProfile, "prepared profile directory missing")
 		}
 		if spec.needsNav && !st.skippedSessions {
 			if err := stripProfileSessionRestore(preparedProfile); err != nil {
@@ -685,11 +679,13 @@ func chromiumCfgParseMultipartWithHook(body interface{}, st *chromiumConfigureSt
 				}
 			}
 			skipSessions := gotStartURL && st.startURLRaw != nil && strings.TrimSpace(*st.startURLRaw) != ""
-			preparedDir, err := chromiumStageProfileReader(part, st.stripComponents, skipSessions)
+			recordEntries := !gotStripComponents
+			preparedDir, stagedEntries, err := chromiumStageProfileReader(part, st.stripComponents, skipSessions, recordEntries)
 			if err != nil {
 				return cfgParseStepInternal(chromiumConfigureStepProfile, err.Error())
 			}
 			st.preparedProfileDir = preparedDir
+			st.stagedEntries = stagedEntries
 			st.extractedStripComponents = st.stripComponents
 			st.skippedSessions = skipSessions
 			st.hasProfile = true
@@ -772,7 +768,7 @@ func chromiumCfgParseMultipartWithHook(body interface{}, st *chromiumConfigureSt
 		return cfgParseBadRequest(fmt.Sprintf("too many extensions; maximum is %d", maxExtensionUploadCount))
 	}
 	if st.preparedProfileDir != "" && st.stripComponents > st.extractedStripComponents {
-		promoted, err := promoteStrippedSubtree(st.preparedProfileDir, st.stripComponents-st.extractedStripComponents)
+		promoted, err := promoteStrippedEntries(st.preparedProfileDir, st.stagedEntries, st.stripComponents)
 		if err != nil {
 			return cfgParseStepInternal(chromiumConfigureStepProfile, err.Error())
 		}
@@ -780,6 +776,7 @@ func chromiumCfgParseMultipartWithHook(body interface{}, st *chromiumConfigureSt
 		st.extractedStripComponents = st.stripComponents
 		st.skippedSessions = false
 	}
+	st.stagedEntries = nil
 	return nil
 }
 
@@ -874,16 +871,17 @@ func profileExtractSkipPrefixes(skipSessions bool) []string {
 	return []string{"Default/Sessions"}
 }
 
-func chromiumStageProfileReader(r io.Reader, strip int, skipSessions bool) (string, error) {
+func chromiumStageProfileReader(r io.Reader, strip int, skipSessions bool, recordEntries bool) (string, []zstdutil.ExtractedEntry, error) {
 	parent := filepath.Dir(userDataProfileDir)
 	if err := os.MkdirAll(parent, 0o755); err != nil {
-		return "", fmt.Errorf("mkdir user-data parent: %w", err)
+		return "", nil, fmt.Errorf("mkdir user-data parent: %w", err)
 	}
-	preparedDir, err := os.MkdirTemp(parent, ".user-data-new-*")
+	preparedDir, err := os.MkdirTemp(parent, profilerecover.NewStagingPrefix+"*")
 	if err != nil {
-		return "", fmt.Errorf("create temp user-data dir: %w", err)
+		return "", nil, fmt.Errorf("create temp user-data dir: %w", err)
 	}
 
+	var entries []zstdutil.ExtractedEntry
 	uid, gid, inlineChown := resolveProfileOwner()
 	opts := zstdutil.UntarOptions{
 		StripComponents:        strip,
@@ -893,114 +891,280 @@ func chromiumStageProfileReader(r io.Reader, strip int, skipSessions bool) (stri
 		SkipPrefixes:           profileExtractSkipPrefixes(skipSessions),
 		RejectExistingSymlinks: true,
 	}
+	if recordEntries {
+		opts.OnEntry = func(e zstdutil.ExtractedEntry) {
+			entries = append(entries, e)
+		}
+	}
 	if err := zstdutil.UntarZstdWithOptions(r, preparedDir, opts); err != nil {
 		_ = os.RemoveAll(preparedDir)
-		return "", fmt.Errorf("extract profile archive: %w", err)
+		return "", nil, fmt.Errorf("extract profile archive: %w", err)
 	}
 	if !inlineChown && os.Geteuid() == 0 {
 		out, err := exec.Command("chown", "-R", chromiumProfileOwner, preparedDir).CombinedOutput()
 		if err != nil {
 			_ = os.RemoveAll(preparedDir)
-			return "", fmt.Errorf("chown user-data: %w (%s)", err, string(out))
+			return "", nil, fmt.Errorf("chown user-data: %w (%s)", err, string(out))
 		}
 	}
-	return preparedDir, nil
+	return preparedDir, entries, nil
 }
 
-// promoteStrippedSubtree handles the rare case where strip_components > 0
-// appears after profile_archive in a multipart body, moving entries deeper than
-// delta levels up into a fresh sibling staging directory.
-func promoteStrippedSubtree(srcDir string, delta int) (string, error) {
+// makeDirsWritable ensures read-only directories inside root can be traversed
+// and modified before relocating files out of root or removing it.
+func makeDirsWritable(root string) {
+	_ = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.Type()&os.ModeSymlink != 0 || !d.IsDir() {
+			return nil
+		}
+		if info, statErr := d.Info(); statErr == nil && info.Mode().Perm()&0o700 != 0o700 {
+			_ = os.Chmod(path, info.Mode().Perm()|0o700)
+		}
+		return nil
+	})
+}
+
+// promoteStrippedEntries handles the rare case where strip_components > 0
+// appears after profile_archive in a multipart body. Replaying the recorded raw
+// archive headers preserves UntarZstd's exact component-splitting semantics
+// (including leading "./" components that path normalization discards).
+func promoteStrippedEntries(srcDir string, entries []zstdutil.ExtractedEntry, strip int) (string, error) {
+	makeDirsWritable(srcDir)
+
 	parent := filepath.Dir(srcDir)
-	dstDir, err := os.MkdirTemp(parent, ".user-data-new-*")
+	dstDir, err := os.MkdirTemp(parent, profilerecover.NewStagingPrefix+"*")
 	if err != nil {
 		return "", fmt.Errorf("create promoted user-data dir: %w", err)
 	}
 
+	cleanSrc := filepath.Clean(srcDir)
 	cleanDst := filepath.Clean(dstDir)
 	dstPrefix := cleanDst + string(os.PathSeparator)
 
-	var moveEntry func(src, dst string) error
-	moveEntry = func(src, dst string) error {
-		info, err := os.Lstat(src)
-		if err != nil {
-			return err
+	uid, gid, inlineChown := resolveProfileOwner()
+	verifiedDirs := map[string]struct{}{cleanDst: {}}
+	newlyCreatedDirs := make(map[string]struct{})
+
+	ensureDir := func(dir string) error {
+		dir = filepath.Clean(dir)
+		if _, ok := verifiedDirs[dir]; ok {
+			return nil
 		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			linkTarget, err := os.Readlink(src)
-			if err != nil {
-				return err
+		var missing []string
+		for cur := dir; ; cur = filepath.Dir(cur) {
+			if _, ok := verifiedDirs[cur]; ok {
+				break
 			}
-			if !filepath.IsAbs(linkTarget) {
-				resolved := filepath.Clean(filepath.Join(filepath.Dir(dst), linkTarget))
-				if !strings.HasPrefix(resolved, dstPrefix) && resolved != cleanDst {
-					return fmt.Errorf("illegal symlink target after strip_components: %s -> %s", dst, linkTarget)
-				}
+			missing = append(missing, cur)
+			parent := filepath.Dir(cur)
+			if parent == cur || !strings.HasPrefix(cur, dstPrefix) {
+				break
 			}
 		}
-		if dstInfo, err := os.Lstat(dst); err == nil {
-			if info.IsDir() && dstInfo.IsDir() {
-				children, err := os.ReadDir(src)
-				if err != nil {
+		for i := len(missing) - 1; i >= 0; i-- {
+			d := missing[i]
+			existed := false
+			if err := os.Mkdir(d, 0o755); err != nil {
+				if !os.IsExist(err) {
 					return err
 				}
-				for _, child := range children {
-					if err := moveEntry(filepath.Join(src, child.Name()), filepath.Join(dst, child.Name())); err != nil {
+				existed = true
+				fi, lerr := os.Lstat(d)
+				if lerr != nil {
+					return lerr
+				}
+				if !fi.IsDir() {
+					return fmt.Errorf("illegal path component (not a directory): %s", d)
+				}
+			}
+			if !existed {
+				if inlineChown {
+					if err := os.Lchown(d, uid, gid); err != nil {
 						return err
 					}
 				}
-				return os.Remove(src)
+				newlyCreatedDirs[d] = struct{}{}
 			}
-			if err := os.RemoveAll(dst); err != nil {
-				return err
-			}
-		}
-		return os.Rename(src, dst)
-	}
-
-	var walkDepth func(cur string, depth int) error
-	walkDepth = func(cur string, depth int) error {
-		entries, err := os.ReadDir(cur)
-		if err != nil {
-			return err
-		}
-		if depth == delta {
-			for _, entry := range entries {
-				if err := moveEntry(filepath.Join(cur, entry.Name()), filepath.Join(dstDir, entry.Name())); err != nil {
-					return err
-				}
-			}
-			return nil
-		}
-		for _, entry := range entries {
-			if entry.Type()&os.ModeSymlink != 0 || !entry.IsDir() {
-				continue
-			}
-			if err := walkDepth(filepath.Join(cur, entry.Name()), depth+1); err != nil {
-				return err
-			}
+			verifiedDirs[d] = struct{}{}
 		}
 		return nil
 	}
 
-	if err := walkDepth(srcDir, 0); err != nil {
+	verifyNoSymlinkAncestors := func(target string) error {
+		cur := filepath.Clean(filepath.Dir(target))
+		for cur != cleanDst && strings.HasPrefix(cur, dstPrefix) {
+			if _, ok := verifiedDirs[cur]; ok {
+				return nil
+			}
+			fi, err := os.Lstat(cur)
+			if err != nil {
+				return err
+			}
+			if !fi.IsDir() {
+				return fmt.Errorf("illegal path component (not a directory): %s", cur)
+			}
+			cur = filepath.Dir(cur)
+		}
+		return nil
+	}
+
+	type deferredDirMode struct {
+		path string
+		mode os.FileMode
+	}
+	var deferredModes []deferredDirMode
+	movedSrc := make(map[string]string)
+
+	fail := func(err error) (string, error) {
+		makeDirsWritable(dstDir)
 		_ = os.RemoveAll(dstDir)
 		return "", fmt.Errorf("apply strip_components: %w", err)
 	}
-	if err := verifyPromotedSymlinks(dstDir); err != nil {
-		_ = os.RemoveAll(dstDir)
-		return "", fmt.Errorf("apply strip_components: %w", err)
+
+	for _, e := range entries {
+		rel, ok := zstdutil.StripPath(e.RawName, strip)
+		if !ok {
+			continue
+		}
+		destPath := filepath.Clean(filepath.Join(cleanDst, rel))
+		if !strings.HasPrefix(destPath, dstPrefix) {
+			return fail(fmt.Errorf("illegal file path: %s", e.RawName))
+		}
+
+		srcRel, ok := zstdutil.StripPath(e.RawName, 0)
+		if !ok {
+			continue
+		}
+		srcPath := filepath.Clean(filepath.Join(cleanSrc, srcRel))
+
+		switch e.Typeflag {
+		case tar.TypeDir:
+			if err := ensureDir(destPath); err != nil {
+				return fail(fmt.Errorf("create directory %s: %w", destPath, err))
+			}
+			if _, isNew := newlyCreatedDirs[destPath]; isNew {
+				mode := e.Mode & os.ModePerm
+				if mode&0o300 != 0o300 {
+					deferredModes = append(deferredModes, deferredDirMode{path: destPath, mode: mode})
+				} else if mode != 0o755 {
+					if err := os.Chmod(destPath, mode); err != nil {
+						return fail(fmt.Errorf("chmod directory %s: %w", destPath, err))
+					}
+				}
+			}
+
+		case tar.TypeReg, tar.TypeRegA:
+			if err := ensureDir(filepath.Dir(destPath)); err != nil {
+				return fail(fmt.Errorf("create parent dir for %s: %w", destPath, err))
+			}
+			if fi, err := os.Lstat(destPath); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+				return fail(fmt.Errorf("illegal file target (symlink): %s", e.RawName))
+			}
+			if prevDst, alreadyMoved := movedSrc[srcPath]; alreadyMoved {
+				if prevDst == destPath {
+					continue
+				}
+				if err := copyFileForPromote(prevDst, destPath, e.Mode, inlineChown, uid, gid); err != nil {
+					return fail(err)
+				}
+				continue
+			}
+			fi, err := os.Lstat(srcPath)
+			if err != nil {
+				return fail(fmt.Errorf("stat staged file %s: %w", srcPath, err))
+			}
+			if !fi.Mode().IsRegular() {
+				continue
+			}
+			if err := os.Rename(srcPath, destPath); err != nil {
+				return fail(fmt.Errorf("move file %s: %w", destPath, err))
+			}
+			movedSrc[srcPath] = destPath
+
+		case tar.TypeSymlink:
+			if !filepath.IsAbs(e.RawLinkname) {
+				resolved := filepath.Clean(filepath.Join(filepath.Dir(destPath), e.RawLinkname))
+				if !strings.HasPrefix(resolved, dstPrefix) && resolved != cleanDst {
+					return fail(fmt.Errorf("illegal symlink target (escapes destination): %s -> %s", e.RawName, e.RawLinkname))
+				}
+			}
+			if err := ensureDir(filepath.Dir(destPath)); err != nil {
+				return fail(fmt.Errorf("create parent dir for symlink %s: %w", destPath, err))
+			}
+			delete(verifiedDirs, destPath)
+			delete(newlyCreatedDirs, destPath)
+			_ = os.Remove(destPath)
+			if err := os.Symlink(e.RawLinkname, destPath); err != nil {
+				return fail(fmt.Errorf("create symlink %s: %w", destPath, err))
+			}
+			if inlineChown {
+				if err := os.Lchown(destPath, uid, gid); err != nil {
+					return fail(fmt.Errorf("lchown symlink %s: %w", destPath, err))
+				}
+			}
+
+		case tar.TypeLink:
+			linkRel, ok := zstdutil.StripPath(e.RawLinkname, strip)
+			if !ok {
+				continue
+			}
+			linkPath := filepath.Clean(filepath.Join(cleanDst, linkRel))
+			if !strings.HasPrefix(linkPath, dstPrefix) {
+				return fail(fmt.Errorf("illegal hard link target: %s -> %s", e.RawName, e.RawLinkname))
+			}
+			if err := verifyNoSymlinkAncestors(linkPath); err != nil {
+				return fail(fmt.Errorf("illegal hard link target: %s -> %s: %w", e.RawName, e.RawLinkname, err))
+			}
+			if fi, err := os.Lstat(linkPath); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+				return fail(fmt.Errorf("illegal hard link target (symlink): %s -> %s", e.RawName, e.RawLinkname))
+			}
+			if err := ensureDir(filepath.Dir(destPath)); err != nil {
+				return fail(fmt.Errorf("create parent dir for link %s: %w", destPath, err))
+			}
+			delete(verifiedDirs, destPath)
+			delete(newlyCreatedDirs, destPath)
+			_ = os.Remove(destPath)
+			if err := os.Link(linkPath, destPath); err != nil {
+				return fail(fmt.Errorf("create hard link %s: %w", destPath, err))
+			}
+		}
 	}
+
+	for i := len(deferredModes) - 1; i >= 0; i-- {
+		d := deferredModes[i]
+		if _, ok := newlyCreatedDirs[d.path]; !ok {
+			continue
+		}
+		fi, err := os.Lstat(d.path)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return fail(fmt.Errorf("stat directory %s: %w", d.path, err))
+		}
+		if !fi.IsDir() {
+			continue
+		}
+		if err := os.Chmod(d.path, d.mode); err != nil {
+			return fail(fmt.Errorf("chmod directory %s: %w", d.path, err))
+		}
+	}
+
 	// Chown dstDir last so the 0700 root-owned staging dir stays private to
-	// root until promotion and symlink verification complete.
-	if uid, gid, ok := resolveProfileOwner(); ok {
+	// root until promotion and symlink validation complete.
+	if inlineChown {
 		if err := os.Lchown(dstDir, uid, gid); err != nil {
+			makeDirsWritable(dstDir)
 			_ = os.RemoveAll(dstDir)
 			return "", fmt.Errorf("chown promoted user-data dir: %w", err)
 		}
 	} else if os.Geteuid() == 0 {
-		out, err := exec.Command("chown", "-h", chromiumProfileOwner, dstDir).CombinedOutput()
+		out, err := exec.Command("chown", "-R", chromiumProfileOwner, dstDir).CombinedOutput()
 		if err != nil {
+			makeDirsWritable(dstDir)
 			_ = os.RemoveAll(dstDir)
 			return "", fmt.Errorf("chown promoted user-data dir: %w (%s)", err, string(out))
 		}
@@ -1009,42 +1173,27 @@ func promoteStrippedSubtree(srcDir string, delta int) (string, error) {
 	return dstDir, nil
 }
 
-func verifyPromotedSymlinks(root string) error {
-	cleanRoot := filepath.Clean(root)
-	rootPrefix := cleanRoot + string(os.PathSeparator)
-	return filepath.WalkDir(cleanRoot, func(path string, d os.DirEntry, err error) error {
-		if err != nil {
+func copyFileForPromote(src, dst string, mode os.FileMode, inlineChown bool, uid, gid int) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC|syscall.O_NOFOLLOW, mode)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		return err
+	}
+	if inlineChown {
+		if err := out.Chown(uid, gid); err != nil {
+			out.Close()
 			return err
 		}
-		if d.Type()&os.ModeSymlink == 0 {
-			return nil
-		}
-		target, err := os.Readlink(path)
-		if err != nil {
-			return err
-		}
-		if filepath.IsAbs(target) {
-			return nil
-		}
-		resolved := filepath.Clean(filepath.Join(filepath.Dir(path), target))
-		if !strings.HasPrefix(resolved, rootPrefix) && resolved != cleanRoot {
-			return fmt.Errorf("illegal symlink target after strip_components: %s -> %s", path, target)
-		}
-		return nil
-	})
-}
-
-func chromiumPrepareProfileArchive(profilePath string, strip int, skipSessions bool) (preparedDir string, cleanup func(), err error) {
-	f, err := os.Open(profilePath)
-	if err != nil {
-		return "", nil, err
 	}
-	defer f.Close()
-	preparedDir, err = chromiumStageProfileReader(f, strip, skipSessions)
-	if err != nil {
-		return "", nil, err
-	}
-	return preparedDir, func() { _ = os.RemoveAll(preparedDir) }, nil
+	return out.Close()
 }
 
 // stripProfileSessionRestore deletes the prepared profile's Default/Sessions so
@@ -1112,9 +1261,16 @@ func (s *ApiService) scheduleBackupProfileRemoval(ctx context.Context, dir strin
 
 // reapOrphanedProfileDirs sweeps leftover staging/backup profile directories
 // from an earlier process crash or abrupt VM shutdown. If userDataProfileDir
-// is missing (e.g. a crash between swap renames), the newest .user-data-old-*
-// backup is restored to userDataProfileDir before older backups are reaped.
+// is missing (e.g. a crash between fallback swap renames while Chromium is
+// stopped), the newest .user-data-old-* backup is restored before reaping.
 func (s *ApiService) reapOrphanedProfileDirs() {
+	restoredFrom, err := profilerecover.RestoreMissingProfile(userDataProfileDir)
+	if err != nil {
+		slog.Default().Warn("failed to restore orphaned profile backup", "to", userDataProfileDir, "error", err)
+	} else if restoredFrom != "" {
+		slog.Default().Warn("restored orphaned profile backup after missing user-data", "from", restoredFrom, "to", userDataProfileDir)
+	}
+
 	parent := filepath.Dir(userDataProfileDir)
 	entries, err := os.ReadDir(parent)
 	if err != nil {
@@ -1124,34 +1280,16 @@ func (s *ApiService) reapOrphanedProfileDirs() {
 	hasLiveProfile := liveErr == nil
 
 	var orphans []string
-	var oldBackups []string
 	for _, entry := range entries {
 		name := entry.Name()
 		fullPath := filepath.Join(parent, name)
 		switch {
-		case strings.HasPrefix(name, ".user-data-new-"):
+		case strings.HasPrefix(name, profilerecover.NewStagingPrefix):
 			orphans = append(orphans, fullPath)
-		case strings.HasPrefix(name, ".user-data-old-"):
+		case strings.HasPrefix(name, profilerecover.OldBackupPrefix):
 			if hasLiveProfile {
 				orphans = append(orphans, fullPath)
-			} else if os.IsNotExist(liveErr) && entry.IsDir() {
-				oldBackups = append(oldBackups, fullPath)
 			}
-		}
-	}
-
-	if !hasLiveProfile && os.IsNotExist(liveErr) && len(oldBackups) > 0 {
-		newestIdx := newestProfileBackupIndex(oldBackups)
-		newestPath := oldBackups[newestIdx]
-		if err := os.Rename(newestPath, userDataProfileDir); err == nil {
-			slog.Default().Warn("restored orphaned profile backup after missing user-data", "from", newestPath, "to", userDataProfileDir)
-			for i, p := range oldBackups {
-				if i != newestIdx {
-					orphans = append(orphans, p)
-				}
-			}
-		} else {
-			slog.Default().Warn("failed to restore orphaned profile backup", "from", newestPath, "to", userDataProfileDir, "error", err)
 		}
 	}
 
@@ -1175,29 +1313,6 @@ func (s *ApiService) reapOrphanedProfileDirs() {
 	}()
 }
 
-func newestProfileBackupIndex(paths []string) int {
-	bestIdx := 0
-	bestTS, bestHasTS := parseProfileBackupTimestamp(paths[0])
-	for i := 1; i < len(paths); i++ {
-		ts, hasTS := parseProfileBackupTimestamp(paths[i])
-		if hasTS && (!bestHasTS || ts > bestTS) {
-			bestIdx, bestTS, bestHasTS = i, ts, true
-		} else if !hasTS && !bestHasTS && filepath.Base(paths[i]) > filepath.Base(paths[bestIdx]) {
-			bestIdx = i
-		}
-	}
-	return bestIdx
-}
-
-func parseProfileBackupTimestamp(path string) (int64, bool) {
-	suffix := strings.TrimPrefix(filepath.Base(path), ".user-data-old-")
-	ts, err := strconv.ParseInt(suffix, 10, 64)
-	if err != nil {
-		return 0, false
-	}
-	return ts, true
-}
-
 func (s *ApiService) closeProfileCleanups(ctx context.Context) {
 	s.profileCleanupMu.Lock()
 	s.profileCleanupClosed = true
@@ -1217,36 +1332,11 @@ func (s *ApiService) waitProfileCleanups(ctx context.Context) {
 	}
 }
 
-// chromiumInstallPreparedProfile atomically swaps preparedDir into
-// userDataProfileDir and returns the displaced backup directory (if any) for
-// the caller to remove once Chromium has finished starting.
+// chromiumInstallPreparedProfile swaps preparedDir into userDataProfileDir and
+// returns the displaced backup directory (if any) for the caller to remove once
+// Chromium has finished starting.
 func chromiumInstallPreparedProfile(preparedDir string) (string, error) {
-	if preparedDir == "" {
-		return "", nil
-	}
-	parent := filepath.Dir(userDataProfileDir)
-	backupDir := filepath.Join(parent, fmt.Sprintf(".user-data-old-%d", time.Now().UnixNano()))
-	hadExisting := false
-
-	if _, err := os.Stat(userDataProfileDir); err == nil {
-		hadExisting = true
-		if err := os.Rename(userDataProfileDir, backupDir); err != nil {
-			return "", fmt.Errorf("backup user-data: %w", err)
-		}
-	} else if !os.IsNotExist(err) {
-		return "", fmt.Errorf("stat user-data: %w", err)
-	}
-
-	if err := os.Rename(preparedDir, userDataProfileDir); err != nil {
-		if hadExisting {
-			_ = os.Rename(backupDir, userDataProfileDir)
-		}
-		return "", fmt.Errorf("replace user-data: %w", err)
-	}
-	if !hadExisting {
-		return "", nil
-	}
-	return backupDir, nil
+	return profilerecover.SwapDir(preparedDir, userDataProfileDir)
 }
 
 func chromiumParseDisplayParts(displayJSON *string) (*oapi.PatchDisplayJSONRequestBody, string) {

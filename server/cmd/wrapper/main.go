@@ -23,6 +23,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/kernel/kernel-images/server/lib/profilerecover"
 )
 
 const (
@@ -111,6 +113,10 @@ func main() {
 	// Disable IPv6 — Chromium DOH wastes connection slots on unreachable v6 endpoints.
 	_ = os.WriteFile("/proc/sys/net/ipv6/conf/all/disable_ipv6", []byte("1"), 0o644)
 	_ = os.WriteFile("/proc/sys/net/ipv6/conf/default/disable_ipv6", []byte("1"), 0o644)
+
+	// Restore any interrupted profile swap before prepareUserDirs or Chromium
+	// can recreate an empty user-data directory.
+	restoreInterruptedProfileSwap(profilerecover.DefaultUserDataDir)
 
 	// Pre-create per-user dirs so chromium subsystems don't error.
 	prepareUserDirs(os.Getenv("RUN_AS_ROOT") == "true")

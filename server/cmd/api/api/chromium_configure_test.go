@@ -1,6 +1,7 @@
 package api
 
 import (
+	"archive/tar"
 	"bytes"
 	"context"
 	"errors"
@@ -20,7 +21,9 @@ import (
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 	oapi "github.com/kernel/kernel-images/server/lib/oapi"
+	"github.com/kernel/kernel-images/server/lib/profilerecover"
 	"github.com/kernel/kernel-images/server/lib/zstdutil"
+	"github.com/klauspost/compress/zstd"
 	"github.com/stretchr/testify/require"
 )
 
@@ -362,7 +365,6 @@ func TestChromiumCfgParseMultipartStreamingProfileArchive(t *testing.T) {
 		defer st.cleanup()
 
 		require.True(t, st.hasProfile)
-		require.Empty(t, st.profileTemp, "streaming path must not create a temp archive file")
 		require.NotEmpty(t, st.preparedProfileDir)
 		require.True(t, st.skippedSessions)
 
@@ -413,6 +415,70 @@ func TestChromiumCfgParseMultipartStreamingProfileArchive(t *testing.T) {
 		require.Equal(t, chromiumConfigureStepProfile, parseErr.step)
 		require.Empty(t, st.preparedProfileDir)
 	})
+}
+
+func TestProfileStripOrder(t *testing.T) {
+	old := userDataProfileDir
+	userDataProfileDir = filepath.Join(t.TempDir(), "user-data")
+	t.Cleanup(func() { userDataProfileDir = old })
+
+	var archive bytes.Buffer
+	zw, err := zstd.NewWriter(&archive)
+	require.NoError(t, err)
+	tw := tar.NewWriter(zw)
+	for _, name := range []string{"./wrapper/Local State", "./wrapper/Default/Preferences"} {
+		require.NoError(t, tw.WriteHeader(&tar.Header{Name: name, Mode: 0o644, Size: 2}))
+		_, err = tw.Write([]byte(`{}`))
+		require.NoError(t, err)
+	}
+	require.NoError(t, tw.WriteHeader(&tar.Header{Name: "./wrapper/Default/readonly", Typeflag: tar.TypeDir, Mode: 0o500}))
+	require.NoError(t, tw.WriteHeader(&tar.Header{Name: "./wrapper/Default/readonly/keep.txt", Typeflag: tar.TypeReg, Mode: 0o644, Size: 4}))
+	_, err = tw.Write([]byte("kept"))
+	require.NoError(t, err)
+	require.NoError(t, tw.WriteHeader(&tar.Header{Name: "./wrapper/Default/link", Typeflag: tar.TypeSymlink, Linkname: "Preferences", Mode: 0o777}))
+	require.NoError(t, tw.Close())
+	require.NoError(t, zw.Close())
+
+	for _, order := range []string{"before", "after"} {
+		t.Run(order, func(t *testing.T) {
+			var body bytes.Buffer
+			w := multipart.NewWriter(&body)
+			if order == "before" {
+				require.NoError(t, w.WriteField("strip_components", "2"))
+			}
+			part, err := w.CreateFormFile("profile_archive", "profile.tar.zst")
+			require.NoError(t, err)
+			_, err = part.Write(archive.Bytes())
+			require.NoError(t, err)
+			if order == "after" {
+				require.NoError(t, w.WriteField("strip_components", "2"))
+			}
+			require.NoError(t, w.Close())
+
+			st := &chromiumConfigureState{}
+			defer func() {
+				if st.preparedProfileDir != "" {
+					_ = os.Chmod(filepath.Join(st.preparedProfileDir, "Default", "readonly"), 0o700)
+				}
+				st.cleanup()
+			}()
+			require.NoError(t, chromiumCfgParseMultipart(multipart.NewReader(&body, w.Boundary()), st))
+			require.FileExists(t, filepath.Join(st.preparedProfileDir, "Local State"))
+			require.FileExists(t, filepath.Join(st.preparedProfileDir, "Default", "Preferences"))
+			require.NoFileExists(t, filepath.Join(st.preparedProfileDir, "Preferences"))
+
+			got, err := os.ReadFile(filepath.Join(st.preparedProfileDir, "Default", "readonly", "keep.txt"))
+			require.NoError(t, err)
+			require.Equal(t, "kept", string(got))
+			roInfo, err := os.Lstat(filepath.Join(st.preparedProfileDir, "Default", "readonly"))
+			require.NoError(t, err)
+			require.Equal(t, os.FileMode(0o500), roInfo.Mode().Perm())
+
+			target, err := os.Readlink(filepath.Join(st.preparedProfileDir, "Default", "link"))
+			require.NoError(t, err)
+			require.Equal(t, "Preferences", target)
+		})
+	}
 }
 
 func TestChromiumInstallPreparedProfile_ReturnsBackupDir(t *testing.T) {
@@ -489,8 +555,20 @@ func TestChromiumConfigureRestart_DefersBackupRemovalPastChromiumReady(t *testin
 			require.NoError(t, os.WriteFile(filepath.Join(src, "Local State"), []byte(`{"restored":true}`), 0o600))
 			archive, err := zstdutil.TarZstdDirToBytes(src, zstdutil.LevelFastest)
 			require.NoError(t, err)
-			archivePath := filepath.Join(t.TempDir(), "profile.tar.zst")
-			require.NoError(t, os.WriteFile(archivePath, archive, 0o600))
+
+			var body bytes.Buffer
+			mw := multipart.NewWriter(&body)
+			part, err := mw.CreateFormFile("profile_archive", "profile.tar.zst")
+			require.NoError(t, err)
+			_, err = part.Write(archive)
+			require.NoError(t, err)
+			require.NoError(t, mw.Close())
+
+			st := &chromiumConfigureState{}
+			defer st.cleanup()
+			require.NoError(t, chromiumCfgParseMultipart(multipart.NewReader(&body, mw.Boundary()), st))
+			require.True(t, st.hasProfile)
+			require.NotEmpty(t, st.preparedProfileDir)
 
 			var removedMu sync.Mutex
 			var removedDir string
@@ -516,7 +594,6 @@ func TestChromiumConfigureRestart_DefersBackupRemovalPastChromiumReady(t *testin
 				}
 			}
 
-			st := &chromiumConfigureState{hasProfile: true, profileTemp: archivePath}
 			svc.chromiumConfigMu.Lock()
 			resp := svc.chromiumConfigureRestart(context.Background(), st, startURLParsed{}, nil, postCheck)
 			svc.chromiumConfigMu.Unlock()
@@ -527,6 +604,10 @@ func TestChromiumConfigureRestart_DefersBackupRemovalPastChromiumReady(t *testin
 			} else {
 				require.Nil(t, resp)
 			}
+			require.Empty(t, st.preparedProfileDir, "preparedProfileDir must be cleared after swap")
+			installedState, err := os.ReadFile(filepath.Join(userDataProfileDir, "Local State"))
+			require.NoError(t, err)
+			require.Equal(t, `{"restored":true}`, string(installedState))
 			require.NotEmpty(t, removedDir, "backup directory must be cleaned up on both success and error paths")
 			require.True(t, removedAfterReady, "backup removal must happen only after Chromium is ready")
 			_, err = os.Stat(removedDir)
@@ -737,4 +818,34 @@ func TestReapOrphanedProfileDirs_AndWaitProfileCleanups(t *testing.T) {
 	svc3.scheduleBackupProfileRemoval(context.Background(), postCloseDir)
 	_, err = os.Stat(postCloseDir)
 	require.True(t, os.IsNotExist(err), "post-close removal must execute synchronously before returning")
+
+	// Simulate wrapper startup ordering after a crash between fallback renames:
+	// wrapper restores the missing user-data before prepareUserDirs / Chromium
+	// run, and then api.New's reapOrphanedProfileDirs cleans up the remaining
+	// staging/older backup directories without losing the restored profile.
+	startupParent := t.TempDir()
+	startupLive := filepath.Join(startupParent, "user-data")
+	userDataProfileDir = startupLive
+	crashBackup := filepath.Join(startupParent, ".user-data-old-123456789")
+	crashStaging := filepath.Join(startupParent, ".user-data-new-123456789")
+	require.NoError(t, os.MkdirAll(crashBackup, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(crashBackup, "Local State"), []byte("previous"), 0o644))
+	require.NoError(t, os.MkdirAll(crashStaging, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(crashStaging, "Local State"), []byte("incoming"), 0o644))
+
+	restoredFrom, err := profilerecover.RestoreMissingProfile(startupLive)
+	require.NoError(t, err)
+	require.Equal(t, crashBackup, restoredFrom)
+	// prepareUserDirs runs MkdirAll after restore; Chromium starts against the restored dir.
+	require.NoError(t, os.MkdirAll(startupLive, 0o755))
+
+	svc4 := &ApiService{}
+	svc4.reapOrphanedProfileDirs()
+	svc4.waitProfileCleanups(context.Background())
+
+	gotState, err := os.ReadFile(filepath.Join(startupLive, "Local State"))
+	require.NoError(t, err)
+	require.Equal(t, "previous", string(gotState))
+	_, err = os.Stat(crashStaging)
+	require.True(t, os.IsNotExist(err))
 }

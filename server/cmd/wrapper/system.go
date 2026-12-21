@@ -3,6 +3,8 @@ package main
 import (
 	"os"
 	"os/exec"
+
+	"github.com/kernel/kernel-images/server/lib/profilerecover"
 )
 
 const scaleToZeroFile = "/uk/libukp/scale_to_zero_disable"
@@ -30,6 +32,17 @@ func stzMode(managed bool) string {
 		return "managed"
 	}
 	return "off"
+}
+
+func restoreInterruptedProfileSwap(userDataDir string) {
+	restoredFrom, err := profilerecover.RestoreMissingProfile(userDataDir)
+	if err != nil {
+		logf("warning: failed to restore interrupted profile swap for %s: %v", userDataDir, err)
+		return
+	}
+	if restoredFrom != "" {
+		logf("restored interrupted profile backup %s -> %s", restoredFrom, userDataDir)
+	}
 }
 
 func prepareUserDirs(asRoot bool) {
