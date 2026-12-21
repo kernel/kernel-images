@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"mime/multipart"
 	"net/url"
 	"os"
@@ -82,9 +83,26 @@ func (s *ApiService) ChromiumConfigure(ctx context.Context, request oapi.Chromiu
 		return cfg400("request body required"), nil
 	}
 
+	profileStageLocked := false
+	defer func() {
+		if profileStageLocked {
+			s.profileStageMu.Unlock()
+		}
+	}()
+
 	st := &chromiumConfigureState{}
-	if parseErr := chromiumCfgParseMultipart(request.Body, st); parseErr != nil {
-		st.cleanup()
+	defer st.cleanup()
+
+	acquireProfileStage := func() error {
+		s.profileStageMu.Lock()
+		profileStageLocked = true
+		if err := ctx.Err(); err != nil {
+			return cfgParseStepInternal(chromiumConfigureStepProfile, err.Error())
+		}
+		return nil
+	}
+
+	if parseErr := chromiumCfgParseMultipartWithHook(request.Body, st, acquireProfileStage); parseErr != nil {
 		var cfgErr chromiumCfgParseError
 		if errors.As(parseErr, &cfgErr) && cfgErr.internal {
 			if cfgErr.step != "" {
@@ -94,7 +112,6 @@ func (s *ApiService) ChromiumConfigure(ctx context.Context, request oapi.Chromiu
 		}
 		return cfg400(parseErr.Error()), nil
 	}
-	defer st.cleanup()
 
 	if err := s.fetchExtensionRefs(ctx, st); err != nil {
 		return cfg500ConfigureStep(chromiumConfigureStepExtensionFetch, err.Error()), nil
@@ -293,7 +310,7 @@ func (s *ApiService) chromiumConfigureRestart(ctx context.Context, st *chromiumC
 		// recovery finished) so recursive unlink I/O does not contend with
 		// Chromium's cold-start reads on fuse-overlayfs.
 		if backupProfileDir != "" {
-			removeBackupProfileDir(backupProfileDir)
+			s.scheduleBackupProfileRemoval(ctx, backupProfileDir)
 			backupProfileDir = ""
 		}
 	}()
@@ -582,6 +599,10 @@ func cfgHasStartURLSpec(spec startURLParsed) int {
 }
 
 func chromiumCfgParseMultipart(body interface{}, st *chromiumConfigureState) error {
+	return chromiumCfgParseMultipartWithHook(body, st, nil)
+}
+
+func chromiumCfgParseMultipartWithHook(body interface{}, st *chromiumConfigureState, beforeProfileStage func() error) error {
 	mr, ok := any(body).(interface {
 		NextPart() (*multipart.Part, error)
 	})
@@ -658,6 +679,11 @@ func chromiumCfgParseMultipart(body interface{}, st *chromiumConfigureState) err
 				return cfgParseBadRequest("duplicate profile_archive field")
 			}
 			gotProfileArchive = true
+			if beforeProfileStage != nil {
+				if err := beforeProfileStage(); err != nil {
+					return err
+				}
+			}
 			skipSessions := gotStartURL && st.startURLRaw != nil && strings.TrimSpace(*st.startURLRaw) != ""
 			preparedDir, err := chromiumStageProfileReader(part, st.stripComponents, skipSessions)
 			if err != nil {
@@ -677,6 +703,9 @@ func chromiumCfgParseMultipart(body interface{}, st *chromiumConfigureState) err
 				return cfgParseInternal("read start_url")
 			}
 			v := string(b)
+			if len(v) > maxStartURLLen {
+				return cfgParseBadRequest(fmt.Sprintf("start_url exceeds max length of %d bytes", maxStartURLLen))
+			}
 			st.startURLRaw = &v
 		case "extensions.zip_file":
 			if cur == nil {
@@ -807,11 +836,9 @@ func resolveProfileOwner() (uid, gid int, inlineChown bool) {
 	}
 	profileOwnerMu.Lock()
 	defer profileOwnerMu.Unlock()
-	if profileOwnerKey == chromiumProfileOwner {
-		return profileOwnerUID, profileOwnerGID, profileOwnerValid
+	if profileOwnerValid && profileOwnerKey == chromiumProfileOwner {
+		return profileOwnerUID, profileOwnerGID, true
 	}
-	profileOwnerKey = chromiumProfileOwner
-	profileOwnerValid = false
 
 	userName, groupName, hasGroup := strings.Cut(chromiumProfileOwner, ":")
 	u, err := user.Lookup(userName)
@@ -833,6 +860,7 @@ func resolveProfileOwner() (uid, gid int, inlineChown bool) {
 	if err != nil {
 		return 0, 0, false
 	}
+	profileOwnerKey = chromiumProfileOwner
 	profileOwnerUID = parsedUID
 	profileOwnerGID = parsedGID
 	profileOwnerValid = true
@@ -858,11 +886,12 @@ func chromiumStageProfileReader(r io.Reader, strip int, skipSessions bool) (stri
 
 	uid, gid, inlineChown := resolveProfileOwner()
 	opts := zstdutil.UntarOptions{
-		StripComponents: strip,
-		HasChown:        inlineChown,
-		ChownUID:        uid,
-		ChownGID:        gid,
-		SkipPrefixes:    profileExtractSkipPrefixes(skipSessions),
+		StripComponents:        strip,
+		HasChown:               inlineChown,
+		ChownUID:               uid,
+		ChownGID:               gid,
+		SkipPrefixes:           profileExtractSkipPrefixes(skipSessions),
+		RejectExistingSymlinks: true,
 	}
 	if err := zstdutil.UntarZstdWithOptions(r, preparedDir, opts); err != nil {
 		_ = os.RemoveAll(preparedDir)
@@ -886,12 +915,6 @@ func promoteStrippedSubtree(srcDir string, delta int) (string, error) {
 	dstDir, err := os.MkdirTemp(parent, ".user-data-new-*")
 	if err != nil {
 		return "", fmt.Errorf("create promoted user-data dir: %w", err)
-	}
-	if uid, gid, ok := resolveProfileOwner(); ok {
-		if err := os.Lchown(dstDir, uid, gid); err != nil {
-			_ = os.RemoveAll(dstDir)
-			return "", fmt.Errorf("chown promoted user-data dir: %w", err)
-		}
 	}
 
 	cleanDst := filepath.Clean(dstDir)
@@ -968,6 +991,20 @@ func promoteStrippedSubtree(srcDir string, delta int) (string, error) {
 		_ = os.RemoveAll(dstDir)
 		return "", fmt.Errorf("apply strip_components: %w", err)
 	}
+	// Chown dstDir last so the 0700 root-owned staging dir stays private to
+	// root until promotion and symlink verification complete.
+	if uid, gid, ok := resolveProfileOwner(); ok {
+		if err := os.Lchown(dstDir, uid, gid); err != nil {
+			_ = os.RemoveAll(dstDir)
+			return "", fmt.Errorf("chown promoted user-data dir: %w", err)
+		}
+	} else if os.Geteuid() == 0 {
+		out, err := exec.Command("chown", "-h", chromiumProfileOwner, dstDir).CombinedOutput()
+		if err != nil {
+			_ = os.RemoveAll(dstDir)
+			return "", fmt.Errorf("chown promoted user-data dir: %w (%s)", err, string(out))
+		}
+	}
 	_ = os.RemoveAll(srcDir)
 	return dstDir, nil
 }
@@ -1020,14 +1057,67 @@ func stripProfileSessionRestore(preparedDir string) error {
 	return nil
 }
 
-// removeBackupProfileDir asynchronously removes the displaced profile backup
-// directory after Chromium has finished starting so deletion stays off the
-// configure and cold-start critical paths. It is a variable so tests can
-// observe or synchronize cleanup.
-var removeBackupProfileDir = func(dir string) {
+// removeBackupProfileDir removes a displaced or orphaned profile directory.
+// It is a variable so tests can observe or synchronize cleanup.
+var removeBackupProfileDir = func(dir string) error {
+	return os.RemoveAll(dir)
+}
+
+func (s *ApiService) scheduleBackupProfileRemoval(ctx context.Context, dir string) {
+	if dir == "" {
+		return
+	}
+	log := logger.FromContext(ctx)
+	s.profileCleanupWg.Add(1)
 	go func() {
-		_ = os.RemoveAll(dir)
+		defer s.profileCleanupWg.Done()
+		if err := removeBackupProfileDir(dir); err != nil {
+			log.Warn("failed to remove displaced profile backup", "dir", dir, "error", err)
+		}
 	}()
+}
+
+// reapOrphanedProfileDirs sweeps leftover staging/backup profile directories
+// from an earlier process crash or abrupt VM shutdown. The candidate list is
+// read synchronously before requests are accepted so live staging dirs are
+// never touched; actual removal runs asynchronously under profileCleanupWg.
+func (s *ApiService) reapOrphanedProfileDirs() {
+	parent := filepath.Dir(userDataProfileDir)
+	entries, err := os.ReadDir(parent)
+	if err != nil {
+		return
+	}
+	var orphans []string
+	for _, entry := range entries {
+		name := entry.Name()
+		if strings.HasPrefix(name, ".user-data-old-") || strings.HasPrefix(name, ".user-data-new-") {
+			orphans = append(orphans, filepath.Join(parent, name))
+		}
+	}
+	if len(orphans) == 0 {
+		return
+	}
+	s.profileCleanupWg.Add(1)
+	go func() {
+		defer s.profileCleanupWg.Done()
+		for _, dir := range orphans {
+			if err := removeBackupProfileDir(dir); err != nil {
+				slog.Default().Warn("failed to reap orphaned profile dir", "dir", dir, "error", err)
+			}
+		}
+	}()
+}
+
+func (s *ApiService) waitProfileCleanups(ctx context.Context) {
+	done := make(chan struct{})
+	go func() {
+		s.profileCleanupWg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+	}
 }
 
 // chromiumInstallPreparedProfile atomically swaps preparedDir into

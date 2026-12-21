@@ -221,4 +221,86 @@ func TestUntarZstdWithOptions(t *testing.T) {
 			t.Fatal("UntarZstdWithOptions blocked in Close waiting on stalled stream")
 		}
 	})
+
+	t.Run("does not chown destDir before extraction completes", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("requires non-root to detect premature Lchown on destDir")
+		}
+		badArchive := buildTestTarZstd(t, func(tw *tar.Writer) {
+			hdr := tar.Header{Name: "../escape.txt", Typeflag: tar.TypeReg, Mode: 0o644, Size: 1}
+			require.NoError(t, tw.WriteHeader(&hdr))
+			_, err := tw.Write([]byte("x"))
+			require.NoError(t, err)
+		})
+		// A non-root Lchown to UID 0 fails with EPERM; seeing "illegal file path"
+		// proves destDir was not chowned before tar entries were processed.
+		err := UntarZstdWithOptions(bytes.NewReader(badArchive), t.TempDir(), UntarOptions{
+			HasChown: true,
+			ChownUID: 0,
+			ChownGID: 0,
+		})
+		require.ErrorContains(t, err, "illegal file path")
+	})
+
+	t.Run("allows pre-existing symlinks by default without clobbering targets, rejects when configured", func(t *testing.T) {
+		outsideDir := t.TempDir()
+		outsideFile := filepath.Join(outsideDir, "target.txt")
+		require.NoError(t, os.WriteFile(outsideFile, []byte("original"), 0o644))
+		linkedSubdirTarget := t.TempDir()
+		require.NoError(t, os.Chmod(linkedSubdirTarget, 0o755))
+
+		archive := buildTestTarZstd(t, func(tw *tar.Writer) {
+			require.NoError(t, tw.WriteHeader(&tar.Header{
+				Name: "sub", Typeflag: tar.TypeDir, Mode: 0o700,
+			}))
+			writeReg := func(name, body string) {
+				require.NoError(t, tw.WriteHeader(&tar.Header{
+					Name: name, Typeflag: tar.TypeReg, Mode: 0o644, Size: int64(len(body)),
+				}))
+				_, err := tw.Write([]byte(body))
+				require.NoError(t, err)
+			}
+			writeReg("sub/hello.txt", "in-linked-dir")
+			writeReg("replaced.txt", "new-regular-file")
+		})
+
+		// Default UntarZstd (used by /fs/upload_zstd): traverses pre-existing
+		// symlinked subdir and replaces pre-existing file symlink without
+		// touching its target.
+		destDir := t.TempDir()
+		require.NoError(t, os.Symlink(linkedSubdirTarget, filepath.Join(destDir, "sub")))
+		require.NoError(t, os.Symlink(outsideFile, filepath.Join(destDir, "replaced.txt")))
+
+		require.NoError(t, UntarZstd(bytes.NewReader(archive), destDir, 0))
+
+		got, err := os.ReadFile(filepath.Join(linkedSubdirTarget, "hello.txt"))
+		require.NoError(t, err)
+		assert.Equal(t, "in-linked-dir", string(got))
+		linkedDirInfo, err := os.Stat(linkedSubdirTarget)
+		require.NoError(t, err)
+		assert.Equal(t, os.FileMode(0o755), linkedDirInfo.Mode().Perm(), "existing symlinked dir target must not be chmodded")
+
+		got, err = os.ReadFile(filepath.Join(destDir, "replaced.txt"))
+		require.NoError(t, err)
+		assert.Equal(t, "new-regular-file", string(got))
+		fi, err := os.Lstat(filepath.Join(destDir, "replaced.txt"))
+		require.NoError(t, err)
+		assert.Zero(t, fi.Mode()&os.ModeSymlink, "existing file symlink should be replaced with a regular file")
+
+		targetContent, err := os.ReadFile(outsideFile)
+		require.NoError(t, err)
+		assert.Equal(t, "original", string(targetContent), "pre-existing symlink target must not be overwritten")
+
+		// RejectExistingSymlinks=true (used by profile staging): rejects both.
+		strictDir1 := t.TempDir()
+		require.NoError(t, os.Symlink(linkedSubdirTarget, filepath.Join(strictDir1, "sub")))
+		err = UntarZstdWithOptions(bytes.NewReader(archive), strictDir1, UntarOptions{RejectExistingSymlinks: true})
+		require.ErrorContains(t, err, "illegal path component")
+
+		strictDir2 := t.TempDir()
+		require.NoError(t, os.MkdirAll(filepath.Join(strictDir2, "sub"), 0o755))
+		require.NoError(t, os.Symlink(outsideFile, filepath.Join(strictDir2, "replaced.txt")))
+		err = UntarZstdWithOptions(bytes.NewReader(archive), strictDir2, UntarOptions{RejectExistingSymlinks: true})
+		require.ErrorContains(t, err, "illegal file target (symlink)")
+	})
 }

@@ -90,6 +90,15 @@ type ApiService struct {
 	// or mutate its runtime flags and policies.
 	chromiumConfigMu sync.Mutex
 
+	// profileStageMu serializes profile_archive extraction and staging so
+	// concurrent ChromiumConfigure calls never expand multiple profiles onto
+	// disk at once. Always acquired before chromiumConfigMu when both are held.
+	profileStageMu sync.Mutex
+
+	// profileCleanupWg tracks background removal of displaced or orphaned
+	// profile directories so Shutdown can drain them cleanly.
+	profileCleanupWg sync.WaitGroup
+
 	browserLocationMu        sync.Mutex
 	browserLocationApplyMu   sync.Mutex
 	browserLocationReconcile func(context.Context, oapi.BrowserLocationBundle)
@@ -260,6 +269,7 @@ func New(
 	}
 	s.playwrightExecutors = newPlaywrightExecutorManager(cdpPlaywrightExecutorTabs{withCDP: s.withCDPClient})
 	s.initializeBrowserLocation()
+	s.reapOrphanedProfileDirs()
 	return s, nil
 }
 
@@ -544,5 +554,7 @@ func (s *ApiService) Shutdown(ctx context.Context) error {
 	s.monitorMu.Unlock()
 	// The OTLP export sink is stopped by main after the servers drain, so any
 	// events they emit on the way down are still exported (mirrors s2Writer).
-	return errors.Join(replErr, s.recordManager.StopAll(ctx))
+	stopErr := s.recordManager.StopAll(ctx)
+	s.waitProfileCleanups(ctx)
+	return errors.Join(replErr, stopErr)
 }

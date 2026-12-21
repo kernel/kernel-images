@@ -12,8 +12,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
@@ -490,20 +492,26 @@ func TestChromiumConfigureRestart_DefersBackupRemovalPastChromiumReady(t *testin
 			archivePath := filepath.Join(t.TempDir(), "profile.tar.zst")
 			require.NoError(t, os.WriteFile(archivePath, archive, 0o600))
 
+			var removedMu sync.Mutex
 			var removedDir string
 			var removedAfterReady bool
 			prevRemove := removeBackupProfileDir
-			removeBackupProfileDir = func(dir string) {
+			removeBackupProfileDir = func(dir string) error {
+				removedMu.Lock()
 				removedDir = dir
 				removedAfterReady = versionProbed.Load()
-				_ = os.RemoveAll(dir)
+				removedMu.Unlock()
+				return os.RemoveAll(dir)
 			}
 			t.Cleanup(func() { removeBackupProfileDir = prevRemove })
 
 			var postCheck chromiumConfigurePostRestartCheck
 			if failPostRestart {
 				postCheck = func() oapi.ChromiumConfigureResponseObject {
-					require.Empty(t, removedDir)
+					removedMu.Lock()
+					got := removedDir
+					removedMu.Unlock()
+					require.Empty(t, got)
 					return cfg500ConfigureStep(chromiumConfigureStepExtensions, "forced post-restart error")
 				}
 			}
@@ -512,6 +520,7 @@ func TestChromiumConfigureRestart_DefersBackupRemovalPastChromiumReady(t *testin
 			svc.chromiumConfigMu.Lock()
 			resp := svc.chromiumConfigureRestart(context.Background(), st, startURLParsed{}, nil, postCheck)
 			svc.chromiumConfigMu.Unlock()
+			svc.waitProfileCleanups(context.Background())
 
 			if failPostRestart {
 				require.NotNil(t, resp)
@@ -524,4 +533,139 @@ func TestChromiumConfigureRestart_DefersBackupRemovalPastChromiumReady(t *testin
 			require.True(t, os.IsNotExist(err))
 		})
 	}
+}
+
+func TestChromiumConfigure_SerializesProfileStagingAndRejectsBadStartURLBeforeStaging(t *testing.T) {
+	parent := t.TempDir()
+	prevUserData := userDataProfileDir
+	userDataProfileDir = filepath.Join(parent, "user-data")
+	t.Cleanup(func() { userDataProfileDir = prevUserData })
+
+	src := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(src, "Local State"), []byte(`{"ok":true}`), 0o644))
+	archive, err := zstdutil.TarZstdDirToBytes(src, zstdutil.LevelFastest)
+	require.NoError(t, err)
+
+	makeBody := func(t *testing.T, startURL string) *multipart.Reader {
+		t.Helper()
+		buf := bytes.NewBuffer(nil)
+		w := multipart.NewWriter(buf)
+		if startURL != "" {
+			require.NoError(t, w.WriteField("start_url", startURL))
+		}
+		part, err := w.CreateFormFile("profile_archive", "profile.tar.zst")
+		require.NoError(t, err)
+		_, err = part.Write(archive)
+		require.NoError(t, err)
+		require.NoError(t, w.Close())
+		return multipart.NewReader(buf, w.Boundary())
+	}
+
+	t.Run("blocks on profileStageMu and skips extraction when waiter context is canceled", func(t *testing.T) {
+		svc := &ApiService{}
+		svc.profileStageMu.Lock()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan oapi.ChromiumConfigureResponseObject, 1)
+		go func() {
+			resp, callErr := svc.ChromiumConfigure(ctx, oapi.ChromiumConfigureRequestObject{
+				Body: makeBody(t, ""),
+			})
+			require.NoError(t, callErr)
+			done <- resp
+		}()
+
+		// Give the goroutine time to reach profileStageMu.Lock() and verify it stays blocked.
+		select {
+		case resp := <-done:
+			t.Fatalf("ChromiumConfigure returned while profileStageMu was held: %#v", resp)
+		case <-time.After(30 * time.Millisecond):
+		}
+
+		cancel()
+		svc.profileStageMu.Unlock()
+
+		resp := <-done
+		failResp, ok := resp.(oapi.ChromiumConfigure500JSONResponse)
+		require.True(t, ok, "expected 500 profile error for canceled waiter, got %T", resp)
+		require.NotNil(t, failResp.Step)
+		require.Equal(t, oapi.ChromiumConfigureErrorStep(chromiumConfigureStepProfile), *failResp.Step)
+
+		entries, err := os.ReadDir(parent)
+		require.NoError(t, err)
+		require.Empty(t, entries, "canceled waiter must not leave staging directories behind")
+	})
+
+	t.Run("oversized start_url before profile_archive returns 400 before extracting", func(t *testing.T) {
+		svc := &ApiService{}
+		resp, err := svc.ChromiumConfigure(context.Background(), oapi.ChromiumConfigureRequestObject{
+			Body: makeBody(t, strings.Repeat("a", maxStartURLLen+1)),
+		})
+		require.NoError(t, err)
+		badResp, ok := resp.(oapi.ChromiumConfigure400JSONResponse)
+		require.True(t, ok, "expected 400 response, got %T", resp)
+		require.Contains(t, badResp.Message, "start_url exceeds max length")
+
+		entries, err := os.ReadDir(parent)
+		require.NoError(t, err)
+		require.Empty(t, entries, "oversized start_url must fail before creating staging directories")
+	})
+}
+
+func TestReapOrphanedProfileDirs_AndWaitProfileCleanups(t *testing.T) {
+	parent := t.TempDir()
+	prevUserData := userDataProfileDir
+	userDataProfileDir = filepath.Join(parent, "user-data")
+	t.Cleanup(func() { userDataProfileDir = prevUserData })
+
+	liveDir := userDataProfileDir
+	oldOrphan := filepath.Join(parent, ".user-data-old-12345")
+	newOrphan := filepath.Join(parent, ".user-data-new-67890")
+	for _, d := range []string{liveDir, oldOrphan, newOrphan} {
+		require.NoError(t, os.MkdirAll(d, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(d, "file"), []byte("x"), 0o644))
+	}
+
+	svc := &ApiService{}
+	svc.reapOrphanedProfileDirs()
+	svc.waitProfileCleanups(context.Background())
+
+	require.DirExists(t, liveDir)
+	_, err := os.Stat(oldOrphan)
+	require.True(t, os.IsNotExist(err))
+	_, err = os.Stat(newOrphan)
+	require.True(t, os.IsNotExist(err))
+
+	// Verify waitProfileCleanups blocks for in-flight scheduleBackupProfileRemoval.
+	started := make(chan struct{})
+	release := make(chan struct{})
+	prevRemove := removeBackupProfileDir
+	removeBackupProfileDir = func(dir string) error {
+		close(started)
+		<-release
+		return os.RemoveAll(dir)
+	}
+	t.Cleanup(func() { removeBackupProfileDir = prevRemove })
+
+	pendingDir := filepath.Join(parent, ".user-data-old-pending")
+	require.NoError(t, os.MkdirAll(pendingDir, 0o755))
+	svc.scheduleBackupProfileRemoval(context.Background(), pendingDir)
+	<-started
+
+	waitDone := make(chan struct{})
+	go func() {
+		svc.waitProfileCleanups(context.Background())
+		close(waitDone)
+	}()
+
+	select {
+	case <-waitDone:
+		t.Fatal("waitProfileCleanups returned before in-flight removal finished")
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	close(release)
+	<-waitDone
+	_, err = os.Stat(pendingDir)
+	require.True(t, os.IsNotExist(err))
 }

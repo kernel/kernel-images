@@ -149,6 +149,10 @@ type UntarOptions struct {
 	// SkipPrefixes lists relative slash-separated path prefixes (evaluated after
 	// StripComponents) to skip during extraction.
 	SkipPrefixes []string
+	// RejectExistingSymlinks rejects traversing or replacing symlinks that
+	// already existed in destDir before extraction began. Symlinks created by
+	// earlier entries in the same archive are always rejected.
+	RejectExistingSymlinks bool
 }
 
 type cancelableReader struct {
@@ -208,15 +212,12 @@ func UntarZstdWithOptions(r io.Reader, destDir string, opts UntarOptions) error 
 	if err := os.MkdirAll(cleanDest, 0o755); err != nil {
 		return fmt.Errorf("create dest dir: %w", err)
 	}
-	if opts.HasChown {
-		if err := os.Lchown(cleanDest, opts.ChownUID, opts.ChownGID); err != nil {
-			return fmt.Errorf("chown dest dir %s: %w", cleanDest, err)
-		}
-	}
 
 	createdDirs := map[string]struct{}{
 		cleanDest: {},
 	}
+	createdSymlinks := make(map[string]struct{})
+	existingSymlinkDirs := make(map[string]struct{})
 
 	ensureDir := func(dir string) error {
 		dir = filepath.Clean(dir)
@@ -236,19 +237,29 @@ func UntarZstdWithOptions(r io.Reader, destDir string, opts UntarOptions) error 
 		}
 		for i := len(missing) - 1; i >= 0; i-- {
 			d := missing[i]
+			existed := false
 			if err := os.Mkdir(d, 0o755); err != nil {
 				if !os.IsExist(err) {
 					return err
 				}
+				existed = true
 				fi, lerr := os.Lstat(d)
 				if lerr != nil {
 					return lerr
 				}
 				if !fi.IsDir() {
+					_, fromArchive := createdSymlinks[d]
+					if fi.Mode()&os.ModeSymlink != 0 && !fromArchive && !opts.RejectExistingSymlinks {
+						if sfi, serr := os.Stat(d); serr == nil && sfi.IsDir() {
+							createdDirs[d] = struct{}{}
+							existingSymlinkDirs[d] = struct{}{}
+							continue
+						}
+					}
 					return fmt.Errorf("illegal path component (not a directory): %s", d)
 				}
 			}
-			if opts.HasChown {
+			if opts.HasChown && !existed {
 				if err := os.Lchown(d, opts.ChownUID, opts.ChownGID); err != nil {
 					return err
 				}
@@ -269,6 +280,13 @@ func UntarZstdWithOptions(r io.Reader, destDir string, opts UntarOptions) error 
 				return err
 			}
 			if !fi.IsDir() {
+				_, fromArchive := createdSymlinks[cur]
+				if fi.Mode()&os.ModeSymlink != 0 && !fromArchive && !opts.RejectExistingSymlinks {
+					if sfi, serr := os.Stat(cur); serr == nil && sfi.IsDir() {
+						cur = filepath.Dir(cur)
+						continue
+					}
+				}
 				return fmt.Errorf("illegal path component (not a directory): %s", cur)
 			}
 			cur = filepath.Dir(cur)
@@ -338,11 +356,13 @@ func UntarZstdWithOptions(r io.Reader, destDir string, opts UntarOptions) error 
 			if err := ensureDir(destPath); err != nil {
 				return fmt.Errorf("create directory %s: %w", destPath, err)
 			}
-			if mode := os.FileMode(header.Mode) & os.ModePerm; mode != 0 && mode != 0o755 {
-				if mode&0o200 == 0 {
-					deferredModes = append(deferredModes, deferredDirMode{path: destPath, mode: mode})
-				} else if err := os.Chmod(destPath, mode); err != nil {
-					return fmt.Errorf("chmod directory %s: %w", destPath, err)
+			if _, isExistingSymlink := existingSymlinkDirs[destPath]; !isExistingSymlink {
+				if mode := os.FileMode(header.Mode) & os.ModePerm; mode != 0 && mode != 0o755 {
+					if mode&0o200 == 0 {
+						deferredModes = append(deferredModes, deferredDirMode{path: destPath, mode: mode})
+					} else if err := os.Chmod(destPath, mode); err != nil {
+						return fmt.Errorf("chmod directory %s: %w", destPath, err)
+					}
 				}
 			}
 
@@ -351,7 +371,12 @@ func UntarZstdWithOptions(r io.Reader, destDir string, opts UntarOptions) error 
 				return fmt.Errorf("create parent dir for %s: %w", destPath, err)
 			}
 			if fi, err := os.Lstat(destPath); err == nil && fi.Mode()&os.ModeSymlink != 0 {
-				return fmt.Errorf("illegal file target (symlink): %s", header.Name)
+				if _, fromArchive := createdSymlinks[destPath]; fromArchive || opts.RejectExistingSymlinks {
+					return fmt.Errorf("illegal file target (symlink): %s", header.Name)
+				}
+				if err := os.Remove(destPath); err != nil {
+					return fmt.Errorf("remove existing symlink %s: %w", destPath, err)
+				}
 			}
 
 			f, err := os.OpenFile(destPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC|syscall.O_NOFOLLOW, os.FileMode(header.Mode))
@@ -394,6 +419,7 @@ func UntarZstdWithOptions(r io.Reader, destDir string, opts UntarOptions) error 
 			if err := os.Symlink(header.Linkname, destPath); err != nil {
 				return fmt.Errorf("create symlink %s: %w", destPath, err)
 			}
+			createdSymlinks[destPath] = struct{}{}
 			if opts.HasChown {
 				if err := os.Lchown(destPath, opts.ChownUID, opts.ChownGID); err != nil {
 					return fmt.Errorf("lchown symlink %s: %w", destPath, err)
@@ -428,6 +454,7 @@ func UntarZstdWithOptions(r io.Reader, destDir string, opts UntarOptions) error 
 			}
 
 			delete(createdDirs, destPath)
+			delete(createdSymlinks, destPath)
 			_ = os.Remove(destPath)
 
 			if err := os.Link(linkPath, destPath); err != nil {
@@ -460,6 +487,15 @@ func UntarZstdWithOptions(r io.Reader, destDir string, opts UntarOptions) error 
 		}
 		if err := os.Chmod(d.path, d.mode); err != nil {
 			return fmt.Errorf("chmod directory %s: %w", d.path, err)
+		}
+	}
+
+	// Chown destDir last so a 0700 root-owned staging directory stays
+	// inaccessible to the target user while root is still writing and
+	// chmodding files inside it.
+	if opts.HasChown {
+		if err := os.Lchown(cleanDest, opts.ChownUID, opts.ChownGID); err != nil {
+			return fmt.Errorf("chown dest dir %s: %w", cleanDest, err)
 		}
 	}
 
