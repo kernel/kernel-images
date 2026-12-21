@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/coder/websocket"
@@ -796,33 +797,47 @@ func TestNativeRejectionWaitsForAnotherPUTOrNewBrowser(t *testing.T) {
 }
 
 func TestWaitBrowserLocationApplied_WakesImmediatelyViaChannel(t *testing.T) {
-	service := newBrowserLocationStateService(t)
-	bundle := testLocationBundle(1)
+	synctest.Test(t, func(t *testing.T) {
+		service := newBrowserLocationStateService(t)
+		bundle := testLocationBundle(1)
 
-	unblock := make(chan struct{})
-	service.browserLocationReconcile = func(_ context.Context, b oapi.BrowserLocationBundle) {
-		<-unblock
-		service.browserLocationMu.Lock()
-		applied := b
-		service.browserLocation.applied = &applied
-		service.notifyBrowserLocationLocked()
-		service.browserLocationMu.Unlock()
-	}
+		unblock := make(chan struct{})
+		service.browserLocationReconcile = func(_ context.Context, b oapi.BrowserLocationBundle) {
+			<-unblock
+			service.browserLocationMu.Lock()
+			applied := b
+			service.browserLocation.applied = &applied
+			service.notifyBrowserLocationLocked()
+			service.browserLocationMu.Unlock()
+		}
 
-	require.NoError(t, service.acceptBrowserLocation(context.Background(), bundle))
+		require.NoError(t, service.acceptBrowserLocation(context.Background(), bundle))
 
-	done := make(chan error, 1)
-	go func() {
-		_, err := service.waitBrowserLocationApplied(context.Background(), bundle)
-		done <- err
-	}()
+		done := make(chan error, 1)
+		go func() {
+			_, err := service.waitBrowserLocationApplied(context.Background(), bundle)
+			done <- err
+		}()
 
-	time.Sleep(10 * time.Millisecond)
-	released := time.Now()
-	close(unblock)
+		synctest.Wait()
+		select {
+		case err := <-done:
+			t.Fatalf("waitBrowserLocationApplied returned before reconciliation finished: %v", err)
+		default:
+		}
 
-	require.NoError(t, <-done)
-	assert.Less(t, time.Since(released), 15*time.Millisecond, "waitBrowserLocationApplied should wake via channel without 25ms ticker delay")
+		released := time.Now()
+		close(unblock)
+		synctest.Wait()
+
+		select {
+		case err := <-done:
+			require.NoError(t, err)
+		default:
+			t.Fatal("waitBrowserLocationApplied did not wake immediately after notification")
+		}
+		assert.Zero(t, time.Since(released), "waitBrowserLocationApplied should wake via channel without advancing the clock")
+	})
 }
 
 func TestAfterChromiumStart_RunsViewportAndLocationConcurrently(t *testing.T) {
@@ -886,10 +901,7 @@ func TestAfterChromiumStart_RunsViewportAndLocationConcurrently(t *testing.T) {
 		}
 	})
 
-	start := time.Now()
 	require.NoError(t, service.afterChromiumStart(context.Background()))
-	elapsed := time.Since(start)
 
 	assert.Equal(t, int32(2), maxConcurrent.Load(), "viewport restore and location reapply should run concurrently")
-	assert.Less(t, elapsed, 150*time.Millisecond)
 }

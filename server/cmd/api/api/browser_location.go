@@ -80,7 +80,6 @@ func (s *ApiService) acceptBrowserLocation(ctx context.Context, bundle oapi.Brow
 			s.browserLocation.retries.Add(1)
 			s.browserLocation.applied = nil
 			s.browserLocation.components = oapi.BrowserLocationComponents{}
-			s.notifyBrowserLocationLocked()
 			s.startBrowserLocationReconcileLocked(bundle)
 			return nil
 		}
@@ -91,7 +90,6 @@ func (s *ApiService) acceptBrowserLocation(ctx context.Context, bundle oapi.Brow
 	s.browserLocation.applied = nil
 	s.browserLocation.components = oapi.BrowserLocationComponents{}
 	s.browserLocation.acceptedCount.Add(1)
-	s.notifyBrowserLocationLocked()
 	s.startBrowserLocationReconcileLocked(bundle)
 	return nil
 }

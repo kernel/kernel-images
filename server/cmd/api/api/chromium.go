@@ -834,17 +834,14 @@ func (s *ApiService) afterChromiumStart(ctx context.Context) error {
 		wg          sync.WaitGroup
 		locationErr error
 	)
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		if err := s.restoreHeadlessViewport(ctx); err != nil {
 			logger.FromContext(ctx).Error("failed to restore headless viewport after chromium start", "error", err)
 		}
-	}()
-	go func() {
-		defer wg.Done()
+	})
+	wg.Go(func() {
 		locationErr = s.reapplyBrowserLocation(ctx)
-	}()
+	})
 	wg.Wait()
 	return locationErr
 }
