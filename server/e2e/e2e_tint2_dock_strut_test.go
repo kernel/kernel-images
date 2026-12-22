@@ -10,6 +10,7 @@ import (
 	"time"
 
 	instanceoapi "github.com/kernel/kernel-images/server/lib/oapi"
+	"github.com/kernel/kernel-images/server/lib/x11"
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -45,7 +46,7 @@ func getNetWorkarea(ctx context.Context, c *TestContainer) ([4]int, error) {
 
 // TestHeadfulDockedTint2KeepsFullWorkarea starts a docked tint2 panel through
 // the process API and checks that it does not reserve any of the work area, so
-// a maximized browser still covers the whole display.
+// a maximized browser still covers the Openbox-configured desktop work area.
 func TestHeadfulDockedTint2KeepsFullWorkarea(t *testing.T) {
 	if _, err := exec.LookPath("docker"); err != nil {
 		t.Skipf("docker not available: %v", err)
@@ -62,9 +63,13 @@ func TestHeadfulDockedTint2KeepsFullWorkarea(t *testing.T) {
 	require.NoError(t, c.WaitReady(ctx), "api not ready")
 	require.NoError(t, c.WaitDevTools(ctx), "devtools not ready")
 
-	waitForWindowState(t, ctx, c, "maximized", "baseline")
+	baselineWin := waitForWindowState(t, ctx, c, "maximized", "baseline")
 	rootW, rootH, err := getXRootResolution(ctx, c)
 	require.NoError(t, err, "x root resolution")
+	wantX, wantY, wantW, wantH := x11.DesktopMarginsForEnv(rootW, rootH, "").WorkArea(rootW, rootH)
+	baselineArea, err := getNetWorkarea(ctx, c)
+	require.NoError(t, err, "baseline _NET_WORKAREA")
+	assert.Equal(t, [4]int{wantX, wantY, wantW, wantH}, baselineArea, "unexpected baseline _NET_WORKAREA")
 
 	client, err := c.APIClient()
 	require.NoError(t, err)
@@ -88,9 +93,9 @@ func TestHeadfulDockedTint2KeepsFullWorkarea(t *testing.T) {
 
 	area, err := getNetWorkarea(ctx, c)
 	require.NoError(t, err, "read _NET_WORKAREA")
-	assert.Equal(t, [4]int{0, 0, rootW, rootH}, area, "docked tint2 reserved part of the work area")
+	assert.Equal(t, baselineArea, area, "docked tint2 reserved part of the work area")
 
 	win := waitForWindowState(t, ctx, c, "maximized", "with tint2")
-	assert.Equal(t, rootW, win.Width, "maximized window is narrower than the display")
-	assert.Equal(t, rootH, win.Height, "maximized window is shorter than the display")
+	assert.Equal(t, baselineWin.Width, win.Width, "maximized window is narrower after tint2")
+	assert.Equal(t, baselineWin.Height, win.Height, "maximized window is shorter after tint2")
 }

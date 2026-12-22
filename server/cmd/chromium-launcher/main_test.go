@@ -71,6 +71,12 @@ func TestWithSeededRestoreBounds(t *testing.T) {
 			}
 		})
 	}
+
+	gotWorkArea := withSeededRestoreWorkArea([]string{"--start-maximized"}, 66, 32, 1854, 1048)
+	wantWorkArea := []string{"--start-maximized", "--window-size=1854,1048", "--window-position=66,32"}
+	if !reflect.DeepEqual(gotWorkArea, wantWorkArea) {
+		t.Fatalf("withSeededRestoreWorkArea() = %#v, want %#v", gotWorkArea, wantWorkArea)
+	}
 }
 
 func TestWithDefaultPrivateNetworkBypass(t *testing.T) {

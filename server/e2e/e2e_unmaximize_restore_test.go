@@ -79,24 +79,30 @@ func TestHeadfulUnmaximizeRestoreGeometry(t *testing.T) {
 	waitForWindowState(t, ctx, c, "maximized", "baseline")
 	rootW, rootH, err := getXRootResolution(ctx, c)
 	require.NoError(t, err, "x root resolution")
-	t.Logf("x root: %dx%d", rootW, rootH)
+	area, err := getNetWorkarea(ctx, c)
+	require.NoError(t, err, "read _NET_WORKAREA")
+	workX, workY, workW, workH := area[0], area[1], area[2], area[3]
+	t.Logf("x root: %dx%d workarea: %d,%d %dx%d", rootW, rootH, workX, workY, workW, workH)
 
 	// Demote the window exactly the way customer CDP traffic (or the
 	// viewport-resize demote) does.
 	require.NoError(t, setWindowBoundsCDP(ctx, c, map[string]any{"windowState": "normal"}), "setWindowBounds normal")
 	restored := waitForWindowState(t, ctx, c, "normal", "un-maximized")
 
-	// The restored window must cover the desktop: no desktop background may
-	// show beside it. The seeded bounds are the root size, and the CSD window
-	// carries no WM decoration, so demand near-exact coverage of every edge —
-	// a large window shifted off-screen (e.g. Left=-500) also exposes the
-	// desktop, so the far edges are checked directly.
-	assert.GreaterOrEqual(t, restored.Width, rootW-40, "restored width leaves desktop background visible")
-	assert.GreaterOrEqual(t, restored.Height, rootH-40, "restored height leaves desktop background visible")
-	assert.LessOrEqual(t, restored.Left, 40, "restored window starts off-screen horizontally")
-	assert.LessOrEqual(t, restored.Top, 40, "restored window starts off-screen vertically")
-	assert.GreaterOrEqual(t, restored.Left+restored.Width, rootW-40, "restored window does not reach the right edge; desktop background visible")
-	assert.GreaterOrEqual(t, restored.Top+restored.Height, rootH-40, "restored window does not reach the bottom edge; desktop background visible")
+	// The restored window must cover the desktop work area: no desktop
+	// background inside the work area may show beside it. The seeded bounds are
+	// the work area, and the CSD window carries no WM decoration, so demand
+	// near-exact coverage of every edge.
+	assert.GreaterOrEqual(t, restored.Width, workW-40, "restored width leaves desktop background visible")
+	assert.LessOrEqual(t, restored.Width, workW+40, "restored width exceeds desktop work area")
+	assert.GreaterOrEqual(t, restored.Height, workH-40, "restored height leaves desktop background visible")
+	assert.LessOrEqual(t, restored.Height, workH+40, "restored height exceeds desktop work area")
+	assert.GreaterOrEqual(t, restored.Left, workX-40, "restored window starts above/left of work area")
+	assert.LessOrEqual(t, restored.Left, workX+40, "restored window starts off-screen horizontally")
+	assert.GreaterOrEqual(t, restored.Top, workY-40, "restored window starts above work area")
+	assert.LessOrEqual(t, restored.Top, workY+40, "restored window starts off-screen vertically")
+	assert.GreaterOrEqual(t, restored.Left+restored.Width, workX+workW-40, "restored window does not reach the right edge; desktop background visible")
+	assert.GreaterOrEqual(t, restored.Top+restored.Height, workY+workH-40, "restored window does not reach the bottom edge; desktop background visible")
 
 	// Maximizing again must still work — un-maximize never wedges the
 	// window in normal state.
