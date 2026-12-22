@@ -4,9 +4,9 @@ import (
 	"bytes"
 	"compress/gzip"
 	"encoding/binary"
+	"fmt"
 	"io"
 	"os"
-	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -28,7 +28,11 @@ func fixture(t testing.TB, name string) []byte {
 	return b
 }
 
-const chromiumBuildID = "438939c970b36d1a427af9e9a49d9c139fe24d4b"
+const (
+	chromiumBuildID = "438939c970b36d1a427af9e9a49d9c139fe24d4b"
+	// fixtureHost is the site the renderer fixture's page was served as.
+	fixtureHost = "fixture.example"
+)
 
 func TestParse(t *testing.T) {
 	t.Parallel()
@@ -37,7 +41,6 @@ func TestParse(t *testing.T) {
 		processType string
 		signal      uint32
 		nullDeref   bool
-		originHost  string
 		frames      []string
 	}{
 		{
@@ -45,7 +48,6 @@ func TestParse(t *testing.T) {
 			processType: "renderer",
 			signal:      11,
 			nullDeref:   true,
-			originHost:  "fixture.example",
 			// minidump-stackwalk reports the same frames for this dump.
 			frames: []string{"chromium+0x87c22c0", "chromium+0x87bfdbf", "chromium+0xe5ec5ac", "chromium+0x5979d9e", "chromium+0x386e2fa"},
 		},
@@ -73,7 +75,6 @@ func TestParse(t *testing.T) {
 			assert.Equal(t, "155.0.8059.84", s.Version)
 			assert.Equal(t, tc.signal, s.Signal)
 			assert.Equal(t, tc.nullDeref, s.NullDeref)
-			assert.Equal(t, tc.originHost, s.OriginHost)
 			assert.Equal(t, chromiumBuildID, s.BuildID)
 			assert.Equal(t, len(b), s.MinidumpSize)
 			require.GreaterOrEqual(t, len(s.Frames), len(tc.frames))
@@ -83,14 +84,18 @@ func TestParse(t *testing.T) {
 	}
 }
 
-func TestParseKeepsNoURLPathOrCommandLine(t *testing.T) {
+// The renderer fixture crashed on a page served as fixture.example, and its
+// annotations carry that site and URL. None of it may reach a Signature.
+func TestParseKeepsNoSiteURLOrCommandLine(t *testing.T) {
 	t.Parallel()
-	s, err := Parse(fixture(t, "renderer-segv"))
+	b := fixture(t, "renderer-segv")
+	require.Contains(t, string(b), fixtureHost, "the fixture records the site it crashed on")
+	s, err := Parse(b)
 	require.NoError(t, err)
-	for _, v := range []string{s.ProcessType, s.Version, s.OriginHost, s.GPURenderer, s.RendererForeground, strings.Join(s.FrameStrings(), " ")} {
-		assert.NotContains(t, v, "https://")
-		assert.NotContains(t, v, "--")
-	}
+	all := fmt.Sprintf("%+v", *s)
+	assert.NotContains(t, all, fixtureHost)
+	assert.NotContains(t, all, "http")
+	assert.NotContains(t, all, "--")
 }
 
 func TestParseRejectsTruncatedOrForeignInput(t *testing.T) {
@@ -219,7 +224,6 @@ func TestParseKeepsStackWhenAnnotationsAreBad(t *testing.T) {
 	assert.EqualValues(t, 11, s.Signal)
 	assert.Equal(t, "chromium+0x87c22c0", s.FrameStrings()[0])
 	assert.Empty(t, s.ProcessType, "an unread ptype is not reported as the browser")
-	assert.Empty(t, s.OriginHost)
 }
 
 func TestParseSkipsEmptyStreams(t *testing.T) {

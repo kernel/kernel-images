@@ -1,14 +1,13 @@
 // Package crashsig turns Chrome crashpad minidumps into content-free crash
 // signatures: which process crashed, the signal, and the crashing thread's
-// stack as module+offset frames. Captured memory, registers, the full URL and
-// the command line never leave the parser.
+// stack as module+offset frames. Captured memory, registers, the page's URL or
+// site and the command line never leave the parser.
 package crashsig
 
 import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"net/url"
 	"path"
 	"strings"
 )
@@ -40,13 +39,12 @@ const (
 	maxCodeViewBytes = 64
 )
 
-// annotations copied into a Signature. Anything else, notably url-chunk (the
-// full URL) and switch-N (the command line), is dropped.
+// annotations copied into a Signature. Anything else, notably the page's URL
+// and origins (url-chunk, top-origin, loaded-origin-N) and the command line
+// (switch-N), is never read.
 var keptAnnotations = map[string]struct{}{
 	"ptype":               {},
 	"ver":                 {},
-	"loaded-origin-0":     {},
-	"top-origin":          {},
 	"gpu-gl-renderer":     {},
 	"renderer_foreground": {},
 }
@@ -58,7 +56,6 @@ type Signature struct {
 	Signal             uint32
 	SignalCode         uint32
 	NullDeref          bool
-	OriginHost         string
 	GPURenderer        string
 	RendererForeground string
 	Frames             []Frame
@@ -317,24 +314,8 @@ func parse(b []byte, budget *int) (*Signature, error) {
 		out.Version = ann["ver"]
 		out.GPURenderer = ann["gpu-gl-renderer"]
 		out.RendererForeground = ann["renderer_foreground"]
-		origin := ann["top-origin"]
-		if origin == "" {
-			origin = ann["loaded-origin-0"]
-		}
-		out.OriginHost = originHost(origin)
 	}
 	return out, nil
-}
-
-func originHost(origin string) string {
-	if origin == "" {
-		return ""
-	}
-	u, err := url.Parse(origin)
-	if err != nil {
-		return ""
-	}
-	return u.Hostname()
 }
 
 func (r reader) threads(streams map[uint32]uint64) (map[uint32]thread, error) {
