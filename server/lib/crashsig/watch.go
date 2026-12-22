@@ -242,7 +242,6 @@ func (w *Watcher) handle(path string, final bool) bool {
 		"signal", sig.Signal,
 		"signal_code", sig.SignalCode,
 		"null_deref", sig.NullDeref,
-		"origin_host", sig.OriginHost,
 		"chrome_version", sig.Version,
 		"build_id", sig.BuildID,
 		"gpu_renderer", sig.GPURenderer,

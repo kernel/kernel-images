@@ -113,12 +113,12 @@ func TestWatcherLogsNewReportsOnly(t *testing.T) {
 	assert.Equal(t, "renderer", rec["process_type"])
 	assert.EqualValues(t, 11, rec["signal"])
 	assert.Equal(t, true, rec["null_deref"])
-	assert.Equal(t, "fixture.example", rec["origin_host"])
 	assert.Equal(t, chromiumBuildID, rec["build_id"])
 	assert.True(t, strings.HasPrefix(rec["frames"].(string), "chromium+0x87c22c0 chromium+0x87bfdbf"))
 
 	time.Sleep(3 * settle)
 	assert.Len(t, sink.records(t, "browser crash signature"), 1, "the report present at startup is not logged")
+	assert.NotContains(t, sink.raw(), fixtureHost, "the site the page was on is not logged")
 	assert.NotContains(t, sink.raw(), "http://", "no URL is logged")
 	assert.NotContains(t, sink.raw(), "--", "no command-line switch is logged")
 }
@@ -240,4 +240,23 @@ func TestWatcherRewatchesRecreatedDirectory(t *testing.T) {
 	writeReport(t, second, "after-recreate", fixture(t, "gpu-segv"))
 	rec := waitFor(t, sink, "browser crash signature", 1)[0]
 	assert.Equal(t, "after-recreate", rec["report_id"])
+}
+
+// A renderer crash records the site its page was on. Whether the dump parses
+// or not, that site never reaches the log.
+func TestWatcherNeverLogsTheSite(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "pending"), 0o700))
+	sink := startWatcher(t, []string{dir})
+	time.Sleep(100 * time.Millisecond)
+
+	dump := fixture(t, "renderer-segv")
+	writeReport(t, dir, "parsed", dump)
+	writeReport(t, dir, "truncated", dump[:len(dump)/2])
+	waitFor(t, sink, "browser crash signature", 1)
+	waitFor(t, sink, "crash signatures: unreadable crash report", 1)
+
+	assert.NotContains(t, sink.raw(), fixtureHost)
+	assert.NotContains(t, sink.raw(), "origin")
 }
