@@ -79,12 +79,23 @@ func isCapturedMIME(mime string) bool {
 		strings.HasPrefix(mime, "application/graphql") {
 		return true
 	}
-	// Allow vendor types with text-based suffixes.
-	if sub, ok := strings.CutPrefix(mime, "application/vnd."); ok {
-		for _, textSuffix := range []string{"+json", "+xml", "+csv"} {
-			if strings.HasSuffix(sub, textSuffix) {
-				return true
-			}
+	// Allow application types with text-based suffixes (vnd.api+json, problem+json, ld+json).
+	return hasStructuredSuffix(mime)
+}
+
+// hasStructuredSuffix reports whether mime is an application/ type ending in
+// +json, +xml or +csv. CDP normally reports mimeType without parameters; they
+// are cut anyway so a suffix inside a parameter value never matches.
+func hasStructuredSuffix(mime string) bool {
+	sub, ok := strings.CutPrefix(mime, "application/")
+	if !ok {
+		return false
+	}
+	sub, _, _ = strings.Cut(sub, ";")
+	sub = strings.TrimSpace(sub)
+	for _, textSuffix := range []string{"+json", "+xml", "+csv"} {
+		if strings.HasSuffix(sub, textSuffix) {
+			return true
 		}
 	}
 	return false
@@ -102,7 +113,7 @@ var structuredPrefixes = []string{
 
 // bodyCapFor returns the max body capture size for a MIME type.
 // Structured data (JSON, XML, CSV, form data) gets 8 KB; everything else gets 4 KB.
-// Vendor types with +json, +xml, or +csv suffixes are also treated as structured,
+// Application types with +json, +xml, or +csv suffixes are also treated as structured,
 // matching the allow-list in isCapturedMIME.
 func bodyCapFor(mime string) int {
 	const fullCap = events.CapturedFieldCap
@@ -112,11 +123,8 @@ func bodyCapFor(mime string) int {
 			return fullCap
 		}
 	}
-	// vnd types with +json/+xml/+csv suffix are treated as structured.
-	for _, suffix := range []string{"+json", "+xml", "+csv"} {
-		if strings.HasSuffix(mime, suffix) {
-			return fullCap
-		}
+	if hasStructuredSuffix(mime) {
+		return fullCap
 	}
 	return contextCap
 }
