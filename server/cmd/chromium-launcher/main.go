@@ -135,6 +135,18 @@ func main() {
 	}
 	argv := append([]string{filepath.Base(chromiumBin)}, chromiumArgs...)
 
+	// Set this explicitly before dropping privileges so exec doesn't restore a low soft limit.
+	var limit syscall.Rlimit
+	if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &limit); err != nil {
+		fmt.Fprintf(os.Stderr, "warning: reading open file limit: %v\n", err)
+	} else {
+		limit.Cur = max(limit.Cur, 65536)
+		limit.Max = max(limit.Max, limit.Cur)
+		if err := syscall.Setrlimit(syscall.RLIMIT_NOFILE, &limit); err != nil {
+			fmt.Fprintf(os.Stderr, "warning: raising open file limit: %v\n", err)
+		}
+	}
+
 	if runAsRoot {
 		if err := syscall.Exec(chromiumBin, argv, env); err != nil {
 			fmt.Fprintf(os.Stderr, "exec chromium failed: %v\n", err)
