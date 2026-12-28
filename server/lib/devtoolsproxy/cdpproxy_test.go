@@ -67,8 +67,16 @@ func echoProxy(t *testing.T, publish EventPublisher, controlEnabled ControlEnabl
 	return conn, ctx
 }
 
-// roundTrip writes each frame and reads the echo back, so the test only
-// proceeds once the proxy has relayed in both directions.
+func wantCDPError(t *testing.T, conn *websocket.Conn, ctx context.Context, frame string, code int) {
+	t.Helper()
+	reply := roundTrip(t, conn, ctx, frame)[0]
+	var got cdpErrorResponse
+	if err := json.Unmarshal([]byte(reply), &got); err != nil || got.Error.Code != code {
+		t.Fatalf("expected error %d for %q, got %q", code, frame, reply)
+	}
+}
+
+// roundTrip reads one reply per frame, either an upstream echo or a proxy refusal.
 func roundTrip(t *testing.T, conn *websocket.Conn, ctx context.Context, frames ...string) []string {
 	t.Helper()
 	echoes := make([]string, 0, len(frames))
@@ -221,9 +229,20 @@ func TestPanickingPublisherDoesNotBreakForwarding(t *testing.T) {
 	}
 }
 
-// Telemetry looks at frames; it must not change them. Whatever the client
-// sends — malformed JSON, binary, invalid UTF-8, a large paste — the browser
-// gets the same bytes in the same order.
+func TestProxyRejectsUnreadableCommandsWithoutEgressPolicy(t *testing.T) {
+	conn, ctx := echoProxy(t, nil, nil)
+	for _, frame := range []string{
+		`{"id":1,"method":"Input.dispatchMouseEvent","params":`,
+		`{"id":2}`,
+		`{"id":3,"method":42}`,
+		`{"id":4,"method":""}`,
+		`{"id":5,"method":"Target.sendMessageToTarget","params":{"sessionId":"S1","message":"{\"method\":"}}`,
+	} {
+		wantCDPError(t, conn, ctx, frame, -32700)
+	}
+}
+
+// Telemetry must not change the bytes or order of forwarded commands.
 func TestForwardingPreservesBytesAndOrderForAwkwardTraffic(t *testing.T) {
 	rp := &recordingPublisher{}
 	conn, ctx := echoProxy(t, rp.publish, controlOn)
@@ -231,7 +250,6 @@ func TestForwardingPreservesBytesAndOrderForAwkwardTraffic(t *testing.T) {
 	big := `{"id":9,"method":"Input.insertText","params":{"text":"` +
 		strings.Repeat("x", 256<<10) + `"}}`
 	frames := []string{
-		`{"id":1,"method":"Input.dispatchMouseEvent","params":`,
 		`{"id":2,"method":"Input.insertText","params":{"text":"\ud800"}}`,
 		`{"id":3,"method":"Input.dispatchMouseEvent","params":{"type":"mousePressed","x":1,"y":2},"method":"Page.close"}`,
 		`{"id":4,"method":"Input.dispatchMouseEvent","params":{"type":"mousePressed","x":1,"y":2}}`,

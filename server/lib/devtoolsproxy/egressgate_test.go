@@ -84,9 +84,10 @@ func TestEgressGateRefusal(t *testing.T) {
 			refuse:   true,
 		},
 		{
-			name:     "malformed frame forwarded",
+			name:     "malformed frame refused",
 			filtered: filtered,
 			frame:    `{"id":1,"method":"Target.createBrowserContext","params":`,
+			refuse:   true,
 		},
 		{
 			// Chromium accepts an integral float as an id and creates the
@@ -255,20 +256,8 @@ func TestWebSocketProxyRefusesContextProxyEndToEnd(t *testing.T) {
 	t.Cleanup(func() { conn.Close(websocket.StatusNormalClosure, "") })
 
 	refused := `{"id":1,"method":"Target.createBrowserContext","params":{"proxyServer":"http://127.0.0.1:9"}}`
-	if err := conn.Write(ctx, websocket.MessageText, []byte(refused)); err != nil {
-		t.Fatalf("write refused command: %v", err)
-	}
-	_, reply, err := conn.Read(ctx)
-	if err != nil {
-		t.Fatalf("read refusal: %v", err)
-	}
-	var got cdpErrorResponse
-	if err := json.Unmarshal(reply, &got); err != nil {
-		t.Fatalf("unmarshal refusal: %v", err)
-	}
-	if got.Error.Code != cdpInvalidParams {
-		t.Fatalf("reply was not a refusal: %s", reply)
-	}
+	wantCDPError(t, conn, ctx, refused, cdpInvalidParams)
+	wantCDPError(t, conn, ctx, "\v"+refused, -32700)
 
 	// A command the gate does not refuse still reaches Chromium, and reading
 	// its echo proves the refused one was never forwarded ahead of it.
