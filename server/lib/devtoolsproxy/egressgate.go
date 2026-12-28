@@ -113,7 +113,10 @@ func (g *egressGate) refuse(mt websocket.MessageType, msg []byte) ([]byte, bool)
 	// admission does: a client library sends far more DOM and Runtime traffic
 	// than this, and none of it should pay for a full decode.
 	var probe cdpCommandMethod
-	if err := json.Unmarshal(msg, &probe); err != nil || probe.Method != targetCreateBrowserContext {
+	if err := json.Unmarshal(msg, &probe); err != nil || probe.Method == "" {
+		return nil, true
+	}
+	if probe.Method != targetCreateBrowserContext {
 		return nil, false
 	}
 	// Past here the frame names the gated command, so its fields are read one

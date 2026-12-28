@@ -32,64 +32,48 @@ var internalCDPMethods = map[string]struct{}{
 	"Browser.getKernelBrowserLocation": {},
 }
 
+// filterInternalCDPMethod returns nil for an unreadable command, including
+// one nested in a non-flat session. Chromium can accept JSON that Go rejects.
 func filterInternalCDPMethod(message []byte) []byte {
-	var command struct {
-		Method string `json:"method"`
-	}
-	if json.Unmarshal(message, &command) != nil {
-		return message
+	var command cdpCommandMethod
+	if json.Unmarshal(message, &command) != nil || command.Method == "" {
+		return nil
 	}
 	_, blocked := internalCDPMethods[command.Method]
-	// A non-flat session carries its commands inside this one.
-	nested := command.Method == "Target.sendMessageToTarget"
-	if !blocked && !nested {
+	if !blocked && command.Method != "Target.sendMessageToTarget" {
 		return message
 	}
 	var fields map[string]json.RawMessage
 	if json.Unmarshal(message, &fields) != nil {
-		return message
+		return nil
 	}
 	if blocked {
 		fields["method"] = json.RawMessage(`"Kernel.internalMethodUnavailable"`)
 	} else {
-		params, filtered := filterNestedCDPMessage(fields["params"])
-		if !filtered {
+		var params map[string]json.RawMessage
+		var inner string
+		if json.Unmarshal(fields["params"], &params) != nil || json.Unmarshal(params["message"], &inner) != nil {
+			return nil
+		}
+		filtered := filterInternalCDPMethod([]byte(inner))
+		if filtered == nil {
+			return nil
+		}
+		if string(filtered) == inner {
 			return message
 		}
-		fields["params"] = params
+		params["message"], _ = json.Marshal(string(filtered))
+		encoded, err := json.Marshal(params)
+		if err != nil {
+			return nil
+		}
+		fields["params"] = encoded
 	}
 	filtered, err := json.Marshal(fields)
 	if err != nil {
-		return message
+		return nil
 	}
 	return filtered
-}
-
-// filterNestedCDPMessage filters the command in Target.sendMessageToTarget's
-// message parameter, reporting whether it changed.
-func filterNestedCDPMessage(raw json.RawMessage) (json.RawMessage, bool) {
-	var params map[string]json.RawMessage
-	if json.Unmarshal(raw, &params) != nil {
-		return nil, false
-	}
-	var inner string
-	if json.Unmarshal(params["message"], &inner) != nil {
-		return nil, false
-	}
-	filtered := filterInternalCDPMethod([]byte(inner))
-	if string(filtered) == inner {
-		return nil, false
-	}
-	message, err := json.Marshal(string(filtered))
-	if err != nil {
-		return nil, false
-	}
-	params["message"] = message
-	out, err := json.Marshal(params)
-	if err != nil {
-		return nil, false
-	}
-	return out, true
 }
 
 var devtoolsListeningRegexp = regexp.MustCompile(`DevTools listening on (ws://\S+)`)
@@ -396,7 +380,7 @@ type EventPublisher func(ev events.Event) (events.Envelope, bool)
 // names the control methods configured out of the stream; nil reports them all.
 // egressFiltered reports whether the session runs under an egress allowlist, which
 // makes the proxy refuse commands that would route a context around it; pass nil
-// to forward every command.
+// to disable the egress check.
 func WebSocketProxyHandler(mgr *UpstreamManager, logger *slog.Logger, logCDPMessages bool, ctrl scaletozero.Controller, publish EventPublisher, controlEnabled ControlEnabledFunc, excludedMethods ExcludedMethodsFunc, egressFiltered EgressFilteredFunc, reg *wsdrain.Registry) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Names this connection on every event it produces, so a reader can tell
@@ -471,9 +455,14 @@ func WebSocketProxyHandler(mgr *UpstreamManager, logger *slog.Logger, logCDPMess
 
 		pumpCtx, pumpCancel := context.WithCancel(r.Context())
 
-		// Refusal runs inside the pump, ahead of the forward: a command that
-		// would put a context on its own proxy must not reach Chromium.
-		gate := newEgressGate(egressFiltered, logger)
+		egress := newEgressGate(egressFiltered, logger)
+		gate := func(mt websocket.MessageType, msg []byte) ([]byte, bool) {
+			// The transform signals a parse failure with nil, even on unfiltered sessions.
+			if mt == websocket.MessageText && msg == nil {
+				return []byte(`{"error":{"code":-32700,"message":"Invalid CDP command"}}`), true
+			}
+			return egress.refuse(mt, msg)
+		}
 
 		// Classification of client commands runs behind the pump, not inside it:
 		// a frame is observed only once Chromium has accepted it.
@@ -536,7 +525,7 @@ func WebSocketProxyHandler(mgr *UpstreamManager, logger *slog.Logger, logCDPMess
 			})
 		}
 
-		wsproxy.Pump(pumpCtx, clientConn, upstreamConn, cleanup, logger, transform, gate.refuse, observe)
+		wsproxy.Pump(pumpCtx, clientConn, upstreamConn, cleanup, logger, transform, gate, observe)
 	})
 }
 

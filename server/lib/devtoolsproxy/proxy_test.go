@@ -99,6 +99,8 @@ func TestWaitForInitialTimeoutWhenLogMissing(t *testing.T) {
 	}
 }
 
+const getVersionCommand = `{"id":1,"method":"Browser.getVersion"}`
+
 func TestWebSocketProxyHandler_ProxiesEcho(t *testing.T) {
 	// Start an echo websocket server as upstream
 	echoSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -155,7 +157,7 @@ func TestWebSocketProxyHandler_ProxiesEcho(t *testing.T) {
 	}
 	defer conn.Close(websocket.StatusNormalClosure, "")
 
-	msg := "hello"
+	msg := getVersionCommand
 	if err := conn.Write(ctx, websocket.MessageText, []byte(msg)); err != nil {
 		t.Fatalf("write failed: %v", err)
 	}
@@ -208,7 +210,7 @@ func TestWebSocketProxyHandler_RegistryClosesClientWithGoingAway(t *testing.T) {
 	defer conn.Close(websocket.StatusInternalError, "")
 
 	// Round-trip so the proxy session is fully established and registered.
-	if err := conn.Write(ctx, websocket.MessageText, []byte("ping")); err != nil {
+	if err := conn.Write(ctx, websocket.MessageText, []byte(getVersionCommand)); err != nil {
 		t.Fatalf("write failed: %v", err)
 	}
 	if _, _, err := conn.Read(ctx); err != nil {
@@ -539,7 +541,7 @@ func TestWebSocketProxyHandler_EmitsConnectAndDisconnect(t *testing.T) {
 
 	// 3 round trips => 6 messages relayed by the proxy.
 	for i := 0; i < 3; i++ {
-		if err := conn.Write(ctx, websocket.MessageText, []byte("ping")); err != nil {
+		if err := conn.Write(ctx, websocket.MessageText, []byte(getVersionCommand)); err != nil {
 			t.Fatalf("write %d: %v", i, err)
 		}
 		if _, _, err := conn.Read(ctx); err != nil {
@@ -713,7 +715,7 @@ func TestWebSocketProxyHandler_EmitsUpstreamChangedOnMidStreamRestart(t *testing
 	}
 	defer conn.Close(websocket.StatusNormalClosure, "")
 
-	if err := conn.Write(ctx, websocket.MessageText, []byte("hello")); err != nil {
+	if err := conn.Write(ctx, websocket.MessageText, []byte(getVersionCommand)); err != nil {
 		t.Fatalf("write failed: %v", err)
 	}
 	if _, _, err := conn.Read(ctx); err != nil {
