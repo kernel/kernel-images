@@ -72,7 +72,7 @@ func (s *ApiService) LogsStream(ctx context.Context, request oapi.LogsStreamRequ
 				if size < offset {
 					offset = size
 				}
-				if size == offset {
+				if follow && size == offset {
 					continue
 				}
 				toRead := size - offset
@@ -101,6 +101,13 @@ func (s *ApiService) LogsStream(ctx context.Context, request oapi.LogsStreamRequ
 					if err != nil {
 						break
 					}
+				}
+				if !follow {
+					// Without follow the stream ends here, so send a last line that has no newline yet.
+					if len(remainder) > 0 {
+						_ = writeSSELogEvent(pw, oapi.LogEvent{Timestamp: time.Now(), Message: string(remainder)})
+					}
+					return
 				}
 			}
 		}
