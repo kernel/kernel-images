@@ -5,8 +5,11 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -606,6 +609,75 @@ func TestDownloadDirZipErrors(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	} else if _, ok := resp.(oapi.DownloadDirZip400JSONResponse); !ok {
 		t.Fatalf("expected 400 for file path, got %T", resp)
+	}
+}
+
+// TestListFilesEmptyDirReturnsArray checks the encoded body, since a nil slice is only
+// visible to clients as null after JSON encoding.
+func TestListFilesEmptyDirReturnsArray(t *testing.T) {
+	t.Parallel()
+
+	svc := &ApiService{defaultRecorderID: "default"}
+	resp, err := svc.ListFiles(context.Background(), oapi.ListFilesRequestObject{Params: oapi.ListFilesParams{Path: t.TempDir()}})
+	if err != nil {
+		t.Fatalf("ListFiles error: %v", err)
+	}
+	rec := httptest.NewRecorder()
+	if err := resp.VisitListFilesResponse(rec); err != nil {
+		t.Fatalf("encode response: %v", err)
+	}
+	if got := strings.TrimSpace(rec.Body.String()); rec.Code != http.StatusOK || got != "[]" {
+		t.Fatalf("status %d, body %s, want 200 []", rec.Code, got)
+	}
+}
+
+// TestListFilesWhileEntriesDisappear lists a directory while a file in it is created,
+// renamed and removed, like a browser download. Entries that vanish between the directory
+// read and their stat must not fail the whole listing.
+func TestListFilesWhileEntriesDisappear(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	const stable = 100
+	for i := range stable {
+		if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("keep-%d", i)), nil, 0o644); err != nil {
+			t.Fatalf("seed: %v", err)
+		}
+	}
+
+	stop, stopped := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(stopped)
+		partial, final := filepath.Join(dir, "a.crdownload"), filepath.Join(dir, "a.pdf")
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			_ = os.WriteFile(partial, nil, 0o644)
+			_ = os.Rename(partial, final)
+			_ = os.Remove(final)
+		}
+	}()
+	defer func() {
+		close(stop)
+		<-stopped
+	}()
+
+	svc := &ApiService{defaultRecorderID: "default"}
+	for i := range 300 {
+		resp, err := svc.ListFiles(context.Background(), oapi.ListFilesRequestObject{Params: oapi.ListFilesParams{Path: dir}})
+		if err != nil {
+			t.Fatalf("ListFiles error: %v", err)
+		}
+		list, ok := resp.(oapi.ListFiles200JSONResponse)
+		if !ok {
+			t.Fatalf("call %d: unexpected ListFiles resp type: %T", i, resp)
+		}
+		if len(list) < stable {
+			t.Fatalf("call %d: got %d entries, want at least %d", i, len(list), stable)
+		}
 	}
 }
 
