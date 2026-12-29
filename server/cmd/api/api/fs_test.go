@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	oapi "github.com/kernel/kernel-images/server/lib/oapi"
 	"github.com/kernel/kernel-images/server/lib/ziputil"
@@ -677,6 +678,49 @@ func TestListFilesWhileEntriesDisappear(t *testing.T) {
 		}
 		if len(list) < stable {
 			t.Fatalf("call %d: got %d entries, want at least %d", i, len(list), stable)
+		}
+	}
+}
+
+// TestListFilesWhileDirectoryDisappears renames the listed directory away during the call.
+// Its entries can't be read then either, which must not look like a shorter listing.
+func TestListFilesWhileDirectoryDisappears(t *testing.T) {
+	t.Parallel()
+
+	const files = 100
+	parent := t.TempDir()
+	svc := &ApiService{defaultRecorderID: "default"}
+	for i := range 200 {
+		dir := filepath.Join(parent, fmt.Sprintf("dir-%d", i))
+		if err := os.Mkdir(dir, 0o755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		for j := range files {
+			if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("f-%d", j)), nil, 0o644); err != nil {
+				t.Fatalf("seed: %v", err)
+			}
+		}
+
+		renamed := make(chan error, 1)
+		go func() {
+			time.Sleep(time.Duration(i) * time.Microsecond)
+			renamed <- os.Rename(dir, dir+"-moved")
+		}()
+		resp, err := svc.ListFiles(context.Background(), oapi.ListFilesRequestObject{Params: oapi.ListFilesParams{Path: dir}})
+		if renameErr := <-renamed; renameErr != nil {
+			t.Fatalf("rename: %v", renameErr)
+		}
+		if err != nil {
+			t.Fatalf("ListFiles error: %v", err)
+		}
+		switch r := resp.(type) {
+		case oapi.ListFiles404JSONResponse:
+		case oapi.ListFiles200JSONResponse:
+			if len(r) != files {
+				t.Fatalf("call %d: got %d of %d entries, want all or a 404", i, len(r), files)
+			}
+		default:
+			t.Fatalf("call %d: unexpected ListFiles resp type: %T", i, resp)
 		}
 	}
 }

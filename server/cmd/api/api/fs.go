@@ -235,7 +235,10 @@ func (s *ApiService) ListFiles(ctx context.Context, req oapi.ListFilesRequestObj
 		info, err := entry.Info()
 		if errors.Is(err, os.ErrNotExist) {
 			// Removed or renamed since ReadDir (e.g. a finished download), so it is
-			// no longer part of the directory.
+			// no longer part of the directory, unless the directory itself is gone.
+			if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+				return oapi.ListFiles404JSONResponse{NotFoundErrorJSONResponse: oapi.NotFoundErrorJSONResponse{Message: "directory not found"}}, nil
+			}
 			continue
 		}
 		if err != nil {
