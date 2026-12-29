@@ -255,6 +255,70 @@ func TestFileDirOperations(t *testing.T) {
 	}
 }
 
+func TestDeleteChecksPathType(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	svc := &ApiService{}
+
+	tmp := t.TempDir()
+	filePath := filepath.Join(tmp, "keep.txt")
+	if err := os.WriteFile(filePath, []byte("data"), 0o644); err != nil {
+		t.Fatalf("write file: %v", err)
+	}
+	emptyDir := filepath.Join(tmp, "empty")
+	if err := os.Mkdir(emptyDir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	fullDir := filepath.Join(tmp, "full")
+	if err := os.MkdirAll(filepath.Join(fullDir, "nested"), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+
+	deleteFile := func(path string) oapi.DeleteFileResponseObject {
+		resp, err := svc.DeleteFile(ctx, oapi.DeleteFileRequestObject{Body: &oapi.DeletePathRequest{Path: path}})
+		if err != nil {
+			t.Fatalf("DeleteFile error: %v", err)
+		}
+		return resp
+	}
+	deleteDirectory := func(path string) oapi.DeleteDirectoryResponseObject {
+		resp, err := svc.DeleteDirectory(ctx, oapi.DeleteDirectoryRequestObject{Body: &oapi.DeletePathRequest{Path: path}})
+		if err != nil {
+			t.Fatalf("DeleteDirectory error: %v", err)
+		}
+		return resp
+	}
+
+	// delete_file must not remove directories, empty or not
+	for _, dir := range []string{emptyDir, fullDir} {
+		if resp := deleteFile(dir); !isType[oapi.DeleteFile400JSONResponse](resp) {
+			t.Fatalf("DeleteFile on directory %s: got %T, want 400", dir, resp)
+		}
+		if _, err := os.Stat(dir); err != nil {
+			t.Fatalf("directory %s was removed by DeleteFile: %v", dir, err)
+		}
+	}
+
+	// delete_directory must not remove a regular file
+	if resp := deleteDirectory(filePath); !isType[oapi.DeleteDirectory400JSONResponse](resp) {
+		t.Fatalf("DeleteDirectory on file: got %T, want 400", resp)
+	}
+	if _, err := os.Stat(filePath); err != nil {
+		t.Fatalf("file was removed by DeleteDirectory: %v", err)
+	}
+
+	// a missing directory is a 404, as documented in openapi.yaml
+	if resp := deleteDirectory(filepath.Join(tmp, "missing")); !isType[oapi.DeleteDirectory404JSONResponse](resp) {
+		t.Fatalf("DeleteDirectory on missing path: got %T, want 404", resp)
+	}
+}
+
+func isType[T any](v any) bool {
+	_, ok := v.(T)
+	return ok
+}
+
 // helper to build multipart form for uploadFiles
 func buildUploadMultipart(t *testing.T, parts map[string]string, files map[string]string) *multipart.Reader {
 	t.Helper()
