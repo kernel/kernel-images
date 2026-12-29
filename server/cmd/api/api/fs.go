@@ -227,12 +227,20 @@ func (s *ApiService) ListFiles(ctx context.Context, req oapi.ListFilesRequestObj
 		log.Error("failed to read directory", "err", err, "path", path)
 		return oapi.ListFiles500JSONResponse{InternalErrorJSONResponse: oapi.InternalErrorJSONResponse{Message: "failed to read directory"}}, nil
 	}
-	var list oapi.ListFiles
+	list := make(oapi.ListFiles, 0, len(entries))
 	for _, entry := range entries {
-		// Retrieve FileInfo for each entry. If this fails (e.g. broken symlink, permission
-		// error) we surface the failure to the client instead of silently ignoring it so
+		// Retrieve FileInfo for each entry. If this fails (e.g. permission error) we
+		// surface the failure to the client instead of silently ignoring it so
 		// that consumers do not unknowingly operate on incomplete or unreliable metadata.
 		info, err := entry.Info()
+		if errors.Is(err, os.ErrNotExist) {
+			// Removed or renamed since ReadDir (e.g. a finished download), so it is
+			// no longer part of the directory, unless the directory itself is gone.
+			if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+				return oapi.ListFiles404JSONResponse{NotFoundErrorJSONResponse: oapi.NotFoundErrorJSONResponse{Message: "directory not found"}}, nil
+			}
+			continue
+		}
 		if err != nil {
 			log.Error("failed to stat directory entry", "err", err, "dir", path, "entry", entry.Name())
 			return oapi.ListFiles500JSONResponse{InternalErrorJSONResponse: oapi.InternalErrorJSONResponse{Message: "failed to stat directory entry"}}, nil
