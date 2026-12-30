@@ -1,9 +1,111 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { inspect } from 'node:util';
 import vm from 'node:vm';
 
+import type { AXNode } from './accessibility-snapshot.ts';
 import type { BrowserReplCdpClient } from './browser-cdp-client.ts';
 import { BrowserHelpers } from './browser-helpers.ts';
+
+function snapshotHelpers(nodes: AXNode[]) {
+  const commands: string[] = [];
+  const client: Pick<BrowserReplCdpClient, 'ensureAttached' | 'sessionCommand'> = {
+    async ensureAttached() {},
+    async sessionCommand<T>(method: string) {
+      commands.push(method);
+      return { nodes } as T;
+    },
+  };
+  const helpers = new BrowserHelpers(client as BrowserReplCdpClient);
+  helpers.pageInfo = async () => ({ url: 'https://example.com/', title: 'Checkout' });
+  return { helpers, commands };
+}
+
+function ax(id: number, role: string, name = '', extra: Partial<AXNode> = {}): AXNode {
+  return { nodeId: String(id), backendDOMNodeId: id, ignored: false, role: { value: role }, name: { value: name }, ...extra };
+}
+
+test('snapshot inspection hides redundant child text without changing structured nodes', async () => {
+  const { helpers } = snapshotHelpers([
+    ax(1, 'button', 'Submit', { childIds: ['2'] }),
+    ax(2, 'StaticText', 'Submit', { parentId: '1' }),
+    ax(3, 'StaticText', 'Submit'),
+    ax(4, 'textbox', '  Email   address ', { value: { value: 'a"b\nc' } }),
+    ax(5, 'checkbox', 'All', { properties: [
+      { name: 'checked', value: { value: 'mixed' } },
+      { name: 'disabled', value: { value: true } },
+    ] }),
+    ax(6, 'button', 'Menu', { properties: [{ name: 'expanded', value: { value: false } }] }),
+    ax(7, 'none', '', { ignored: true }),
+    ax(8, 'StaticText', 'No backend', { backendDOMNodeId: undefined }),
+  ]);
+  const snapshot = await helpers.accessibilitySnapshot();
+  assert.equal(inspect(snapshot), [
+    '"Checkout" "https://example.com/"',
+    '[1] button "Submit"',
+    '[3] StaticText "Submit"',
+    '[4] textbox "Email address" value="a\\"b\\nc"',
+    '[5] checkbox "All" checked=mixed disabled',
+    '[6] button "Menu" expanded=false',
+  ].join('\n'));
+  assert.equal(inspect(snapshot, { maxArrayLength: 2 }).split('\n').at(-1), '… 3 more nodes');
+  assert.equal(snapshot.nodes.length, 6);
+  assert.deepEqual(snapshot.nodes[1], { backendNodeId: 2, role: 'StaticText', name: 'Submit' });
+  assert.deepEqual(JSON.parse(JSON.stringify(snapshot)), snapshot);
+  assert.deepEqual(await helpers.accessibilitySnapshot({ interactive: false }), snapshot);
+});
+
+test('interactive snapshot keeps controls, context and feedback using only the original AX response', async () => {
+  const focusable = [{ name: 'focusable', value: { value: true } }];
+  const { helpers, commands } = snapshotHelpers([
+    ax(1, 'RootWebArea', '', { properties: focusable, childIds: ['2'] }),
+    ax(2, 'main', '', { properties: focusable, childIds: ['3', '4', '5'] }),
+    ax(3, 'StaticText', 'Article body', { parentId: '2' }),
+    ax(4, 'heading', 'Sign up', { parentId: '2' }),
+    ax(5, 'form', 'Signup', { parentId: '2', childIds: ['6'] }),
+    ax(6, 'button', 'Go', { parentId: '5', properties: [{ name: 'disabled', value: { value: true } }] }),
+    ax(7, 'navigation', 'Empty'),
+    ax(8, 'generic', '', { properties: focusable, childIds: ['9'] }),
+    ax(9, 'StaticText', 'Open', { parentId: '8' }),
+    ax(10, 'generic', '', { properties: [...focusable, { name: 'editable', value: { value: 'richtext' } }] }),
+    ax(11, 'alert', '', { childIds: ['12'] }),
+    ax(12, 'none', '', { ignored: true, parentId: '11', childIds: ['13'] }),
+    ax(13, 'StaticText', 'Invalid email', { parentId: '12' }),
+    ax(14, 'generic', '', { properties: [{ name: 'live', value: { value: 'polite' } }], childIds: ['15'] }),
+    ax(15, 'StaticText', 'Saving', { parentId: '14' }),
+    ax(16, 'generic', '', { properties: [{ name: 'live', value: { value: 'off' } }] }),
+    ax(17, 'dialog', '', { childIds: ['18'] }),
+    ax(18, 'StaticText', 'Are you sure?', { parentId: '17' }),
+  ]);
+  const snapshot = await helpers.accessibilitySnapshot({ interactive: true });
+  assert.deepEqual(commands, ['Accessibility.getFullAXTree']);
+  assert.deepEqual(snapshot.nodes.map(n => n.backendNodeId), [2, 4, 5, 6, 8, 9, 10, 11, 13, 14, 15, 17, 18]);
+});
+
+test('interactive snapshot drops prose from focus wrappers but keeps text in rich editors', async () => {
+  const focus = { name: 'focusable', value: { value: true } };
+  const edit = { name: 'editable', value: { value: 'richtext' } };
+  const { helpers } = snapshotHelpers([
+    ax(1, 'generic', '', { properties: [focus], childIds: ['2', '4'] }),
+    ax(2, 'paragraph', '', { parentId: '1', childIds: ['3'] }),
+    ax(3, 'StaticText', 'Body text', { parentId: '2' }),
+    ax(4, 'generic', '', { parentId: '1', properties: [focus, edit], childIds: ['5', '7'] }),
+    ax(5, 'paragraph', '', { parentId: '4', properties: [edit], childIds: ['6'] }),
+    ax(6, 'StaticText', 'Draft', { parentId: '5', properties: [edit] }),
+    ax(7, 'link', 'Details', { parentId: '4' }),
+  ]);
+  const snapshot = await helpers.accessibilitySnapshot({ interactive: true });
+  assert.deepEqual(snapshot.nodes.map(n => n.backendNodeId), [1, 4, 6, 7]);
+});
+
+test('snapshot validates options before contacting the browser', async () => {
+  const { helpers, commands } = snapshotHelpers([]);
+  // @ts-expect-error REPL callers can supply non-boolean options.
+  await assert.rejects(helpers.accessibilitySnapshot({ interactive: 'yes' }), /interactive must be a boolean/);
+  // @ts-expect-error Unknown options should fail at runtime.
+  await assert.rejects(helpers.accessibilitySnapshot({ typo: true }), /unknown option: typo/);
+  assert.deepEqual(commands, []);
+});
 
 function fakeElement({ visible }: { visible: boolean }) {
   return {

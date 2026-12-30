@@ -61,11 +61,11 @@ export const browserReplHelpRegistry = {
         'Return `{url, title, viewport: {width, height}, scroll: {x, y}, page: {width, height}, ready_state, dialog}` for the attached target. If a JavaScript dialog freezes renderer evaluation, return the dialog and best-effort browser-level URL/title instead of document geometry.',
     },
     accessibilitySnapshot: {
-      signature: 'accessibilitySnapshot()',
+      signature: 'accessibilitySnapshot(options?)',
       description:
-        'Return a flat `{url, title, nodes}` projection of Chromium’s computed accessibility tree. Ignored nodes and nodes without a DOM backend ID are omitted. Nodes include `backendNodeId`, role, normalized accessible name, optional value, and available `checked`, `pressed`, `selected`, `expanded`, or `disabled` state; `checked` and `pressed` may be `"mixed"`. Backend node IDs can target element helpers but become stale after navigation or DOM replacement.',
+        'Return a flat `{url, title, nodes}` projection of Chromium’s computed accessibility tree. Ignored nodes and nodes without a DOM backend ID are omitted. Pass `{interactive: true}` to keep controls, focusable and editable elements, headings, relevant landmarks, dialogs and live feedback. This uses accessibility data only and can miss custom click targets. `repl.write(snapshot)` prints compact `[backendNodeId] role "name"` lines without redundant child text. Read `snapshot.nodes` for the structured list. Nodes include `backendNodeId`, role, normalized accessible name, optional value, and available `checked`, `pressed`, `selected`, `expanded`, or `disabled` state; `checked` and `pressed` may be `"mixed"`. Backend node IDs can target element helpers but become stale after navigation or DOM replacement.',
       example:
-        'const tree = await accessibilitySnapshot();\nconst submit = tree.nodes.find(node => node.role === "button" && node.name === "Submit");',
+        'const tree = await accessibilitySnapshot({ interactive: true });\nrepl.write(tree);\nconst submit = tree.nodes.find(node => node.role === "button" && node.name === "Submit");',
     },
     click: {
       signature: 'click(target, options?)',
