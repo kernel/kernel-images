@@ -67,7 +67,7 @@ test('interactive snapshot keeps controls, context and feedback using only the o
     ax(7, 'navigation', 'Empty'),
     ax(8, 'generic', '', { properties: focusable, childIds: ['9'] }),
     ax(9, 'StaticText', 'Open', { parentId: '8' }),
-    ax(10, 'generic', '', { properties: [{ name: 'editable', value: { value: 'richtext' } }] }),
+    ax(10, 'generic', '', { properties: [...focusable, { name: 'editable', value: { value: 'richtext' } }] }),
     ax(11, 'alert', '', { childIds: ['12'] }),
     ax(12, 'none', '', { ignored: true, parentId: '11', childIds: ['13'] }),
     ax(13, 'StaticText', 'Invalid email', { parentId: '12' }),
@@ -80,6 +80,22 @@ test('interactive snapshot keeps controls, context and feedback using only the o
   const snapshot = await helpers.accessibilitySnapshot({ interactive: true });
   assert.deepEqual(commands, ['Accessibility.getFullAXTree']);
   assert.deepEqual(snapshot.nodes.map(n => n.backendNodeId), [2, 4, 5, 6, 8, 9, 10, 11, 13, 14, 15, 17, 18]);
+});
+
+test('interactive snapshot drops prose from focus wrappers but keeps text in rich editors', async () => {
+  const focus = { name: 'focusable', value: { value: true } };
+  const edit = { name: 'editable', value: { value: 'richtext' } };
+  const { helpers } = snapshotHelpers([
+    ax(1, 'generic', '', { properties: [focus], childIds: ['2', '4'] }),
+    ax(2, 'paragraph', '', { parentId: '1', childIds: ['3'] }),
+    ax(3, 'StaticText', 'Body text', { parentId: '2' }),
+    ax(4, 'generic', '', { parentId: '1', properties: [focus, edit], childIds: ['5', '7'] }),
+    ax(5, 'paragraph', '', { parentId: '4', properties: [edit], childIds: ['6'] }),
+    ax(6, 'StaticText', 'Draft', { parentId: '5', properties: [edit] }),
+    ax(7, 'link', 'Details', { parentId: '4' }),
+  ]);
+  const snapshot = await helpers.accessibilitySnapshot({ interactive: true });
+  assert.deepEqual(snapshot.nodes.map(n => n.backendNodeId), [1, 4, 6, 7]);
 });
 
 test('snapshot validates options before contacting the browser', async () => {

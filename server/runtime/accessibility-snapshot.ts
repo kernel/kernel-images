@@ -63,20 +63,20 @@ const contextRoles = new Set([
 function interactiveNodes(byId: Map<string, AXNode>): Set<AXNode> {
   const keep = new Set<AXNode>();
   const withText = new Set<AXNode>();
+  const focusLeaves = new Set<AXNode>();
   for (const node of byId.values()) {
     const role = node.role?.value ?? '';
     if (node.ignored || role === 'RootWebArea') continue;
     const props = node.properties ?? [];
     const live = props.some(p => p.name === 'live' && (p.value.value === 'polite' || p.value.value === 'assertive'));
     const focusable = props.some(p => p.name === 'focusable' && p.value.value === true);
-    const editable = props.some(p => p.name === 'editable' && p.value.value);
-    if (interactiveRoles.has(role) || feedbackRoles.has(role) || role === 'dialog' || role === 'heading' || live || editable) {
+    const editor = focusable && props.some(p => p.name === 'editable' && p.value.value);
+    if (interactiveRoles.has(role) || feedbackRoles.has(role) || role === 'dialog' || role === 'heading' || live || editor) {
       keep.add(node);
       withText.add(node);
     } else if (focusable) {
       keep.add(node);
-      // A skip link can make an entire landmark focusable, including the main article.
-      if (!contextRoles.has(role)) withText.add(node);
+      if (!contextRoles.has(role)) focusLeaves.add(node);
     }
   }
 
@@ -84,9 +84,14 @@ function interactiveNodes(byId: Map<string, AXNode>): Set<AXNode> {
   const ancestors = new Set(keep);
   for (const node of ancestors) {
     const parent = node.parentId && byId.get(node.parentId);
-    if (parent) ancestors.add(parent);
+    if (parent) {
+      ancestors.add(parent);
+      // A focus wrapper around other controls is not itself a reason to retain all page text.
+      focusLeaves.delete(parent);
+    }
     if (contextRoles.has(node.role?.value ?? '')) keep.add(node);
   }
+  for (const node of focusLeaves) withText.add(node);
   for (const node of withText) {
     if (node.role?.value === 'StaticText') keep.add(node);
     for (const id of node.childIds ?? []) {

@@ -22,8 +22,6 @@ import {
 } from './page-evaluation.ts';
 import { resolveUSKey, supportedUSKeyNames, type ResolvedKeyDefinition } from './us-keyboard-layout.ts';
 
-export type { AccessibilityNode, AccessibilitySnapshot } from './accessibility-snapshot.ts';
-
 const DEFAULT_TIMEOUT_MS = 30_000;
 
 // Bound wedged wheel commands well below the outer execution timeout.
