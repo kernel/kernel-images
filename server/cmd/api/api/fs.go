@@ -179,6 +179,10 @@ func (s *ApiService) DeleteFile(ctx context.Context, req oapi.DeleteFileRequestO
 	if path == "" {
 		return oapi.DeleteFile400JSONResponse{BadRequestErrorJSONResponse: oapi.BadRequestErrorJSONResponse{Message: "path cannot be empty"}}, nil
 	}
+	// os.Remove also removes empty directories; this endpoint is for files only.
+	if info, err := os.Lstat(path); err == nil && info.IsDir() {
+		return oapi.DeleteFile400JSONResponse{BadRequestErrorJSONResponse: oapi.BadRequestErrorJSONResponse{Message: "path is a directory"}}, nil
+	}
 	if err := os.Remove(path); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return oapi.DeleteFile404JSONResponse{NotFoundErrorJSONResponse: oapi.NotFoundErrorJSONResponse{Message: "file not found"}}, nil
@@ -199,10 +203,24 @@ func (s *ApiService) DeleteDirectory(ctx context.Context, req oapi.DeleteDirecto
 	if path == "" {
 		return oapi.DeleteDirectory400JSONResponse{BadRequestErrorJSONResponse: oapi.BadRequestErrorJSONResponse{Message: "path cannot be empty"}}, nil
 	}
-	if err := os.RemoveAll(path); err != nil {
+	// os.RemoveAll deletes regular files too and returns nil for a missing path,
+	// so check what is there first.
+	info, err := os.Lstat(path)
+	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return oapi.DeleteDirectory404JSONResponse{NotFoundErrorJSONResponse: oapi.NotFoundErrorJSONResponse{Message: "directory not found"}}, nil
 		}
+		// "file.txt/" fails with ENOTDIR before IsDir can say so
+		if errors.Is(err, syscall.ENOTDIR) {
+			return oapi.DeleteDirectory400JSONResponse{BadRequestErrorJSONResponse: oapi.BadRequestErrorJSONResponse{Message: "path is not a directory"}}, nil
+		}
+		log.Error("failed to stat directory", "err", err, "path", path)
+		return oapi.DeleteDirectory500JSONResponse{InternalErrorJSONResponse: oapi.InternalErrorJSONResponse{Message: "failed to delete directory"}}, nil
+	}
+	if !info.IsDir() {
+		return oapi.DeleteDirectory400JSONResponse{BadRequestErrorJSONResponse: oapi.BadRequestErrorJSONResponse{Message: "path is not a directory"}}, nil
+	}
+	if err := os.RemoveAll(path); err != nil {
 		log.Error("failed to delete directory", "err", err, "path", path)
 		return oapi.DeleteDirectory500JSONResponse{InternalErrorJSONResponse: oapi.InternalErrorJSONResponse{Message: "failed to delete directory"}}, nil
 	}
