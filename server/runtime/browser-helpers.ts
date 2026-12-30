@@ -1,5 +1,6 @@
 import { writeFileSync } from 'fs';
 import sharp from 'sharp';
+import { buildAccessibilitySnapshot, type AXNode, type AccessibilitySnapshot } from './accessibility-snapshot.ts';
 import { BrowserReplCdpClient, isInternalUrl, type CdpEvent } from './browser-cdp-client.ts';
 import { browserReplBrowserMethodNames } from './browser-repl-help.ts';
 import {
@@ -20,6 +21,8 @@ import {
   type PageFunction,
 } from './page-evaluation.ts';
 import { resolveUSKey, supportedUSKeyNames, type ResolvedKeyDefinition } from './us-keyboard-layout.ts';
+
+export type { AccessibilityNode, AccessibilitySnapshot } from './accessibility-snapshot.ts';
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 
@@ -87,23 +90,6 @@ interface BackendNodeTarget {
 }
 
 type ElementTarget = string | BackendNodeTarget;
-
-export interface AccessibilityNode extends BackendNodeTarget {
-  role: string;
-  name: string;
-  value?: string;
-  checked?: boolean | 'mixed';
-  pressed?: boolean | 'mixed';
-  selected?: boolean;
-  expanded?: boolean;
-  disabled?: boolean;
-}
-
-export interface AccessibilitySnapshot {
-  url: string;
-  title: string;
-  nodes: AccessibilityNode[];
-}
 
 interface ClickOptions {
   button?: MouseButton;
@@ -187,25 +173,6 @@ function backendNodeId(target: unknown, helper: string): number | null {
     throw new Error(`${helper}: backendNodeId must be a positive integer`);
   }
   return id as number;
-}
-
-function accessibilityControlState(node: any): Partial<AccessibilityNode> {
-  const state: Partial<AccessibilityNode> = {};
-  for (const property of node.properties ?? []) {
-    const name = property.name as 'checked' | 'pressed' | 'selected' | 'expanded' | 'disabled';
-    const observed = property.value?.value;
-    if (name === 'checked' || name === 'pressed') {
-      if (observed === 'mixed') state[name] = 'mixed';
-      else if (observed === true || observed === 'true') state[name] = true;
-      else if (observed === false || observed === 'false') state[name] = false;
-    } else if (
-      (name === 'selected' || name === 'expanded' || name === 'disabled') &&
-      typeof observed === 'boolean'
-    ) {
-      state[name] = observed;
-    }
-  }
-  return state;
 }
 
 function nonNegativeSeconds(value: unknown, fallback: number, helper: string): number {
@@ -350,23 +317,17 @@ export class BrowserHelpers {
     return this.client.sessionCommand('Page.navigate', { url });
   };
 
-  accessibilitySnapshot = async (): Promise<AccessibilitySnapshot> => {
+  accessibilitySnapshot = async (rawOptions?: { interactive?: boolean }): Promise<AccessibilitySnapshot> => {
+    const options = optionsObject(rawOptions, 'accessibilitySnapshot');
+    rejectUnknownOptions(options, ['interactive'], 'accessibilitySnapshot');
+    const { interactive = false } = options;
+    if (typeof interactive !== 'boolean') {
+      throw new Error('accessibilitySnapshot: interactive must be a boolean');
+    }
     await this.client.ensureAttached();
-    const { nodes = [] } = await this.client.sessionCommand<any>('Accessibility.getFullAXTree');
+    const { nodes = [] } = await this.client.sessionCommand<{ nodes: AXNode[] }>('Accessibility.getFullAXTree');
     const info = await this.pageInfo();
-    return {
-      url: String(info.url ?? ''),
-      title: String(info.title ?? ''),
-      nodes: nodes
-        .filter((node: any) => !node.ignored && node.backendDOMNodeId)
-        .map((node: any) => ({
-          backendNodeId: node.backendDOMNodeId,
-          role: String(node.role?.value ?? ''),
-          name: String(node.name?.value ?? '').replace(/\s+/g, ' ').trim(),
-          ...(node.value ? { value: String(node.value.value) } : {}),
-          ...accessibilityControlState(node),
-        })),
-    };
+    return buildAccessibilitySnapshot(nodes, String(info.url ?? ''), String(info.title ?? ''), interactive);
   };
 
   pageInfo = async (): Promise<Record<string, unknown>> => {
