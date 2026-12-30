@@ -308,6 +308,11 @@ func TestDeleteChecksPathType(t *testing.T) {
 		t.Fatalf("file was removed by DeleteDirectory: %v", err)
 	}
 
+	// same file with a trailing slash: still a 400, not a 500
+	if resp := deleteDirectory(filePath + "/"); !isType[oapi.DeleteDirectory400JSONResponse](resp) {
+		t.Fatalf("DeleteDirectory on file with trailing slash: got %T, want 400", resp)
+	}
+
 	// a missing directory is a 404, as documented in openapi.yaml
 	if resp := deleteDirectory(filepath.Join(tmp, "missing")); !isType[oapi.DeleteDirectory404JSONResponse](resp) {
 		t.Fatalf("DeleteDirectory on missing path: got %T, want 404", resp)

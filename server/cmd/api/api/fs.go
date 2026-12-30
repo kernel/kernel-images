@@ -210,6 +210,10 @@ func (s *ApiService) DeleteDirectory(ctx context.Context, req oapi.DeleteDirecto
 		if errors.Is(err, os.ErrNotExist) {
 			return oapi.DeleteDirectory404JSONResponse{NotFoundErrorJSONResponse: oapi.NotFoundErrorJSONResponse{Message: "directory not found"}}, nil
 		}
+		// "file.txt/" fails with ENOTDIR before IsDir can say so
+		if errors.Is(err, syscall.ENOTDIR) {
+			return oapi.DeleteDirectory400JSONResponse{BadRequestErrorJSONResponse: oapi.BadRequestErrorJSONResponse{Message: "path is not a directory"}}, nil
+		}
 		log.Error("failed to stat directory", "err", err, "path", path)
 		return oapi.DeleteDirectory500JSONResponse{InternalErrorJSONResponse: oapi.InternalErrorJSONResponse{Message: "failed to delete directory"}}, nil
 	}
