@@ -260,6 +260,57 @@ func runBrowserReplAPI(t *testing.T, image string) {
 		require.Equal(t, "café 東京 😀", state["value"])
 	})
 
+	t.Run("accessibility controls inside shadow roots", func(t *testing.T) {
+		r := executeBrowserRepl(t, ctx, client, instanceoapi.ExecuteBrowserReplJSONRequestBody{
+			Code: `
+				await ensureRealTab();
+				await gotoUrl("data:text/html,<body></body>");
+				await waitForLoad();
+				await js(() => {
+					document.body.innerHTML = '<div id="host"></div>';
+					const host = document.querySelector("#host");
+					const open = host.attachShadow({mode: "open"});
+					open.innerHTML = '<input aria-label="Open name" value="old"><div></div>';
+					const closed = open.querySelector("div").attachShadow({mode: "closed"});
+					closed.innerHTML = '<input aria-label="Closed name" value="old"><button>Save</button>';
+					const openInput = open.querySelector("input");
+					const closedInput = closed.querySelector("input");
+					closed.querySelector("button").addEventListener("click", event => {
+						host.dataset.saved = JSON.stringify([openInput.value, closedInput.value, event.isTrusted]);
+					});
+				});
+				const shadowNodes = (await accessibilitySnapshot()).nodes;
+				const openName = shadowNodes.find(node => node.role === "textbox" && node.name === "Open name");
+				const closedName = shadowNodes.find(node => node.role === "textbox" && node.name === "Closed name");
+				const save = shadowNodes.find(node => node.role === "button" && node.name === "Save");
+				if (!openName || !closedName || !save) throw new Error("shadow controls missing from snapshot");
+				await fillInput(openName, "Ada", {instant: true, timeoutSec: 2});
+				await fillInput(closedName, "Lovelace", {instant: true, timeoutSec: 2});
+				await js(() => {
+					const overlay = document.createElement("div");
+					overlay.id = "overlay";
+					overlay.style.cssText = "position:fixed;inset:0;z-index:1";
+					document.body.append(overlay);
+				});
+				let blocked = false;
+				try {
+					await click(save, {timeoutSec: 0.5});
+				} catch (error) {
+					if (!String(error).includes("(intercepted)")) throw error;
+					blocked = true;
+				}
+				if (!blocked || await js(() => document.querySelector("#host").dataset.saved !== undefined)) {
+					throw new Error("click hit the covered button");
+				}
+				await js(() => document.querySelector("#overlay").remove());
+				await click(save);
+				repl.write(await js(() => document.querySelector("#host").dataset.saved));
+			`,
+		})
+		require.True(t, r.Success, "error: %s", replError(r))
+		require.Equal(t, []any{"Ada", "Lovelace", true}, replJSONWrite(t, r))
+	})
+
 	t.Run("cross-origin iframe target evaluation", func(t *testing.T) {
 		r := executeBrowserRepl(t, ctx, client, instanceoapi.ExecuteBrowserReplJSONRequestBody{
 			Code: `

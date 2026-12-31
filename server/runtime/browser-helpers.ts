@@ -63,10 +63,18 @@ const SHADOW_HIT_TEST_SOURCE = `
     }
     return false;
   };
-  const deepElementFromPoint = (pointX, pointY) => {
+  const deepElementFromPoint = (pointX, pointY, target) => {
+    // Find closed roots through the target’s ancestors. Descend into each
+    // root only after the outer hit test reaches its host.
+    const targetRoots = new Map();
+    for (let root = target?.getRootNode(); root instanceof ShadowRoot; root = root.host.getRootNode()) {
+      targetRoots.set(root.host, root);
+    }
     let hit = document.elementFromPoint(pointX, pointY);
-    while (hit && hit.shadowRoot) {
-      const nested = hit.shadowRoot.elementFromPoint(pointX, pointY);
+    while (hit) {
+      const root = targetRoots.get(hit) ?? hit.shadowRoot;
+      if (!root) break;
+      const nested = root.elementFromPoint(pointX, pointY);
       if (!nested || nested === hit) break;
       hit = nested;
     }
@@ -1142,7 +1150,7 @@ export class BrowserHelpers {
             if (!visible(el)) return { status: 'not visible' };
             if (el.matches(':disabled') || el.getAttribute('aria-disabled') === 'true') return { status: 'disabled' };
             if (at) {
-              const parked = deepElementFromPoint(at.x, at.y);
+              const parked = deepElementFromPoint(at.x, at.y, el);
               return parked && composedContains(el, parked) ? { status: 'ready', x: at.x, y: at.y } : { status: 'off target' };
             }
             el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
@@ -1163,7 +1171,7 @@ export class BrowserHelpers {
             if (right <= left || bottom <= top) return { status: 'outside viewport' };
             const x = left + (right - left) / 2;
             const y = top + (bottom - top) / 2;
-            const hit = deepElementFromPoint(x, y);
+            const hit = deepElementFromPoint(x, y, el);
             if (!hit || !composedContains(el, hit)) {
               return { status: 'intercepted', hit: hit ? hit.tagName.toLowerCase() : null };
             }
@@ -1225,7 +1233,8 @@ export class BrowserHelpers {
             if (!editable) return { status: 'not editable' };
             el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
             el.focus();
-            if (!el.isConnected || (document.activeElement !== el && !el.contains(document.activeElement))) {
+            const active = el.getRootNode().activeElement;
+            if (!el.isConnected || (active !== el && !el.contains(active))) {
               return { status: 'could not focus' };
             }
             return { status: 'ready' };
