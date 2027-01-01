@@ -533,3 +533,127 @@ test('the check at the parked pointer ignores matches the hover revealed', async
   helpers.waitMs = async () => {};
   await helpers.click('.menu', { timeoutSec: 0 });
 });
+
+test('backend node click hit-tests nested closed shadow roots and respects overlays', async () => {
+  class FakeShadowRoot {
+    host: any;
+    activeElement: any = null;
+    hit: any = null;
+    constructor(host: any) {
+      this.host = host;
+    }
+    getRootNode() {
+      return this.host.getRootNode();
+    }
+    elementFromPoint() {
+      return this.hit;
+    }
+  }
+
+  const rect = { x: 0, y: 0, left: 0, top: 0, right: 100, bottom: 40, width: 100, height: 40 };
+  const makeNode = (tagName: string, root: any, parentElement: any = null) => ({
+    tagName,
+    isConnected: true,
+    parentElement,
+    shadowRoot: null as FakeShadowRoot | null,
+    getClientRects: () => [rect],
+    checkVisibility: () => true,
+    matches: () => false,
+    getAttribute: () => null,
+    scrollIntoView() {},
+    getBoundingClientRect: () => rect,
+    getRootNode: () => root,
+    contains(other: any) {
+      return other === this;
+    },
+  });
+
+  const doc: any = { elementFromPoint: () => null, activeElement: null };
+  const host = makeNode('DIV', doc);
+  const openRoot = new FakeShadowRoot(host);
+  host.shadowRoot = openRoot;
+  const closedHost = makeNode('DIV', openRoot);
+  const closedRoot = new FakeShadowRoot(closedHost);
+  const button = makeNode('BUTTON', closedRoot);
+  const overlay = makeNode('DIV', doc);
+  openRoot.hit = closedHost;
+  closedRoot.hit = button;
+  doc.elementFromPoint = () => host;
+
+  const page = vm.createContext({
+    ShadowRoot: FakeShadowRoot,
+    Element: class {},
+    innerWidth: 800,
+    innerHeight: 600,
+    requestAnimationFrame: (fn: () => void) => setImmediate(fn),
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+    document: doc,
+  });
+  // Make the fake nodes pass `candidate instanceof Element` inside the vm context.
+  const ElementCtor = vm.runInContext('Element', page);
+  for (const node of [host, closedHost, button, overlay]) {
+    Object.setPrototypeOf(node, ElementCtor.prototype);
+  }
+
+  const client = {
+    sessionId: 'session',
+    executionDeadlineMs: null,
+    async callOnBackendNode() {},
+  };
+  const helpers = new BrowserHelpers(client as unknown as BrowserReplCdpClient);
+  (helpers as any).callOnBackendNode = async (_id: number, fnSource: string, args: unknown[] = []) => {
+    const fn = vm.runInContext(`(${fnSource})`, page);
+    return structuredClone(await fn.apply(button, args));
+  };
+
+  assert.deepEqual(await (helpers as any).backendClickProbe(1, null), { status: 'ready', x: 50, y: 20 });
+  assert.deepEqual(await (helpers as any).backendClickProbe(1, { x: 50, y: 20 }), { status: 'ready', x: 50, y: 20 });
+
+  doc.elementFromPoint = () => overlay;
+  assert.deepEqual(await (helpers as any).backendClickProbe(1, null), { status: 'intercepted', hit: 'div' });
+  assert.deepEqual(await (helpers as any).backendClickProbe(1, { x: 50, y: 20 }), { status: 'off target' });
+});
+
+test('backend node fillInput checks focus against the element root node', async () => {
+  const doc: any = { activeElement: null };
+  const shadowRoot: any = { activeElement: null };
+  const input: any = {
+    tagName: 'INPUT',
+    isConnected: true,
+    readOnly: false,
+    isContentEditable: false,
+    getClientRects: () => [{ width: 100, height: 20 }],
+    checkVisibility: () => true,
+    matches: () => false,
+    getAttribute: (name: string) => (name === 'type' ? 'text' : null),
+    scrollIntoView() {},
+    focus() {
+      // Mirrors browser behavior: focus inside a shadow root updates the shadow root's activeElement.
+      shadowRoot.activeElement = input;
+      doc.activeElement = { tagName: 'DIV' };
+    },
+    getRootNode: () => shadowRoot,
+    contains: (other: any) => other === input,
+  };
+
+  const page = vm.createContext({
+    Element: class {},
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+    document: doc,
+  });
+  const ElementCtor = vm.runInContext('Element', page);
+  Object.setPrototypeOf(input, ElementCtor.prototype);
+
+  const client = {
+    sessionId: 'session',
+    executionDeadlineMs: null,
+  };
+  const helpers = new BrowserHelpers(client as unknown as BrowserReplCdpClient);
+  (helpers as any).callOnBackendNode = async (_id: number, fnSource: string, args: unknown[] = []) => {
+    const fn = vm.runInContext(`(${fnSource})`, page);
+    return fn.apply(input, args);
+  };
+
+  await (helpers as any).waitForFillBackendNode(1, 0.2);
+  assert.equal(shadowRoot.activeElement, input);
+});
